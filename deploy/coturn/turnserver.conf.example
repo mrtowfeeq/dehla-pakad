@@ -38,8 +38,10 @@ no-tlsv1_1
 # --- Relay ports and limits -------------------------------------------------------------------------------
 # One relay UDP port per allocation. Every browser peer connection may allocate once per TURN URL (3 URLs:
 # udp, tcp, tls), and the voice mesh has n*(n-1) connections: a full 6-person room can hold up to 90
-# allocations. Open this whole UDP range in every firewall in front of the VPS.
-min-port=49152
+# allocations. 61000-65535 (4,536 ports) stays above the kernel's ephemeral port range for outgoing
+# connections (net.ipv4.ip_local_port_range, 32768-60999 on this VPS), so relay ports never compete with them.
+# Open this whole UDP range in every firewall in front of the VPS.
+min-port=61000
 max-port=65535
 # Allocations per credential (one credential per voice join: up to 5 peers x 3 URLs = 15) and in total.
 user-quota=30

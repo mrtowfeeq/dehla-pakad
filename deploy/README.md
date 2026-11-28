@@ -210,7 +210,7 @@ do not touch the running game; only 8.10 restarts the backend, at zero activity.
 |---|---|---|
 | 3478 | UDP and TCP | TURN (`turn:` URLs) |
 | 5349 | TCP | TURN over TLS (`turns:`); uses the site's Let's Encrypt certificate |
-| 49152–65535 | UDP | relay ports: one per allocation (`min-port` / `max-port`) |
+| 61000–65535 | UDP | relay ports: one per allocation (`min-port` / `max-port`), above the kernel's ephemeral range |
 
 Nothing listens on 5349/udp (`no-dtls`). Port 443 stays Nginx's.
 
@@ -220,6 +220,7 @@ Nothing listens on 5349/udp (`no-dtls`). Port 443 stays Nginx's.
 ip -brief addr                          # eth0's public IPv4/IPv6 must match external-ip / denied-peer-ip in the example
 getent ahostsv4 dehlapakad.tech         # the same IPv4: TURN needs the VPS itself, not a CDN or proxy
 sudo ss -lntup | grep -E ':(3478|5349) ' || echo "3478 and 5349 are free"
+cat /proc/sys/net/ipv4/ip_local_port_range   # must end below 61000 (32768 60999 by default): no overlap with the relay range
 sudo ufw status verbose                 # only look: this section never enables UFW
 sudo openssl x509 -in /etc/letsencrypt/live/dehlapakad.tech/fullchain.pem -noout -subject -ext subjectAltName -enddate
 systemctl list-timers certbot.timer --no-pager   # certificate renewal is scheduled
@@ -332,7 +333,7 @@ sudo logrotate --debug /etc/logrotate.d/coturn-dehla      # dry run: must report
 Open exactly these ports, **in every firewall in front of the VPS**:
 
 - **Hostinger hPanel firewall** (if active): accept incoming UDP 3478, TCP 3478, TCP 5349 and
-  UDP 49152–65535 from any source. Keep the existing SSH, 80 and 443 rules.
+  UDP 61000–65535 from any source. Keep the existing SSH, 80 and 443 rules.
 - **UFW**: this section never runs `ufw enable` or changes UFW's defaults. Adding rules is safe whether
   UFW is active or not; while it is inactive they have no effect. Enabling UFW is section 4's job (SSH
   first) and is a separate change.
@@ -341,7 +342,7 @@ Open exactly these ports, **in every firewall in front of the VPS**:
 sudo ufw allow 3478/udp comment 'coturn'
 sudo ufw allow 3478/tcp comment 'coturn'
 sudo ufw allow 5349/tcp comment 'coturn TLS'
-sudo ufw allow 49152:65535/udp comment 'coturn relay'
+sudo ufw allow 61000:65535/udp comment 'coturn relay'
 sudo ufw status verbose                 # Status must be what it was in 8.1
 ```
 
@@ -382,7 +383,7 @@ have passed) and click **Gather candidates**:
 
 | URL | Expected |
 |---|---|
-| `turn:dehlapakad.tech:3478?transport=udp` | a candidate of type `relay`, address 189.72.179.172, port 49152–65535 |
+| `turn:dehlapakad.tech:3478?transport=udp` | a candidate of type `relay`, address 189.72.179.172, port 61000–65535 |
 | `turn:dehlapakad.tech:3478?transport=tcp` | the same |
 | `turns:dehlapakad.tech:5349?transport=tcp` | the same (TLS with the site certificate) |
 
@@ -443,7 +444,7 @@ hears anything.
   about 200 kbit/s, roughly 90 MB per hour. Compare with the Hostinger plan's monthly allowance.
 - Allocations and per-session byte counts: `sudo grep -cE 'ALLOCATE|closed' /var/log/turnserver/turn.log`,
   `sudo grep 'usage:' /var/log/turnserver/turn.log | tail`.
-- Relay sockets in use now: `sudo ss -uanp | grep -c turnserver` (well below 16,384 ports).
+- Relay sockets in use now: `sudo ss -uanp | grep -c turnserver` (well below the 4,536 relay ports).
 - Credential and quota refusals: `sudo grep -E ' 401 | 486 |expired' /var/log/turnserver/turn.log | tail`.
 - Health: `systemctl status coturn --no-pager | head -12` (memory, CPU),
   `journalctl -u coturn --since -1h -p warning`, interface totals `ip -s link show eth0`.
@@ -459,7 +460,7 @@ sudo systemctl restart dehla-pakad
 # 2. Stop the relay and keep it from starting:
 sudo systemctl disable --now coturn && sudo systemctl mask coturn
 # 3. Close the ports (and remove the same rules in hPanel):
-sudo ufw delete allow 3478/udp; sudo ufw delete allow 3478/tcp; sudo ufw delete allow 5349/tcp; sudo ufw delete allow 49152:65535/udp
+sudo ufw delete allow 3478/udp; sudo ufw delete allow 3478/tcp; sudo ufw delete allow 5349/tcp; sudo ufw delete allow 61000:65535/udp
 # 4. Optional, remove coturn entirely:
 sudo apt-get purge -y coturn && sudo rm -f /etc/letsencrypt/renewal-hooks/deploy/coturn.sh /etc/logrotate.d/coturn-dehla
 ```
