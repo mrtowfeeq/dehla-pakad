@@ -59,6 +59,9 @@ class FakeGames:
     async def get(self, game_id):
         return self.docs.get(game_id)
 
+    async def lookup(self, game_id):  # the lock-free read VoiceService uses
+        return self.docs.get(game_id)
+
     @staticmethod
     def seat_of(game, uid):
         return next((player.get("seat") for player in game.get("players", ())

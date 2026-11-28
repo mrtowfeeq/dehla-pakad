@@ -266,7 +266,7 @@ class VoiceService:
         if game_id is not None:
             if not isinstance(game_id, str) or not 1 <= len(game_id) <= 80:
                 return None, None
-            game = await self.games.get(game_id)
+            game = await self.games.lookup(game_id)
             if not game or game.get("status") != "active" or game.get("env") not in (None, self.env):
                 return None, None
             room_code = game.get("room_code")
@@ -333,13 +333,13 @@ class VoiceService:
                 return member.get("game_id") is None
             if room.get("status") != "playing" or not room.get("game_id"):
                 return False
-            game = await self.games.get(room["game_id"])
+            game = await self.games.lookup(room["game_id"])
             return bool(game and game.get("status") == "active" and self.games.seat_of(game, uid) is not None)
         game_id = member.get("game_id")
         if (room.get("status") != "playing" or room.get("game_id") != game_id
                 or self.games.spectators.members.get(game_id, {}).get(uid) is not member["ws"]):
             return False
-        game = await self.games.get(game_id)
+        game = await self.games.lookup(game_id)
         if not game or game.get("status") != "active":
             return False
         if self.games.spectators.is_admin(game_id, uid):

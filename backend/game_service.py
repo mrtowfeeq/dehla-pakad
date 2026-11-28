@@ -274,7 +274,10 @@ class GameService:
         self.turn_timers: dict[str, asyncio.Task] = {}
         self.turn_timer_tokens: dict[str, tuple] = {}
         self.bot_tasks: dict[str, asyncio.Task] = {}
+        # Called as on_game_end(game_id, room_code) once a match has finished (server.py: close its voice
+        # channel). Always run outside the per-match lock, see _run_game_end_hook.
         self.on_game_end = None
+        self._background_tasks: set[asyncio.Task] = set()  # strong references until each task is done
         # Coin wallet (wallet.Wallet) for stake tables; None leaves stakes untouched (tests, tools).
         self.wallet = None
         # Individual medals (medals.Medals); None skips awarding (tests, tools). The per-round breakdown is
@@ -352,6 +355,17 @@ class GameService:
             if p["user_id"] == uid:
                 return p["seat"]
         return None
+
+    async def lookup(self, gid):
+        """The game as it stands, without repairs and without ever waiting for the per-match lock.
+
+        For read-only checks made while another lock is held (voice seat checks run under the voice room
+        lock). get() can wait for the per-match lock, and a match being finished holds it while it closes
+        voice, so calling get() there deadlocks. Never cached: get() stays the only path that loads a game."""
+        game = self.games.get(gid)
+        if game is None:
+            game = await self.db.games.find_one(self._scope({"id": gid}), {"_id": 0})
+        return game
 
     async def get(self, gid):
         game = self.games.get(gid)
@@ -1124,12 +1138,41 @@ class GameService:
                     if update["level_after"] > update["level_before"]:
                         await self.hub.send(uid, {"type": "level_up", "level": update["level_after"]})
         await self.db.rooms.update_one(self._scope({"code": game["room_code"]}), {"$set": {"status": "finished"}})
-        if self.on_game_end:
-            await self.on_game_end(game["id"], game["room_code"])
+        # Every caller holds the per-match lock here; the hook (voice) takes its own locks, so it must not be
+        # awaited here: see _run_game_end_hook.
+        self._run_game_end_hook(game["id"], game["room_code"])
         self.games.pop(game["id"], None)
         timer = self.timers.pop(game["id"], None)
         if timer and not timer.done() and timer is not asyncio.current_task():
             timer.cancel()
+
+    def _run_game_end_hook(self, gid, room_code):
+        """Run on_game_end in the background, once the per-match lock is free.
+
+        Awaiting it under the per-match lock deadlocked production (2026-11-28): closing voice waits for
+        the voice room lock, while a voice update holding that lock was waiting for this match's lock."""
+        if not self.on_game_end:
+            return
+        hook = self.on_game_end
+
+        async def run():
+            async with self.locks[gid]:
+                pass  # the finishing caller releases the lock first; the hook never runs inside it
+            await hook(gid, room_code)
+
+        task = asyncio.create_task(run())
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_task_done)
+
+    def _background_task_done(self, task):
+        self._background_tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            log.error("match-end hook failed", exc_info=task.exception())
+
+    async def drain_background_tasks(self):
+        """Wait for pending match-end hooks (used by tests)."""
+        while self._background_tasks:
+            await asyncio.gather(*list(self._background_tasks), return_exceptions=True)
 
     async def _save_medal_rounds(self, game):
         await self.db.games.update_one(self._scope({"id": game["id"]}), {"$set": {"medal_rounds": game.get("medal_rounds") or []}})
