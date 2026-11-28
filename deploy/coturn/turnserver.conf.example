@@ -100,5 +100,5 @@ simple-log
 #   VOICE_TURN_URLS=turn:dehlapakad.tech:3478?transport=udp,turn:dehlapakad.tech:3478?transport=tcp,turns:dehlapakad.tech:5349?transport=tcp
 #   VOICE_TURN_SHARED_SECRET=<the same secret>
 #   VOICE_TURN_CREDENTIAL_TTL_SECONDS=3600
-# 3600 is the backend's maximum. The backend replaces each member's credential before it expires
-# (deploy/README.md section 8.14); the checks listed there need a running coturn.
+# 3600 is the backend's maximum (do not go below 600 in production). The backend replaces each member's
+# credential before it expires (deploy/README.md section 8.14); the checks listed there need a running coturn.

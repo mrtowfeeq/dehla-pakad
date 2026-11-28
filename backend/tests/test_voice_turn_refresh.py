@@ -77,6 +77,7 @@ def test_join_reports_the_credential_expiry_and_a_ping_before_the_refresh_time_s
         joined = await join(service, "p1", ws)
         credential = turn_entry(joined)
         assert joined["ice_expires_at"] == int(START) + 600
+        assert joined["ice_expires_in"] == 600  # relative: clients time refreshes from this, not their clock
         assert credential["username"].startswith(f"{int(START) + 600}:")
         member = service.sessions[ROOM_KEY]["members"]["p1"]
         assert member["ice_refresh_at"] == int(START) + 600 - 120
@@ -105,6 +106,7 @@ def test_ping_after_the_refresh_time_sends_one_new_valid_credential_and_no_dupli
         assert fresh["username"] != old["username"]
         assert fresh["username"].startswith(f"{int(START) + 480 + 600}:")
         assert message["ice_expires_at"] == int(START) + 480 + 600
+        assert message["ice_expires_in"] == 600
         expected = base64.b64encode(hmac.new(SECRET.encode(), fresh["username"].encode(), hashlib.sha1).digest()).decode()
         assert fresh["credential"] == expected
         assert SECRET not in str(message)
@@ -231,7 +233,7 @@ def test_turn_disabled_keeps_stun_only_payloads_and_never_refreshes():
         ws = Socket()
         joined = await join(service, "p1", ws)
         assert joined["ice_servers"] == [{"urls": ["stun:voice.test:3478"]}]
-        assert "ice_expires_at" not in joined
+        assert "ice_expires_at" not in joined and "ice_expires_in" not in joined
         assert "ice_refresh_at" not in service.sessions[ROOM_KEY]["members"]["p1"]
         for _ in range(5):
             advance(clock, 80)
@@ -266,3 +268,13 @@ def test_other_members_never_see_credential_timing():
             assert not private & set(keys(message))
 
     asyncio.run(scenario())
+
+
+def test_ice_expires_in_is_the_remaining_lifetime_whatever_the_absolute_clock():
+    service, clock = build(ttl=600)
+    member = {}
+    service._ice_servers(member)
+    advance(clock, 250)
+    assert service._ice_expiry_field(member) == {"ice_expires_at": int(START) + 600, "ice_expires_in": 350}
+    advance(clock, 10_000)
+    assert service._ice_expiry_field(member)["ice_expires_in"] == 0  # never negative

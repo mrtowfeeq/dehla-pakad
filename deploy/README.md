@@ -418,7 +418,8 @@ sudo systemctl restart dehla-pakad
 sleep 3; systemctl is-active dehla-pakad; curl -s http://127.0.0.1:8000/api/internal/activity
 ```
 
-Players get TURN the next time they join voice.
+Players get TURN the next time they join voice. Keep `VOICE_TURN_CREDENTIAL_TTL_SECONDS` at 3600 (never below
+600 in production; see 8.14).
 
 ### 8.11 Check that the relay is used in a real call
 
@@ -468,8 +469,9 @@ None of these touch game code, the database or Nginx. Keep `/root/turn_secret` u
 ### 8.14 TURN credential lifetime and refresh
 
 Each voice member gets a time-limited TURN credential (`VoiceService._ice_servers` in `backend/voice.py`),
-valid for `VOICE_TURN_CREDENTIAL_TTL_SECONDS` (clamped to 60–3600 s; 8.10 sets 3600). It is replaced before
-it expires:
+valid for `VOICE_TURN_CREDENTIAL_TTL_SECONDS` (clamped to 60–3600 s; 8.10 sets 3600). **In production use at
+least 600** (3600 recommended): shorter lifetimes leave less room for a delayed ping (a hidden tab's timers can
+be slowed to one per minute). It is replaced before it expires:
 
 - **When:** the refresh is due `margin` seconds before expiry, `margin = min(TTL / 2, max(TTL × 0.2, 60))`:
   720 s before expiry for 3600 (at 48 min), 120 s for 600, 30 s for 60.
@@ -477,22 +479,42 @@ it expires:
   `voice_ice_servers` with a new credential once the refresh is due. A client that is no longer connected
   sends no pings and is sent nothing; a ping after a sleeping tab wakes gets a fresh credential at once.
   A client can also ask (`voice_ice_refresh`) when its credential expires within 60 s, before it needs new
-  relays (a new peer connection, a failed connection, the network coming back); the server issues at most
-  one credential per 10 s per member, and the normal message rate limit applies.
+  relays (a new peer connection, a failed connection, the network coming back); the browser asks at most
+  every 15 s, the server issues at most one credential per 10 s per member, and the normal message rate limit
+  applies.
+- **Clock independence:** `voice_joined` and `voice_ice_servers` carry `ice_expires_in` (remaining seconds).
+  The browser turns it into a deadline on its own monotonic clock (`performance.now()`) when the message
+  arrives, and every "is the credential stale?" decision uses that deadline, never `Date.now()`. A device
+  whose clock is hours or days wrong therefore neither floods the server with requests nor misses the
+  refresh. The absolute `ice_expires_at` (server time) is only used to tell which credential is newer.
 - **What the browser does:** only a newer credential for the current voice session is accepted (duplicates,
   older ones and messages for an earlier session are ignored). Every open peer connection gets it through
-  `setConfiguration()`, keeping the rest of its configuration; connections created later start with it.
+  `setConfiguration()`, which is passed only the new `iceServers` and the current values of
+  `iceTransportPolicy`, `bundlePolicy`, `rtcpMuxPolicy` and `iceCandidatePoolSize` (never `certificates` or
+  `peerIdentity`); connections created later start with it.
   No connection is closed, recreated or renegotiated because of a refresh.
 - **ICE restart:** a healthy connection is never restarted. `setConfiguration()` only affects candidates
-  gathered from then on, so a connection that has already **failed** (for example because its relay could
-  not be allocated with an expired credential) is ICE-restarted once per new credential, by the peer that
-  makes offers. That is the only restart this adds.
+  gathered from then on, so only the peer that makes offers restarts, and only connections that need it:
+  - A connection that fails, or is found failed/disconnected when the network comes back, while the
+    credential is **stale** does not restart with it. It asks for a new credential and waits; when the new
+    one arrives it restarts with it (even if its state has meanwhile moved to `checking`; not if it has
+    recovered to `connected`). No credential after 5 s: it asks once more; after another 5 s it restarts with
+    the servers it has (direct paths may still work). Each failure waits at most once.
+  - With a fresh credential, a failure restarts at once, once, as before.
+  - A connection still `failed` when a newer credential arrives is restarted once per credential.
+  - A restart requested while an offer/answer is in progress runs as soon as the signaling state is
+    `stable` again.
+- **Restart budget:** credential-related restarts (the three cases above that use a credential) are capped
+  at **2 per peer connection in any hour**. A pair that cannot connect (TURN unreachable, both sides
+  blocked) therefore stops retrying instead of looping; a new peer connection (rejoin, late joiner) starts
+  with a full budget, and the budget refills an hour after each restart.
 - **Existing relays:** coturn checks a credential's expiry when an allocation is created. Reading the coturn
   4.6.1 source, an existing allocation keeps its session key and is renewed after the credential expires, so
   a working relayed call needs no new credential and is left alone. This has **not** been verified against a
   running coturn here.
-- **Without TURN** (`VOICE_TURN_URLS` or `VOICE_TURN_SHARED_SECRET` empty): nothing is refreshed, no
-  `ice_expires_at` is sent, and voice behaves exactly as before (STUN and direct connections).
+- **Without TURN** (`VOICE_TURN_URLS` or `VOICE_TURN_SHARED_SECRET` empty): nothing is refreshed, neither
+  `ice_expires_at` nor `ice_expires_in` is sent, nothing is deferred or budgeted, and voice behaves exactly as
+  before (STUN and direct connections).
 
 Must be verified once coturn runs (8.9–8.11), before relying on it:
 
@@ -505,6 +527,8 @@ Must be verified once coturn runs (8.9–8.11), before relying on it:
 4. Firefox and Safari accept `setConfiguration()` with new ICE servers (Chrome does). If a browser rejects
    it, its existing calls are unaffected and its new connections still use the latest credential; only an
    ICE restart of an existing connection would then use the old one.
+5. With TURN made unreachable on purpose (block its ports for a test pair), a failing pair stops after at
+   most two restarts in an hour (`chrome://webrtc-internals` and the coturn log show no further attempts).
 
 ## 9. Deploy
 

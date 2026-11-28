@@ -328,7 +328,7 @@ describe("VoicePanel user controls", () => {
     const oldTurn = { urls: ["turn:voice.test:3478"], username: "1800000600:old", credential: "c1" };
     act(() => global.__voiceEventHandler({ type: "voice_joined", session_id: "session-turn", self_peer_id: "peer-a",
       participants: [{ peer_id: "peer-b", display_name: "Player Two", role: "player" }],
-      ice_servers: [{ urls: ["stun:voice.test:3478"] }, oldTurn], ice_expires_at: 1800000600 }));
+      ice_servers: [{ urls: ["stun:voice.test:3478"] }, oldTurn], ice_expires_at: 1800000600, ice_expires_in: 600 }));
     await act(async () => { await Promise.resolve(); await Promise.resolve(); });
     const [pc] = MockPeerConnection.instances;
     pc.getConfiguration = jest.fn(() => ({ iceServers: [oldTurn] }));
@@ -340,7 +340,7 @@ describe("VoicePanel user controls", () => {
     act(() => global.__voiceEventHandler({ type: "voice_ice_servers", session_id: "other-session", ice_servers: fresh }));
     expect(pc.setConfiguration).not.toHaveBeenCalled();
     act(() => global.__voiceEventHandler({ type: "voice_ice_servers", session_id: "session-turn", ice_servers: fresh,
-      ice_expires_at: 1800001200 }));
+      ice_expires_at: 1800001200, ice_expires_in: 1200 }));
     expect(pc.setConfiguration).toHaveBeenCalledWith({ iceServers: fresh });
     expect(pc.createOffer.mock.calls.length).toBe(offers);
     expect(pc.close).not.toHaveBeenCalled();

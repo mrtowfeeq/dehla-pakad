@@ -282,7 +282,14 @@ class VoiceService:
         return servers
 
     def _ice_expiry_field(self, member):
-        return {"ice_expires_at": member.get("ice_expires_at")} if self.turn_enabled else {}
+        """With TURN: the credential's absolute expiry (server clock, for ordering credentials) and its
+        remaining lifetime in seconds. Clients time refreshes from ice_expires_in and their own monotonic clock,
+        so a device whose wall clock is wrong still refreshes on time."""
+        if not self.turn_enabled:
+            return {}
+        expires_at = member.get("ice_expires_at")
+        expires_in = max(0, int(expires_at - self.wall_clock())) if expires_at is not None else None
+        return {"ice_expires_at": expires_at, "ice_expires_in": expires_in}
 
     async def _push_ice_servers(self, session, uid, member, *, reason):
         """Send this member a replacement TURN credential. Never holds a lock; a failed send is ignored

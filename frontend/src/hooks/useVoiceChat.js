@@ -278,7 +278,7 @@ export function useVoiceChat({ gameId, roomCode, eligible = true }) {
       managerRef.current = manager;
       manager.start({ sessionId: event.session_id, selfPeerId: event.self_peer_id,
         participants: Array.isArray(event.participants) ? event.participants : [],
-        iceServers: event.ice_servers, stream: streamRef.current });
+        iceServers: event.ice_servers, iceExpiresIn: event.ice_expires_in, stream: streamRef.current });
       const initialMuted = !streamRef.current;
       setMicMuted(initialMuted);
       send({ type: "voice_mute_changed", session_id: event.session_id, muted: initialMuted });
@@ -314,7 +314,8 @@ export function useVoiceChat({ gameId, roomCode, eligible = true }) {
       void managerRef.current?.receive(event);
     } else if (event.type === "voice_ice_servers" && event.session_id === sessionRef.current) {
       // A replacement TURN credential before the current one expires (the manager ignores stale duplicates).
-      managerRef.current?.updateIceServers({ sessionId: event.session_id, iceServers: event.ice_servers });
+      managerRef.current?.updateIceServers({ sessionId: event.session_id, iceServers: event.ice_servers,
+        iceExpiresIn: event.ice_expires_in });
     } else if (event.type === "voice_error") {
       managerRef.current?.handleSignalError(event);
       logVoiceDiagnostic("signaling.server_error", {
