@@ -112,7 +112,7 @@ Keep every line plain `NAME=value` (systemd does not allow comments after a valu
 | `ADMIN_EMAIL` | verified email(s) that become admin on first sign-in |
 | `CORS_ORIGINS` | leave empty (site and API share one domain) or `https://dehlapakad.tech` |
 | `TRUSTED_PROXY_CIDRS` | `127.0.0.1/32` (Nginx connects over loopback) |
-| `VOICE_TURN_URLS`, `VOICE_TURN_SHARED_SECRET` | from section 8 |
+| `VOICE_TURN_URLS`, `VOICE_TURN_SHARED_SECRET`, `VOICE_TURN_CREDENTIAL_TTL_SECONDS` | written by section 8.10 (never typed) |
 | `API_DOCS` | leave unset (API docs are off for live keys) |
 
 Optional `/opt/dehla-pakad/shared/frontend.env` (same `install -m 600` way): only if the API is on a
@@ -195,25 +195,307 @@ In the Clerk dashboard, create/confirm the production instance for `dehlapakad.t
 
 ## 8. Voice relay (TURN)
 
-Install, then **stop it at once** so it never runs with the default configuration, and open its ports only
-after it is configured:
+Voice is peer to peer (WebRTC mesh). STUN alone cannot connect every pair of networks: when both players
+sit behind restrictive NATs (carrier-grade NAT on mobile data, many offices and schools), their direct
+connection fails and that pair hears nothing. coturn on this VPS relays those pairs. Players that can
+connect directly keep doing so; only failed pairs use the relay.
+
+Nothing here runs automatically. Every step is run by hand, in order, by someone with sudo. Steps 8.1–8.9
+do not touch the running game; only 8.10 restarts the backend, at zero activity.
+
+**Prerequisite:** `/opt/dehla-pakad/repo` must be checked out at a release that contains this version of
+`deploy/coturn/` (the commands below copy files from it).
+
+| Port | Protocol | Purpose |
+|---|---|---|
+| 3478 | UDP and TCP | TURN (`turn:` URLs) |
+| 5349 | TCP | TURN over TLS (`turns:`); uses the site's Let's Encrypt certificate |
+| 49152–65535 | UDP | relay ports: one per allocation (`min-port` / `max-port`) |
+
+Nothing listens on 5349/udp (`no-dtls`). Port 443 stays Nginx's.
+
+### 8.1 Check first (read-only)
 
 ```bash
-[ -e /etc/turnserver.conf ] && sudo cp -a /etc/turnserver.conf /root/turnserver.conf.bak
-sudo apt install -y coturn
-sudo systemctl stop coturn; sudo systemctl disable coturn
-sudo cp /opt/dehla-pakad/repo/deploy/coturn/turnserver.conf.example /etc/turnserver.conf
-sudo nano /etc/turnserver.conf         # external-ip, static-auth-secret, and VPS_PUBLIC_IP / VPS_PUBLIC_IPV6 in denied-peer-ip (comments only on their own lines)
-sudo install -d -o turnserver -g turnserver /var/log/turnserver
-sudo install -o root -g root -m 755 /opt/dehla-pakad/repo/deploy/coturn/certbot-deploy-hook.sh /etc/letsencrypt/renewal-hooks/deploy/coturn.sh
-sudo RENEWED_LINEAGE=/etc/letsencrypt/live/dehlapakad.tech /etc/letsencrypt/renewal-hooks/deploy/coturn.sh   # first copy of the certificate
-sudo systemctl enable --now coturn && sudo systemctl status coturn --no-pager | head -5
-sudo ufw allow 3478 && sudo ufw allow 5349/tcp && sudo ufw allow 49160:49200/udp
+ip -brief addr                          # eth0's public IPv4/IPv6 must match external-ip / denied-peer-ip in the example
+getent ahostsv4 dehlapakad.tech         # the same IPv4: TURN needs the VPS itself, not a CDN or proxy
+sudo ss -lntup | grep -E ':(3478|5349) ' || echo "3478 and 5349 are free"
+sudo ufw status verbose                 # only look: this section never enables UFW
+sudo openssl x509 -in /etc/letsencrypt/live/dehlapakad.tech/fullchain.pem -noout -subject -ext subjectAltName -enddate
+systemctl list-timers certbot.timer --no-pager   # certificate renewal is scheduled
+curl -s http://127.0.0.1:8000/api/internal/activity   # 8.10 restarts the backend: only at zero activity
 ```
 
-Put the same secret in `VOICE_TURN_SHARED_SECRET` and the URLs in `VOICE_TURN_URLS` (see the end of the
-example file), then restart the backend (`sudo systemctl restart dehla-pakad`, outside match hours).
-The hook acts only for this site's certificate and restarts coturn only when it is running.
+In Hostinger's hPanel, open the VPS's firewall settings and note whether a firewall is active and which
+rules it has (8.7 needs it). If the public addresses differ from those in
+`deploy/coturn/turnserver.conf.example`, stop and correct the example in git first.
+
+### 8.2 Install coturn without starting it
+
+The package starts coturn as soon as it is installed, with its stock configuration. Mask the service first
+so it cannot run until it is configured:
+
+```bash
+[ -e /etc/turnserver.conf ] && sudo cp -a /etc/turnserver.conf /root/turnserver.conf.pre-dehla
+sudo systemctl mask coturn
+sudo apt-get update
+sudo apt-get install -y coturn
+systemctl is-active coturn              # must print "inactive" (a "masked" notice from the package is expected)
+id turnserver                           # the package created this user and group
+systemctl cat coturn                    # read ExecStart and User; note any --log-file / -l option
+```
+
+A `--log-file` (`-l`) option in `ExecStart` overrides `log-file` in the configuration: coturn then logs to
+that target (for `stdout`, the journal: `journalctl -u coturn`). Use that place in 8.6 and 8.11.
+
+### 8.3 Generate the shared secret
+
+The secret is created on the server and only ever read from this root-only file; it is never typed,
+printed, put on a command line or committed:
+
+```bash
+sudo sh -c 'umask 077; test -s /root/turn_secret || openssl rand -hex 32 > /root/turn_secret'
+sudo stat -c '%U:%G %a %s bytes' /root/turn_secret     # root:root 600 65 bytes
+```
+
+### 8.4 Install the configuration
+
+```bash
+sudo install -o root -g turnserver -m 640 /opt/dehla-pakad/repo/deploy/coturn/turnserver.conf.example /etc/turnserver.conf
+sudo python3 - <<'EOF'
+import pathlib, re
+secret = pathlib.Path("/root/turn_secret").read_text().strip()
+assert re.fullmatch(r"[0-9a-f]{64}", secret), "unexpected secret format"
+conf = pathlib.Path("/etc/turnserver.conf")
+text, count = re.subn(r"(?m)^static-auth-secret=REPLACE_WITH_A_LONG_RANDOM_SECRET$",
+                      "static-auth-secret=" + secret, conf.read_text())
+assert count == 1, "placeholder not found exactly once"
+conf.write_text(text)
+print("secret written")
+EOF
+sudo grep -c '^static-auth-secret=REPLACE' /etc/turnserver.conf    # must print 0
+sudo stat -c '%U:%G %a' /etc/turnserver.conf                       # root:turnserver 640
+sudo grep -E '^(external-ip|denied-peer-ip)=(189|2a02)' /etc/turnserver.conf   # compare with ip -brief addr
+```
+
+The file holds the secret: keep it `root:turnserver` mode 640. coturn reads it once at start; after any
+change, `sudo systemctl restart coturn` (this drops calls that are being relayed; players rejoin voice).
+
+### 8.5 TLS certificate and renewal
+
+coturn runs as `turnserver`, which cannot read `/etc/letsencrypt`. The deploy hook gives it its own copy of
+the site's certificate and is run by certbot after every renewal of **this** certificate:
+
+```bash
+sudo install -o root -g root -m 755 /opt/dehla-pakad/repo/deploy/coturn/certbot-deploy-hook.sh /etc/letsencrypt/renewal-hooks/deploy/coturn.sh
+sudo RENEWED_LINEAGE=/etc/letsencrypt/live/dehlapakad.tech /etc/letsencrypt/renewal-hooks/deploy/coturn.sh   # first copy
+sudo ls -l /etc/turnserver/certs/       # fullchain.pem 644 and privkey.pem 600, owned by turnserver
+sudo openssl x509 -in /etc/turnserver/certs/fullchain.pem -noout -enddate
+```
+
+On renewal (certbot.timer, about every 60 days) the hook replaces both files atomically and restarts
+coturn only if it is running; that restart drops calls being relayed at that moment. `certbot renew
+--dry-run` checks renewal but does not run deploy hooks; the manual run above is the hook's test.
+
+### 8.6 Log file and rotation
+
+The log holds client IP addresses: rotate daily, keep 14 days, never copy it off the server. First check
+that no installed rotation already covers this folder (a second entry for the same file is an error):
+
+```bash
+sudo install -d -o turnserver -g turnserver -m 750 /var/log/turnserver
+grep -rls /var/log/turnserver /etc/logrotate.d/ || echo "no rotation yet"
+```
+
+Only if that printed `no rotation yet`:
+
+```bash
+sudo tee /etc/logrotate.d/coturn-dehla >/dev/null <<'EOF'
+/var/log/turnserver/turn.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    su turnserver turnserver
+}
+EOF
+sudo logrotate --debug /etc/logrotate.d/coturn-dehla      # dry run: must report no errors
+```
+
+(If a file was listed instead, read it and make sure it rotates `turn.log` and keeps at most 14 days.)
+
+### 8.7 Firewall
+
+Open exactly these ports, **in every firewall in front of the VPS**:
+
+- **Hostinger hPanel firewall** (if active): accept incoming UDP 3478, TCP 3478, TCP 5349 and
+  UDP 49152–65535 from any source. Keep the existing SSH, 80 and 443 rules.
+- **UFW**: this section never runs `ufw enable` or changes UFW's defaults. Adding rules is safe whether
+  UFW is active or not; while it is inactive they have no effect. Enabling UFW is section 4's job (SSH
+  first) and is a separate change.
+
+```bash
+sudo ufw allow 3478/udp comment 'coturn'
+sudo ufw allow 3478/tcp comment 'coturn'
+sudo ufw allow 5349/tcp comment 'coturn TLS'
+sudo ufw allow 49152:65535/udp comment 'coturn relay'
+sudo ufw status verbose                 # Status must be what it was in 8.1
+```
+
+### 8.8 Start coturn and check it on the server
+
+```bash
+sudo systemctl unmask coturn
+sudo systemctl enable --now coturn
+systemctl is-active coturn              # active
+sudo ss -lntup | grep turnserver        # tcp+udp 3478 and tcp 5349 (IPv4 and IPv6); nothing on udp 5349
+sudo journalctl -u coturn -n 50 --no-pager | grep -iE 'error|cannot|failed' || echo "no errors at start"
+sudo tail -n 20 /var/log/turnserver/turn.log
+turnutils_stunclient -p 3478 189.72.179.172   # STUN answers with this client's mapped address
+```
+
+A short-lived test credential (5 minutes) for 8.9. It prints a username and a password derived from the
+secret, never the secret itself:
+
+```bash
+sudo python3 - <<'EOF'
+import base64, hashlib, hmac, pathlib, time
+secret = pathlib.Path("/root/turn_secret").read_text().strip()
+user = f"{int(time.time()) + 300}:selftest"
+print("username:", user)
+print("password:", base64.b64encode(hmac.new(secret.encode(), user.encode(), hashlib.sha1).digest()).decode())
+EOF
+```
+
+(A relay test run on the VPS itself cannot pass: the configuration forbids relaying to the VPS's own
+addresses, as intended. Test from outside.)
+
+### 8.9 Test from outside, before players get TURN
+
+On a device on **mobile data** (not the VPS, not the same network), open
+https://webrtc.github.io/samples/src/content/peerconnection/trickle-ice/. Remove the default server, then
+for each URL in turn add it with the test username and password from 8.8 (make a new pair if 5 minutes
+have passed) and click **Gather candidates**:
+
+| URL | Expected |
+|---|---|
+| `turn:dehlapakad.tech:3478?transport=udp` | a candidate of type `relay`, address 189.72.179.172, port 49152–65535 |
+| `turn:dehlapakad.tech:3478?transport=tcp` | the same |
+| `turns:dehlapakad.tech:5349?transport=tcp` | the same (TLS with the site certificate) |
+
+No `relay` line, or a `701` error: check the firewall (8.7), the certificate (8.5) and the log
+(`sudo tail -f /var/log/turnserver/turn.log` shows `401` for credential problems). Repeat from a network
+that blocks UDP if one is available: only the TCP and TLS URLs should then produce a relay.
+
+### 8.10 Give the backend the TURN settings
+
+Only at zero activity (the backend restart drops every connection for a few seconds):
+
+```bash
+curl -s http://127.0.0.1:8000/api/internal/activity   # active_games 0, queued_players 0, not draining
+sudo cp -a /opt/dehla-pakad/shared/backend.env /root/backend.env.pre-turn
+sudo python3 - <<'EOF'
+import pathlib
+secret = pathlib.Path("/root/turn_secret").read_text().strip()
+env = pathlib.Path("/opt/dehla-pakad/shared/backend.env")
+keys = ("VOICE_TURN_URLS=", "VOICE_TURN_SHARED_SECRET=", "VOICE_TURN_CREDENTIAL_TTL_SECONDS=")
+lines = env.read_text().splitlines()
+replaced = sorted({line.split("=", 1)[0] for line in lines if line.startswith(keys)})
+lines = [line for line in lines if not line.startswith(keys)] + [
+    "VOICE_TURN_URLS=turn:dehlapakad.tech:3478?transport=udp,turn:dehlapakad.tech:3478?transport=tcp,turns:dehlapakad.tech:5349?transport=tcp",
+    "VOICE_TURN_SHARED_SECRET=" + secret,
+    "VOICE_TURN_CREDENTIAL_TTL_SECONDS=3600",
+]
+env.write_text("\n".join(lines) + "\n")
+print("replaced existing:", replaced or "none")
+EOF
+sudo stat -c '%U:%G %a' /opt/dehla-pakad/shared/backend.env              # dehla:dehla 600
+sudo grep -oE '^VOICE_TURN_[A-Z_]+=' /opt/dehla-pakad/shared/backend.env  # names only, three lines
+sudo systemctl restart dehla-pakad
+sleep 3; systemctl is-active dehla-pakad; curl -s http://127.0.0.1:8000/api/internal/activity
+```
+
+Players get TURN the next time they join voice.
+
+### 8.11 Check that the relay is used in a real call
+
+On two devices that could not hear each other before (ideally both on mobile data), open
+`chrome://webrtc-internals` before joining voice, join, talk, and look at the connection to the other
+player:
+
+- `iceConnectionState` reaches `connected` or `completed` (before: `checking` → `failed`).
+- In the stats, the `candidate-pair` that is selected/nominated and `succeeded` has a local candidate with
+  `candidateType: relay`; its `relayProtocol` (`udp`, `tcp` or `tls`) and `url` show which TURN URL is used.
+- `inbound-rtp` (kind audio): `packetsReceived` and `bytesReceived` keep rising on both sides, and
+  `audioLevel` / `totalAudioEnergy` rise while the other person speaks.
+- Players on good networks keep a `host` or `srflx` selected pair: TURN is only a fallback.
+
+The app's own "Speaking" indicator measures the local microphone only; it does not prove the other side
+hears anything.
+
+### 8.12 Monitoring
+
+- Voice uses about 40–50 kbit/s per direction. A relayed pair passes through the VPS in and out, both ways:
+  about 200 kbit/s, roughly 90 MB per hour. Compare with the Hostinger plan's monthly allowance.
+- Allocations and per-session byte counts: `sudo grep -cE 'ALLOCATE|closed' /var/log/turnserver/turn.log`,
+  `sudo grep 'usage:' /var/log/turnserver/turn.log | tail`.
+- Relay sockets in use now: `sudo ss -uanp | grep -c turnserver` (well below 16,384 ports).
+- Credential and quota refusals: `sudo grep -E ' 401 | 486 |expired' /var/log/turnserver/turn.log | tail`.
+- Health: `systemctl status coturn --no-pager | head -12` (memory, CPU),
+  `journalctl -u coturn --since -1h -p warning`, interface totals `ip -s link show eth0`.
+
+### 8.13 Rollback
+
+Each step stands alone; undo from the top:
+
+```bash
+# 1. Players stop getting TURN (next voice join); at zero activity:
+sudo cp -a /root/backend.env.pre-turn /opt/dehla-pakad/shared/backend.env
+sudo systemctl restart dehla-pakad
+# 2. Stop the relay and keep it from starting:
+sudo systemctl disable --now coturn && sudo systemctl mask coturn
+# 3. Close the ports (and remove the same rules in hPanel):
+sudo ufw delete allow 3478/udp; sudo ufw delete allow 3478/tcp; sudo ufw delete allow 5349/tcp; sudo ufw delete allow 49152:65535/udp
+# 4. Optional, remove coturn entirely:
+sudo apt-get purge -y coturn && sudo rm -f /etc/letsencrypt/renewal-hooks/deploy/coturn.sh /etc/logrotate.d/coturn-dehla
+```
+
+None of these touch game code, the database or Nginx. Keep `/root/turn_secret` until coturn is removed.
+
+### 8.14 Warning: TURN credentials expire and are not renewed
+
+What the code does today (v1.0.4):
+
+- The backend creates one TURN credential per voice join (`VoiceService._ice_servers` in
+  `backend/voice.py`, sent in `voice_joined`). Its lifetime is `VOICE_TURN_CREDENTIAL_TTL_SECONDS`, clamped
+  to **at most 3600 seconds** (default 600). 8.10 sets the maximum.
+- The frontend uses that credential for every peer connection of the voice session
+  (`frontend/src/services/voiceService.js`) and **never asks for a new one**.
+- coturn checks the credential's expiry when a relay allocation is created. Reading the coturn 4.6.1
+  source, an allocation that already exists keeps its cached key and is renewed after the credential
+  expires; this has **not** been tested here.
+
+So, in a voice session older than the TTL (one hour with 8.10):
+
+- relays created **before** expiry are expected to keep working (to be confirmed by a soak test of a
+  relayed call running for more than 70 minutes);
+- every **new** relay allocation is refused with `401`: a player who joins voice late connects to the
+  older members without a relay, and an ICE restart after expiry cannot fall back to TURN. Rejoining voice
+  gets a fresh credential and fixes it for that player.
+
+Long-session renewal is **not solved**. Required future change:
+
+1. Backend: send refreshed `ice_servers` to each voice member before its credential expires (for example a
+   `voice_ice_servers` message at 80 % of the TTL), and when a new member joins.
+2. Frontend: on that message, update `this.iceServers` and call `pc.setConfiguration({ ...pc.getConfiguration(),
+   iceServers })` on every open peer connection, so later allocations and ICE restarts use the new credential.
+3. Tests: backend unit test for the refresh timer and message (credential derived from the shared secret,
+   never the secret itself, only sent to the member); frontend unit test that new and existing peer
+   connections receive the new servers; a manual soak test of a relayed call beyond one TTL, including a
+   late joiner and a forced ICE restart.
 
 ## 9. Deploy
 
@@ -361,6 +643,7 @@ maintenance window; start the backend and check Admin > System health.
 - Backend: `journalctl -u dehla-pakad -f`. Uvicorn's access log always shows `127.0.0.1` (Nginx is the
   client); real client addresses are in the Nginx log and are what the app's rate limits use.
 - Nginx: `/var/log/nginx/access.log`, `error.log` (rotated by logrotate).
-- coturn: `/var/log/turnserver/turn.log`.
+- coturn: `/var/log/turnserver/turn.log` (or the journal, `journalctl -u coturn`, if the packaged unit sets
+  `--log-file`; see section 8.2). Monitoring: section 8.12.
 - An external uptime check on `https://dehlapakad.tech/api/` (returns `{"message":"Dehla Pakad API"}`).
 - Admin > System health: index status, process uptime, connections.

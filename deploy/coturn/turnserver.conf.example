@@ -1,42 +1,66 @@
-# /etc/turnserver.conf  — TURN relay for Dehla Pakad voice chat (coturn).
+# /etc/turnserver.conf  — TURN relay for Dehla Pakad voice chat (coturn 4.6.1, Ubuntu 24.04).
 # Players behind strict NATs or on mobile data need a relay; STUN alone often fails there.
 # The backend issues short-lived credentials from the same shared secret (VOICE_TURN_SHARED_SECRET).
+# Install and fill in exactly as deploy/README.md section 8 describes (owner root:turnserver, mode 640).
 #
 # coturn does not support comments after a value: keep every setting on a plain `name=value` line and put
 # comments on their own lines (a trailing comment would become part of the value, e.g. of the secret).
 
+# --- Listeners -------------------------------------------------------------------------------------------
+# 3478: TURN over UDP and TCP. 5349: TURN over TLS (turns:). Port 443 belongs to Nginx.
 listening-port=3478
 tls-listening-port=5349
-# The VPS public IPv4 (if the host is behind NAT: external-ip=PUBLIC/PRIVATE)
-external-ip=VPS_PUBLIC_IP
+# Browsers never use DTLS to reach TURN: do not open a DTLS listener (nothing listens on 5349/udp).
+no-dtls
+
+# --- Public address --------------------------------------------------------------------------------------
+# This VPS's public IPv4 (dehlapakad.tech's A record). The address is on eth0 itself (no NAT), so no
+# "/PRIVATE" part is needed. Re-check with `ip -brief addr` and `getent ahostsv4 dehlapakad.tech` before use.
+external-ip=189.72.179.172
 realm=dehlapakad.tech
 
-# Same value as VOICE_TURN_SHARED_SECRET in backend.env (a long random string, no spaces):
+# --- Authentication (TURN REST API: time-limited credentials made by the backend) -------------------------
+# Replace the placeholder with the generated secret only through the command in deploy/README.md section 8
+# (never type or paste it). The same value goes into VOICE_TURN_SHARED_SECRET in backend.env.
 use-auth-secret
 static-auth-secret=REPLACE_WITH_A_LONG_RANDOM_SECRET
+# A nonce lives at most 10 minutes; clients then re-authenticate (438) without dropping the relay.
+stale-nonce=600
 
-# TLS for turns: copies of the site certificate readable by the turnserver user, refreshed by
-# /etc/letsencrypt/renewal-hooks/deploy/coturn.sh (deploy/coturn/certbot-deploy-hook.sh).
+# --- TLS for turns: ---------------------------------------------------------------------------------------
+# Copies of the site's Let's Encrypt certificate that the turnserver user can read, installed and refreshed
+# by /etc/letsencrypt/renewal-hooks/deploy/coturn.sh (deploy/coturn/certbot-deploy-hook.sh).
 cert=/etc/turnserver/certs/fullchain.pem
 pkey=/etc/turnserver/certs/privkey.pem
 no-tlsv1
 no-tlsv1_1
 
-# Relay ports (open these UDP ports in the firewall)
-min-port=49160
-max-port=49200
-
-# Limits: allocations per user and in total, and relay bandwidth per session (bytes/s; voice needs ~10 KB/s)
-user-quota=12
-total-quota=400
+# --- Relay ports and limits -------------------------------------------------------------------------------
+# One relay UDP port per allocation. Every browser peer connection may allocate once per TURN URL (3 URLs:
+# udp, tcp, tls), and the voice mesh has n*(n-1) connections: a full 6-person room can hold up to 90
+# allocations. Open this whole UDP range in every firewall in front of the VPS.
+min-port=49152
+max-port=65535
+# Allocations per credential (one credential per voice join: up to 5 peers x 3 URLs = 15) and in total.
+user-quota=30
+total-quota=1200
+# Bandwidth per relay session in bytes/s, each direction separately (Opus voice needs about 6 KB/s).
 max-bps=64000
 
+# --- Hardening (all options exist in coturn 4.6.1) --------------------------------------------------------
 fingerprint
 no-cli
 no-multicast-peers
+# Browsers only use UDP relay endpoints; refuse RFC 6062 TCP relays to arbitrary hosts.
+no-tcp-relay
+# No NAT-behaviour discovery and no legacy STUN replies: smaller responses, less reflection/amplification.
+no-rfc5780
+no-stun-backward-compatibility
+response-origin-only-with-rfc5780
 
-# Never relay to this machine, private networks, link-local / cloud-metadata or other special ranges.
-# (no-loopback-peers is the default in current coturn; the 127/8 and ::1 rules below make it explicit.)
+# --- Peers the relay must never reach ---------------------------------------------------------------------
+# Loopback is already refused by default in coturn 4.6.1 (allow-loopback-peers is off); the 127/8 and ::1
+# rules below make it explicit. Private networks, link-local / cloud metadata and other special ranges:
 denied-peer-ip=0.0.0.0-0.255.255.255
 denied-peer-ip=10.0.0.0-10.255.255.255
 denied-peer-ip=100.64.0.0-100.127.255.255
@@ -51,10 +75,6 @@ denied-peer-ip=198.18.0.0-198.19.255.255
 denied-peer-ip=198.51.100.0-198.51.100.255
 denied-peer-ip=203.0.113.0-203.0.113.255
 denied-peer-ip=240.0.0.0-255.255.255.255
-# This server's own public addresses (fill in; delete the IPv6 line if the VPS has no IPv6), so the relay
-# cannot reach services listening on them:
-denied-peer-ip=VPS_PUBLIC_IP
-denied-peer-ip=VPS_PUBLIC_IPV6
 denied-peer-ip=::
 denied-peer-ip=::1
 denied-peer-ip=64:ff9b::-64:ff9b::ffff:ffff
@@ -65,11 +85,20 @@ denied-peer-ip=2001:db8::-2001:db8:ffff:ffff:ffff:ffff:ffff:ffff
 denied-peer-ip=2002::-2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff
 denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
 denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+# This VPS's own public addresses (eth0), so the relay cannot reach the SSH server, Nginx or anything else
+# listening on them. Only the host's own IPv6 address: the rest of its /48 belongs to the provider.
+denied-peer-ip=189.72.179.172
+denied-peer-ip=2a02:4780:63:deab::1
 
+# --- Logging ----------------------------------------------------------------------------------------------
+# One file, no PID/date suffix (simple-log), rotated by /etc/logrotate.d/coturn-dehla (README section 8).
+# The log holds client IP addresses: keep the 14-day rotation and do not copy it off the server.
 log-file=/var/log/turnserver/turn.log
 simple-log
 
-# backend.env then gets, for example:
+# backend.env then gets (written by the command in README section 8, never typed):
 #   VOICE_TURN_URLS=turn:dehlapakad.tech:3478?transport=udp,turn:dehlapakad.tech:3478?transport=tcp,turns:dehlapakad.tech:5349?transport=tcp
 #   VOICE_TURN_SHARED_SECRET=<the same secret>
-#   VOICE_TURN_CREDENTIAL_TTL_SECONDS=600
+#   VOICE_TURN_CREDENTIAL_TTL_SECONDS=3600
+# 3600 is the backend's maximum. Credentials are not refreshed during a voice session: see the warning in
+# deploy/README.md section 8 before relying on relays in sessions longer than an hour.
