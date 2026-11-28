@@ -57,6 +57,22 @@ function trackSummary(track) {
     enabled: Boolean(track.enabled), muted: Boolean(track.muted) };
 }
 
+// TURN credentials made by the backend carry their expiry (Unix seconds) before the first ":" of the
+// username (coturn TURN REST API). Returns the earliest expiry in seconds, or null without TURN credentials.
+export function turnCredentialExpiry(servers = []) {
+  const expiries = (Array.isArray(servers) ? servers : [])
+    .map((server) => (typeof server?.username === "string" && typeof server?.credential === "string"
+      ? /^(\d{9,12}):/.exec(server.username) : null))
+    .filter(Boolean)
+    .map((match) => Number(match[1]));
+  return expiries.length ? Math.min(...expiries) : null;
+}
+
+// Ask the server for a new TURN credential when the current one expires within this time; at most once per
+// ICE_REFRESH_REQUEST_INTERVAL_MS (the server also rate-limits).
+export const ICE_REFRESH_AHEAD_MS = 60000;
+export const ICE_REFRESH_REQUEST_INTERVAL_MS = 15000;
+
 function iceServerSummary(servers = []) {
   return servers.map((server) => {
     const urls = Array.isArray(server?.urls) ? server.urls : [server?.urls];
@@ -82,7 +98,7 @@ export function logVoiceDiagnostic(event, details = {}) {
 /** Native WebRTC mesh coordinator. It transports audio directly, never through the app socket. */
 export class VoicePeerManager {
   constructor({ send, onRemoteStream = () => {}, onPeerState = () => {}, PeerConnection = globalThis.RTCPeerConnection,
-    channelId = null, diagnosticsEnabled = DEVELOPMENT_DIAGNOSTICS }) {
+    channelId = null, diagnosticsEnabled = DEVELOPMENT_DIAGNOSTICS, now = () => Date.now() }) {
     this.send = send;
     this.onRemoteStream = onRemoteStream;
     this.onPeerState = onPeerState;
@@ -93,6 +109,12 @@ export class VoicePeerManager {
     this.sessionId = null;
     this.selfPeerId = null;
     this.iceServers = [];
+    // Expiry (Unix seconds) of the TURN credential in iceServers, or null without TURN; iceVersion counts
+    // accepted ICE server sets so a failed connection is restarted at most once per new credential.
+    this.iceExpiresAt = null;
+    this.iceVersion = 0;
+    this.lastIceRefreshRequestAt = -Infinity;
+    this.now = now;
     this.localTrack = null;
     this.closed = false;
     this.sentSignals = new Map();
@@ -102,6 +124,9 @@ export class VoicePeerManager {
     this.sessionId = sessionId;
     this.selfPeerId = selfPeerId;
     this.iceServers = Array.isArray(iceServers) ? iceServers : [];
+    this.iceExpiresAt = turnCredentialExpiry(this.iceServers);
+    this.iceVersion = 1;
+    this.lastIceRefreshRequestAt = -Infinity;
     this.closed = false;
     this.setLocalStream(stream);
     if (this.diagnosticsEnabled && typeof globalThis.window !== "undefined") {
@@ -110,6 +135,72 @@ export class VoicePeerManager {
     }
     this._log("session.started", { ice_servers: iceServerSummary(this.iceServers) });
     participants.forEach((participant) => this.addParticipant(participant));
+  }
+
+  // A replacement TURN credential from the server (voice_ice_servers). Only a newer credential for the current
+  // session is accepted; duplicates, stale ones and messages for an older session are ignored. Every open peer
+  // connection gets the new servers through setConfiguration(), which only affects candidates gathered from now
+  // on (an ICE restart). It does not touch the connection's current path or allocations, so healthy calls keep
+  // running untouched. A connection that has already failed is restarted once per new credential, so it can
+  // retry with a valid TURN credential.
+  updateIceServers({ sessionId, iceServers } = {}) {
+    if (this.closed || !this.sessionId || sessionId !== this.sessionId || !Array.isArray(iceServers)) {
+      this._log("ice_servers.update.ignored", { reason: this.closed ? "manager_closed" : "session_or_payload_mismatch" });
+      return false;
+    }
+    const expiry = turnCredentialExpiry(iceServers);
+    if (expiry === null || (this.iceExpiresAt !== null && expiry <= this.iceExpiresAt)) {
+      this._log("ice_servers.update.ignored", { reason: expiry === null ? "no_turn_credential" : "not_newer",
+        credential_expires_at: expiry, current_expires_at: this.iceExpiresAt });
+      return false;
+    }
+    this.iceServers = iceServers;
+    this.iceExpiresAt = expiry;
+    this.iceVersion += 1;
+    this._log("ice_servers.updated", { ice_servers: iceServerSummary(iceServers), version: this.iceVersion });
+    for (const peer of this.peers.values()) {
+      if (!this._isCurrentPeer(peer)) continue;
+      this._applyIceServers(peer);
+      if (this.selfPeerId < peer.peerId && peer.pc.connectionState === "failed" &&
+          peer.credentialRestartVersion !== this.iceVersion) {
+        peer.credentialRestartVersion = this.iceVersion;
+        try { peer.pc.restartIce?.(); } catch { /* unsupported by older WebRTC implementations */ }
+        this._logPeer(peer, "ice.restart.requested", { trigger: "turn_credentials_refreshed" });
+        this._negotiateWhenReady(peer, true);
+      }
+    }
+    return true;
+  }
+
+  _applyIceServers(peer) {
+    const { pc } = peer;
+    if (typeof pc.setConfiguration !== "function") {
+      this._logPeer(peer, "ice_servers.apply.unsupported");
+      return false;
+    }
+    try {
+      const current = typeof pc.getConfiguration === "function" ? pc.getConfiguration() || {} : {};
+      pc.setConfiguration({ ...current, iceServers: this.iceServers });
+      this._logPeer(peer, "ice_servers.applied", { version: this.iceVersion });
+      return true;
+    } catch (error) {
+      this._logPeer(peer, "ice_servers.apply.failed", { error: errorName(error) });
+      return false;
+    }
+  }
+
+  // Ask the server for a new TURN credential if the current one expires soon. Used before new TURN allocations
+  // can be needed (a new peer connection, an ICE restart), e.g. after a sleeping tab missed the refresh.
+  requestIceRefreshIfStale(trigger) {
+    if (this.closed || !this.sessionId || this.iceExpiresAt === null) return false;
+    const now = this.now();
+    if (this.iceExpiresAt * 1000 - now > ICE_REFRESH_AHEAD_MS) return false;
+    if (now - this.lastIceRefreshRequestAt < ICE_REFRESH_REQUEST_INTERVAL_MS) return false;
+    this.lastIceRefreshRequestAt = now;
+    const sent = this.send({ type: "voice_ice_refresh", session_id: this.sessionId });
+    this._log("ice_servers.refresh.requested", { trigger, sent: Boolean(sent),
+      expires_in_ms: this.iceExpiresAt * 1000 - now });
+    return Boolean(sent);
   }
 
   setLocalStream(stream) {
@@ -345,6 +436,9 @@ export class VoicePeerManager {
   addParticipant(participant) {
     const peerId = participant?.peer_id;
     if (!peerId || peerId === this.selfPeerId || this.closed || this.peers.has(peerId) || !this.PeerConnection) return;
+    // New connections always start with the latest servers; ask for a fresh credential if it is about to expire
+    // (the connection is not delayed: it can still connect directly, and gets the new servers when they arrive).
+    this.requestIceRefreshIfStale("peer_connection_created");
     const pc = new this.PeerConnection({ iceServers: this.iceServers });
     // Only the offerer creates the audio transceiver. Browsers never associate a transceiver created by
     // addTransceiver() with a remote offer's m-line, so an answerer that pre-created one would leave its
@@ -468,6 +562,7 @@ export class VoicePeerManager {
       this.onPeerState(peerId, pc.connectionState || "new");
       this._logPeer(peer, "connection_state.change");
       void this._logStats(peer, "connection_state.change");
+      if (pc.connectionState === "failed") this.requestIceRefreshIfStale("connection_failed");
       if (pc.connectionState === "failed" && !peer.restartAttempted && this.selfPeerId < peerId) {
         peer.restartAttempted = true;
         try { pc.restartIce?.(); } catch { /* unsupported by older WebRTC implementations */ }
@@ -741,6 +836,7 @@ export class VoicePeerManager {
   }
 
   restartOffererPeers() {
+    this.requestIceRefreshIfStale("network_online");
     for (const peer of this.peers.values()) {
       if (this.selfPeerId < peer.peerId && ["failed", "disconnected"].includes(peer.pc.connectionState)) {
         try { peer.pc.restartIce?.(); } catch { /* optional browser feature */ }

@@ -312,6 +312,9 @@ export function useVoiceChat({ gameId, roomCode, eligible = true }) {
       void managerRef.current?.receive(event);
     } else if (["voice_offer", "voice_answer", "voice_ice_candidate"].includes(event.type)) {
       void managerRef.current?.receive(event);
+    } else if (event.type === "voice_ice_servers" && event.session_id === sessionRef.current) {
+      // A replacement TURN credential before the current one expires (the manager ignores stale duplicates).
+      managerRef.current?.updateIceServers({ sessionId: event.session_id, iceServers: event.ice_servers });
     } else if (event.type === "voice_error") {
       managerRef.current?.handleSignalError(event);
       logVoiceDiagnostic("signaling.server_error", {

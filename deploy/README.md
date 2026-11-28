@@ -465,37 +465,46 @@ sudo apt-get purge -y coturn && sudo rm -f /etc/letsencrypt/renewal-hooks/deploy
 
 None of these touch game code, the database or Nginx. Keep `/root/turn_secret` until coturn is removed.
 
-### 8.14 Warning: TURN credentials expire and are not renewed
+### 8.14 TURN credential lifetime and refresh
 
-What the code does today (v1.0.4):
+Each voice member gets a time-limited TURN credential (`VoiceService._ice_servers` in `backend/voice.py`),
+valid for `VOICE_TURN_CREDENTIAL_TTL_SECONDS` (clamped to 60–3600 s; 8.10 sets 3600). It is replaced before
+it expires:
 
-- The backend creates one TURN credential per voice join (`VoiceService._ice_servers` in
-  `backend/voice.py`, sent in `voice_joined`). Its lifetime is `VOICE_TURN_CREDENTIAL_TTL_SECONDS`, clamped
-  to **at most 3600 seconds** (default 600). 8.10 sets the maximum.
-- The frontend uses that credential for every peer connection of the voice session
-  (`frontend/src/services/voiceService.js`) and **never asks for a new one**.
-- coturn checks the credential's expiry when a relay allocation is created. Reading the coturn 4.6.1
-  source, an allocation that already exists keeps its cached key and is renewed after the credential
-  expires; this has **not** been tested here.
+- **When:** the refresh is due `margin` seconds before expiry, `margin = min(TTL / 2, max(TTL × 0.2, 60))`:
+  720 s before expiry for 3600 (at 48 min), 120 s for 600, 30 s for 60.
+- **How it is sent:** on that member's own WebSocket ping (the client pings every 25 s), the server sends
+  `voice_ice_servers` with a new credential once the refresh is due. A client that is no longer connected
+  sends no pings and is sent nothing; a ping after a sleeping tab wakes gets a fresh credential at once.
+  A client can also ask (`voice_ice_refresh`) when its credential expires within 60 s, before it needs new
+  relays (a new peer connection, a failed connection, the network coming back); the server issues at most
+  one credential per 10 s per member, and the normal message rate limit applies.
+- **What the browser does:** only a newer credential for the current voice session is accepted (duplicates,
+  older ones and messages for an earlier session are ignored). Every open peer connection gets it through
+  `setConfiguration()`, keeping the rest of its configuration; connections created later start with it.
+  No connection is closed, recreated or renegotiated because of a refresh.
+- **ICE restart:** a healthy connection is never restarted. `setConfiguration()` only affects candidates
+  gathered from then on, so a connection that has already **failed** (for example because its relay could
+  not be allocated with an expired credential) is ICE-restarted once per new credential, by the peer that
+  makes offers. That is the only restart this adds.
+- **Existing relays:** coturn checks a credential's expiry when an allocation is created. Reading the coturn
+  4.6.1 source, an existing allocation keeps its session key and is renewed after the credential expires, so
+  a working relayed call needs no new credential and is left alone. This has **not** been verified against a
+  running coturn here.
+- **Without TURN** (`VOICE_TURN_URLS` or `VOICE_TURN_SHARED_SECRET` empty): nothing is refreshed, no
+  `ice_expires_at` is sent, and voice behaves exactly as before (STUN and direct connections).
 
-So, in a voice session older than the TTL (one hour with 8.10):
+Must be verified once coturn runs (8.9–8.11), before relying on it:
 
-- relays created **before** expiry are expected to keep working (to be confirmed by a soak test of a
-  relayed call running for more than 70 minutes);
-- every **new** relay allocation is refused with `401`: a player who joins voice late connects to the
-  older members without a relay, and an ICE restart after expiry cannot fall back to TURN. Rejoining voice
-  gets a fresh credential and fixes it for that player.
-
-Long-session renewal is **not solved**. Required future change:
-
-1. Backend: send refreshed `ice_servers` to each voice member before its credential expires (for example a
-   `voice_ice_servers` message at 80 % of the TTL), and when a new member joins.
-2. Frontend: on that message, update `this.iceServers` and call `pc.setConfiguration({ ...pc.getConfiguration(),
-   iceServers })` on every open peer connection, so later allocations and ICE restarts use the new credential.
-3. Tests: backend unit test for the refresh timer and message (credential derived from the shared secret,
-   never the secret itself, only sent to the member); frontend unit test that new and existing peer
-   connections receive the new servers; a manual soak test of a relayed call beyond one TTL, including a
-   late joiner and a forced ICE restart.
+1. A relayed call kept open for longer than the TTL (more than 70 minutes with 3600) keeps its audio, and
+   `chrome://webrtc-internals` shows no ICE restart for it.
+2. A player who joins voice after the first refresh connects through the relay to members who were in
+   voice before it (their new connection uses the refreshed credential).
+3. A relayed connection forced to fail after the refresh (for example by switching networks) recovers
+   through the relay after its ICE restart.
+4. Firefox and Safari accept `setConfiguration()` with new ICE servers (Chrome does). If a browser rejects
+   it, its existing calls are unaffected and its new connections still use the latest credential; only an
+   ICE restart of an existing connection would then use the old one.
 
 ## 9. Deploy
 

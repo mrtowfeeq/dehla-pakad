@@ -34,6 +34,12 @@ RATE_LIMIT = 100
 JOIN_RATE_LIMIT = 5
 HARD_MAX_PARTICIPANTS = 8
 STALE_AFTER_SECONDS = 90.0
+# TURN credential refresh. A member's credential is replaced before it expires: the refresh is due
+# `margin` seconds before expiry, where margin = min(TTL / 2, max(TTL * 0.2, 60)). It is sent on that member's
+# own WebSocket ping (every ~25 s): the margin covers at least one ping at the 60 s minimum TTL and four or more
+# from 600 s. A client may also ask for
+# one (voice_ice_refresh) at most once per ICE_REFRESH_MIN_INTERVAL_SECONDS.
+ICE_REFRESH_MIN_INTERVAL_SECONDS = 10.0
 logger = logging.getLogger(__name__)
 
 
@@ -249,18 +255,61 @@ class VoiceService:
         return {"type": "voice_presence", "session_id": session["session_id"],
                 "participants": [self._public_member(member) for member in session["members"].values()]}
 
-    def _ice_servers(self):
+    @property
+    def turn_enabled(self):
+        return bool(self.turn_urls and self.turn_shared_secret)
+
+    def _ice_refresh_margin(self):
+        return min(self.turn_ttl / 2, max(self.turn_ttl * 0.2, 60.0))
+
+    def _ice_servers(self, member=None):
+        """STUN, plus a fresh time-limited TURN credential when TURN is configured. With a member, records
+        when that credential expires and when its replacement is due (_ice_refresh_margin before expiry)."""
         servers = []
         if self.stun_urls:
             servers.append({"urls": self.stun_urls})
-        if self.turn_urls and self.turn_shared_secret:
+        if self.turn_enabled:
             expiry = int(self.wall_clock()) + self.turn_ttl
             username = f"{expiry}:{secrets.token_urlsafe(12)}"
             credential = base64.b64encode(hmac.new(
                 self.turn_shared_secret.encode("utf-8"), username.encode("utf-8"), hashlib.sha1
             ).digest()).decode("ascii")
             servers.append({"urls": self.turn_urls, "username": username, "credential": credential})
+            if member is not None:
+                member["ice_expires_at"] = expiry
+                member["ice_refresh_at"] = expiry - self._ice_refresh_margin()
+                member["ice_issued_at"] = self.clock()
         return servers
+
+    def _ice_expiry_field(self, member):
+        return {"ice_expires_at": member.get("ice_expires_at")} if self.turn_enabled else {}
+
+    async def _push_ice_servers(self, session, uid, member, *, reason):
+        """Send this member a replacement TURN credential. Never holds a lock; a failed send is ignored
+        (the socket's own cleanup removes the member)."""
+        servers = self._ice_servers(member)
+        self._log_member_lifecycle("ice_servers_refreshed", session, uid, member, reason=reason)
+        return await self._send(member["ws"], {
+            "type": "voice_ice_servers", "session_id": session["session_id"], "ice_servers": servers,
+            **self._ice_expiry_field(member),
+        })
+
+    async def _refresh_request(self, uid, ws, msg):
+        if set(msg) != {"type", "session_id"}:
+            await self._error(ws, "Invalid voice refresh request")
+            return None
+        indexed = self.socket_index.get(id(ws))
+        session = self.sessions.get(indexed[0]) if indexed and indexed[1] == uid else None
+        member = session and session["members"].get(uid)
+        if not member or member["ws"] is not ws or msg.get("session_id") != session["session_id"]:
+            await self._error(ws, "Invalid or expired voice session")
+            return None
+        if not self.turn_enabled:
+            return None  # nothing to refresh: STUN servers never expire
+        if self.clock() - member.get("ice_issued_at", float("-inf")) < ICE_REFRESH_MIN_INTERVAL_SECONDS:
+            return None  # a credential was just issued to this socket; repeated requests get no new one
+        await self._push_ice_servers(session, uid, member, reason="client_requested")
+        return None
 
     async def _room_and_game(self, *, room_code=None, game_id=None):
         if game_id is not None:
@@ -463,7 +512,8 @@ class VoiceService:
                     "self_peer_id": same["peer_id"],
                     "participants": [self._public_member(peer) for other_uid, peer in existing["members"].items()
                                      if other_uid != uid],
-                    "ice_servers": self._ice_servers(),
+                    "ice_servers": self._ice_servers(same),
+                    **self._ice_expiry_field(same),
                     **({"request_id": request_id} if request_id else {}),
                 })
                 return None
@@ -508,7 +558,8 @@ class VoiceService:
                 "type": "voice_joined", "session_id": session["session_id"],
                 "self_peer_id": member["peer_id"],
                 "participants": [self._public_member(peer) for peer in others],
-                "ice_servers": self._ice_servers(),
+                "ice_servers": self._ice_servers(member),
+                **self._ice_expiry_field(member),
                 **({"request_id": request_id} if request_id else {}),
             })
             joined = {"type": "voice_peer_joined", "session_id": session["session_id"],
@@ -804,6 +855,8 @@ class VoiceService:
             return None
         if kind in ("voice_offer", "voice_answer", "voice_ice_candidate"):
             return await self._signal(uid, ws, kind, msg)
+        if kind == "voice_ice_refresh":
+            return await self._refresh_request(uid, ws, msg)
         if kind == "voice_mute_changed":
             muted = msg.get("muted")
             if not isinstance(muted, bool) or set(msg) != {"type", "session_id", "muted"}:
@@ -866,6 +919,10 @@ class VoiceService:
             member = session and session["members"].get(uid)
             if member and member["ws"] is ws:
                 member["last_seen"] = self.clock()
+                # Replace this member's TURN credential before it expires, on its own ping: a client that is
+                # no longer connected sends no pings and is sent nothing.
+                if self.turn_enabled and self.wall_clock() >= member.get("ice_refresh_at", float("inf")):
+                    await self._push_ice_servers(session, uid, member, reason="before_expiry")
         now = self.clock()
         for room_key, session in list(self.sessions.items()):
             for member_uid, member in list(session["members"].items()):
