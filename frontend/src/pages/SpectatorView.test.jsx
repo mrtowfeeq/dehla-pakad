@@ -19,7 +19,10 @@ jest.mock("@/components/PlayerAvatar", () => ({ PlayerAvatar: ({ user }) => <spa
 jest.mock("@/components/game/TurnTimer", () => ({ TurnTimer: () => null }));
 jest.mock("@/components/game/TableLayout", () => ({
   Hud: ({ st }) => <div data-testid="spectator-seq">{st.seq}</div>,
-  TrickSlots: ({ cards, currentTrick }) => <div data-testid="spectator-trick">{currentTrick.map(([, card]) => card).join(",")}</div>,
+  TrickSlots: ({ cards, currentTrick, winner }) => (
+    <div data-testid="spectator-trick" data-shown={cards.map(([seat, card]) => `${seat}:${card}`).join(",")}
+      data-winner={winner ?? ""}>{currentTrick.map(([, card]) => card).join(",")}</div>
+  ),
 }));
 jest.mock("@/components/game/Overlays", () => ({ MatchOver: () => <div data-testid="spectator-results" /> }));
 jest.mock("sonner", () => ({ toast: { error: jest.fn() } }));
@@ -141,4 +144,93 @@ test("admin spectator view uses its protected state route and clearly remains re
   expect(container.textContent).toContain("ADMIN SPECTATING");
   expect(container.textContent).toContain("Watching · Read only");
   expect(container.querySelector('[data-testid="spectator-return-list"]').getAttribute("href")).toBe("/admin/lobbies");
+});
+
+// Regression (v1.0.3): the update that completes a trick has an empty current trick and carries the four
+// cards only in last_trick, so the spectator table never showed the fourth card.
+function trickState(seq, { trick = [], tricksPlayed = 0, lastTrick = null, tricks = [] } = {}) {
+  const snapshot = safeSnapshot(seq, trick);
+  return { ...snapshot, state: { ...snapshot.state, trick, tricks_played: tricksPlayed, last_trick: lastTrick, tricks } };
+}
+
+const shown = () => container.querySelector('[data-testid="spectator-trick"]').getAttribute("data-shown");
+const shownWinner = () => container.querySelector('[data-testid="spectator-trick"]').getAttribute("data-winner");
+
+async function watchLive() {
+  global.__spectatorContext = { api: { post: jest.fn(() => new Promise(() => {})) }, send: jest.fn(() => true), connected: true };
+  await act(async () => {
+    root.render(<SpectatorView />);
+    await Promise.resolve();
+  });
+}
+
+describe("completed tricks on the spectator table", () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  test("every trick shows all four cards, including the fourth, for 1.5s before clearing", async () => {
+    await watchLive();
+    let seq = 1;
+    const history = [];
+    await act(async () => { global.__spectatorEventHandler(trickState(seq++)); });
+    for (let number = 1; number <= 3; number += 1) {
+      const cards = [[0, `${number + 1}S`], [1, `${number + 5}S`], [2, ["10H", "JH", "QH"][number - 1]], [3, `A${["S", "D", "C"][number - 1]}`]];
+      for (let played = 1; played <= 3; played += 1) {
+        await act(async () => {
+          global.__spectatorEventHandler(trickState(seq++, { trick: cards.slice(0, played), tricksPlayed: number - 1, lastTrick: history.at(-1) || null, tricks: [...history] }));
+        });
+        expect(shown()).toBe(cards.slice(0, played).map(([s, c]) => `${s}:${c}`).join(","));
+      }
+      const done = { cards, winner: 3 };
+      history.push(done);
+      // The fourth card arrives in the update that completes the trick: current trick empty, cards in last_trick.
+      await act(async () => {
+        global.__spectatorEventHandler(trickState(seq++, { trick: [], tricksPlayed: number, lastTrick: done, tricks: [...history] }));
+      });
+      expect(shown()).toBe(cards.map(([s, c]) => `${s}:${c}`).join(","));
+      expect(shown()).toContain(`3:${cards[3][1]}`);
+      expect(shownWinner()).toBe("3");
+      await act(async () => { jest.advanceTimersByTime(1499); });
+      expect(shown()).toBe(cards.map(([s, c]) => `${s}:${c}`).join(","));
+      await act(async () => { jest.advanceTimersByTime(1); });
+      expect(shown()).toBe("");
+      expect(shownWinner()).toBe("");
+    }
+  });
+
+  test("the next trick's first card replaces the finished trick at once, as on the player table", async () => {
+    await watchLive();
+    const done = { cards: [[0, "2S"], [1, "3S"], [2, "4S"], [3, "5S"]], winner: 3 };
+    await act(async () => { global.__spectatorEventHandler(trickState(1, { trick: done.cards.slice(0, 3) })); });
+    await act(async () => { global.__spectatorEventHandler(trickState(2, { tricksPlayed: 1, lastTrick: done, tricks: [done] })); });
+    expect(shown()).toBe("0:2S,1:3S,2:4S,3:5S");
+    await act(async () => { global.__spectatorEventHandler(trickState(3, { trick: [[3, "KH"]], tricksPlayed: 1, lastTrick: done, tricks: [done] })); });
+    expect(shown()).toBe("3:KH");
+    expect(shownWinner()).toBe("");
+  });
+
+  test("joining or reconnecting mid-match shows the current table state without replaying an old trick", async () => {
+    const done = { cards: [[0, "2S"], [1, "3S"], [2, "4S"], [3, "5S"]], winner: 3 };
+    const api = { post: jest.fn().mockResolvedValue({ data: trickState(7, { trick: [[3, "KH"], [0, "QH"]], tricksPlayed: 1, lastTrick: done, tricks: [done] }) }) };
+    global.__spectatorContext = { api, send: jest.fn(() => true), connected: true };
+    await act(async () => {
+      root.render(<SpectatorView />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(shown()).toBe("3:KH,0:QH");
+    expect(container.querySelector('[data-testid="spectator-history-trick-1"]')).toBeNull(); // info panel closed
+    act(() => root.unmount());
+
+    root = createRoot(container);
+    const between = { data: trickState(8, { trick: [], tricksPlayed: 1, lastTrick: done, tricks: [done] }) };
+    global.__spectatorContext = { api: { post: jest.fn().mockResolvedValue(between) }, send: jest.fn(() => true), connected: true };
+    await act(async () => {
+      root.render(<SpectatorView />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // Between tricks the table is empty, exactly as for a player who reloads; the trick is in the history.
+    expect(shown()).toBe("");
+  });
 });

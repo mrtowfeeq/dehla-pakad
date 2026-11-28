@@ -11,6 +11,7 @@ import { useApp, useSocketEvent } from "@/context/AppContext";
 import { errMsg, TEAM_NAME } from "@/lib/api";
 import { sound } from "@/lib/sound";
 import { VoicePanel } from "@/components/voice/VoicePanel";
+import { useLastTrickFlash } from "@/hooks/useLastTrickFlash";
 
 function SpectatorSeat({ player, state, snapshot, serverOffsetMs, horizontal = false }) {
   const active = state.phase === "trump_select"
@@ -134,6 +135,10 @@ export default function SpectatorView({ adminSpectator = false }) {
     }
   });
 
+  // The update that completes a trick already has an empty current trick (the fourth card is only in
+  // last_trick): keep the finished trick on the table exactly as long as the player table does.
+  const flash = useLastTrickFlash(snapshot?.state);
+
   if (error && !snapshot) {
     return (
       <main className="game-shell flex min-h-screen flex-col items-center justify-center gap-4 px-4 text-center text-white" data-testid="spectator-access-error">
@@ -149,6 +154,9 @@ export default function SpectatorView({ adminSpectator = false }) {
   }
 
   const state = { ...snapshot.state, my_seat: -1 };
+  const liveTrick = state.trick || [];
+  const shownTrick = liveTrick.length ? liveTrick : flash ? flash.cards : [];
+  const trickWinner = !liveTrick.length && flash ? flash.winner : null;
   const players = snapshot.players || [];
   const playerAt = (seat) => players.find((player) => player.seat === seat);
   const toggleSound = () => {
@@ -197,7 +205,7 @@ export default function SpectatorView({ adminSpectator = false }) {
           <div className="col-start-2 row-start-2 relative flex min-h-0 min-w-0 items-center justify-center">
             <div className="game-table-board relative z-10 flex h-full min-h-0 w-full items-center justify-center" data-testid="spectator-table-board">
               <div className="table-rail absolute inset-0 rounded-[36%]" />
-              <TrickSlots cards={state.trick || []} currentTrick={state.trick || []} mySeat={0} winner={null} />
+              <TrickSlots cards={shownTrick} currentTrick={liveTrick} mySeat={0} winner={trickWinner} />
             </div>
           </div>
           <div className="col-span-3 col-start-1 row-start-3 flex min-w-0 items-center justify-center gap-2 sm:gap-4">
