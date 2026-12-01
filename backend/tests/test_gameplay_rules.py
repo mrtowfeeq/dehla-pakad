@@ -4,6 +4,7 @@ Tests named "current_behaviour" / "approved_rule" pin rule interactions the orig
 open; they were confirmed by the project owner on 2026-11-26 and are now documented in AGENTS.md.
 Changing them requires explicit rule approval, not just a code change.
 """
+import copy
 import random
 import sys
 from pathlib import Path
@@ -13,7 +14,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from engine import (  # noqa: E402
-    GRAND_SLAM, KOTH, NORMAL, POINTS, GameError, Match, deck_for_hands, is_ten, legal_cards, new_deck,
+    DEAL_STAGES, GRAND_SLAM, KOTH, NORMAL, POINTS, GameError, Match, deck_for_hands, is_ten, legal_cards, new_deck,
     partner, right_of, team_of,
 )
 
@@ -49,18 +50,83 @@ def test_deal_sequence_is_5_4_4_starting_right_of_dealer_for_every_dealer(dealer
     m = Match.new(dealer=dealer, target=5, deck=deck_for_hands(hands, dealer))
     selector = right_of(dealer)
     assert m.s["trump_selector"] == selector
-    for seat in range(4):
-        assert m.s["hands"][seat] == hands[seat][:5]
-    # Before trump is chosen nobody has more than five cards and no card can be played.
+    # Before trump is chosen only the selector has cards (exactly five) and no card can be played.
+    first_deal = [hands[seat][:5] if seat == selector else [] for seat in range(4)]
+    assert m.s["hands"] == first_deal and len(m.s["deck"]) == 47
     for seat in range(4):
         view = m.view(seat)
-        assert view["hand_counts"] == [5, 5, 5, 5] and view["legal"] == [] and view["trump"] is None
+        assert sorted(view["hand"]) == sorted(first_deal[seat])
+        assert view["hand_counts"] == [len(h) for h in first_deal]
+        assert view["legal"] == [] and view["trump"] is None and view["partner_hand"] is None
     with pytest.raises(GameError):
         m.play(selector, m.s["hands"][selector][0])
     m.select_trump(selector, "H")
     for seat in range(4):
         assert m.s["hands"][seat] == hands[seat]
     assert m.s["deck"] == [] and m.s["turn"] == selector and m.s["phase"] == "playing"
+
+
+@pytest.mark.parametrize("dealer", range(4))
+def test_exact_dealing_order_for_every_dealer(dealer, monkeypatch):
+    dealt = []
+    original = Match._deal
+
+    def recording_deal(self, stage, seats):
+        before = [len(h) for h in self.s["hands"]]
+        original(self, stage, seats)
+        dealt.extend((seat, self.s["hands"][seat][before[seat]:], self.s["trump"]) for seat in seats)
+
+    monkeypatch.setattr(Match, "_deal", recording_deal)
+    deck = new_deck()
+    random.Random(dealer).shuffle(deck)
+    a, b, c, d = [(dealer + i) % 4 for i in (1, 2, 3, 4)]
+    m = Match.new(dealer=dealer, target=5, deck=deck)
+    assert dealt == [(a, deck[:5], None)]
+    m.select_trump(a, "H")
+    assert [(seat, len(cards)) for seat, cards, _ in dealt] == \
+        [(a, 5), (b, 5), (c, 5), (d, 5)] + [(a, 4), (b, 4), (c, 4), (d, 4)] * 2
+    assert all(trump == "H" for _, _, trump in dealt[1:])
+    assert sum((cards for _, cards, _ in dealt), []) == deck  # straight off the top of the deck
+
+
+def test_rejected_trump_choices_deal_nothing():
+    m = Match.new(dealer=0, target=5)
+    before = copy.deepcopy(m.s)
+    for seat, choice in ((0, "S"), (2, "S"), (3, "S"), (1, "X"), (1, "")):
+        with pytest.raises(GameError):
+            m.select_trump(seat, choice)
+        assert m.s == before
+
+
+def test_a_round_saved_with_all_first_fives_already_dealt_still_ends_with_13_cards_each():
+    deck = new_deck()
+    hands = [deck[i * 13:(i + 1) * 13] for i in range(4)]
+    m = Match.new(dealer=0, target=5, deck=deck_for_hands(hands, 0))
+    # The state the previous version saved while waiting for trump.
+    m.s.update(hands=[h[:5] for h in hands], deck=deck_for_hands(hands, 0)[20:], deal_stage=1)
+    m.select_trump(1, "S")
+    assert m.s["hands"] == hands and m.s["deck"] == [] and m.s["deal_stage"] == 3
+
+
+@pytest.mark.parametrize("dealer", range(4))
+@pytest.mark.parametrize("saved_by_previous_version", [False, True])
+def test_tabs_opened_before_this_version_still_reveal_every_card(dealer, saved_by_previous_version):
+    """Such a tab hides each newly received card and reveals one for every card of the stages added to
+    deal_stage since the last state it saw, so each seat needs at least as many of those as new cards."""
+    m = Match.new(dealer=dealer, target=5)
+    if saved_by_previous_version:
+        order = [(dealer + i) % 4 for i in (1, 2, 3, 4)]
+        for seat in order[1:]:
+            m.s["hands"][seat], m.s["deck"] = m.s["deck"][:5], m.s["deck"][5:]
+        m.s["deal_stage"] = 1
+    before = [m.view(seat) for seat in range(4)]
+    assert {v["deal_stage"] for v in before} == {1 if saved_by_previous_version else 0}
+    m.select_trump(right_of(dealer), "H")
+    for seat in range(4):
+        after = m.view(seat)
+        new_cards = set(after["hand"]) - set(before[seat]["hand"])
+        revealed = sum(DEAL_STAGES[before[seat]["deal_stage"]:after["deal_stage"]])
+        assert len(after["hand"]) == 13 and revealed >= len(new_cards)
 
 
 def test_trump_can_only_be_selected_once_and_must_be_a_real_suit():
@@ -524,7 +590,8 @@ def test_no_action_is_accepted_between_rounds_and_next_round_resets_round_state(
     assert s["round_no"] == 2 and s["phase"] == "trump_select" and s["seq"] > seq
     assert s["tens"] == [[], []] and s["tricks"] == [] and s["tricks_won"] == [0, 0]
     assert s["koth"] is None and s["gs_declared"] is None and s["gs_eligible"] is None
-    assert s["scores"] == [0, 1] and [len(h) for h in s["hands"]] == [5] * 4
+    assert s["scores"] == [0, 1]
+    assert [len(h) for h in s["hands"]] == [5 if p == s["trump_selector"] else 0 for p in range(4)]
     with pytest.raises(GameError):
         m.next_round()
 
@@ -553,7 +620,7 @@ def _random_match(seed):
     while m.s["phase"] != "match_over":
         s = m.s
         if s["phase"] == "trump_select":
-            assert [len(h) for h in s["hands"]] == [5] * 4
+            assert [len(h) for h in s["hands"]] == [5 if p == s["trump_selector"] else 0 for p in range(4)]
             m.select_trump(s["trump_selector"], rng.choice("SHDC"))
             assert sorted(sum(s["hands"], [])) == sorted(new_deck())
         elif s["phase"] == "playing":

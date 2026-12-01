@@ -4,7 +4,7 @@ import json
 import random
 import sys
 
-from ws_auth import connect_authenticated
+from ws_auth import connect_authenticated, deal_complete
 
 sys.path.insert(0, "/app/backend/tests")
 from e2e_match import P, WS  # noqa: E402
@@ -29,6 +29,9 @@ async def main():
     while True:
         m = json.loads(await asyncio.wait_for(ws.recv(), timeout=60))
         if m["type"] != "game_state":
+            continue
+        if deal_complete(m):
+            await ws.send(deal_complete(m))
             continue
         st = m["state"]
         me = st["my_seat"]

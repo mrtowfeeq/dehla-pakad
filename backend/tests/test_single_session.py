@@ -409,6 +409,28 @@ def test_newer_login_closes_the_old_socket_and_the_old_session_cannot_reconnect(
     run(case())
 
 
+def test_a_deal_confirmation_is_accepted_only_after_sign_in_and_uses_the_signed_in_user(ws_server, monkeypatch):
+    (guard, clerk), _ = ws_server
+    confirm = AsyncMock(return_value=None)
+    monkeypatch.setattr(server.games, "confirm_deal", confirm)
+    message = {"type": "deal_complete", "game_id": "g1", "round": 2, "user_id": "user_a"}
+
+    async def case():
+        unsigned = FakeSocket([message])
+        await asyncio.wait_for(server.ws_endpoint(unsigned), 1)
+        assert unsigned.closed == [4401]
+        confirm.assert_not_awaited()
+
+        bob = FakeSocket([auth("tok_b"), message])  # claims to be user_a
+        task = asyncio.create_task(server.ws_endpoint(bob))
+        await until(lambda: confirm.await_count == 1)
+        assert confirm.await_args.args == ("user_b", message)
+        await bob.close()
+        await asyncio.wait_for(task, 1)
+
+    run(case())
+
+
 def test_a_replaced_socket_cannot_send_game_actions_even_before_it_is_closed(ws_server):
     (guard, clerk), handle = ws_server
 

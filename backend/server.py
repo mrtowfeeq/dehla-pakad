@@ -2758,6 +2758,8 @@ async def ws_endpoint(ws: WebSocket):
                 reply = games.view_for(game, uid) if game and games.seat_of(game, uid) is not None else {"type": "error", "message": "Game not found"}
             elif kind == "game_action":
                 reply = await games.handle(uid, msg)
+            elif kind == "deal_complete":
+                await games.confirm_deal(uid, msg)
             elif kind == "private_lobby_chat":
                 reply = await send_private_lobby_message(db, hub, lobby_chat_limiter, uid, msg, ENV)
             elif kind == "spectator_join":

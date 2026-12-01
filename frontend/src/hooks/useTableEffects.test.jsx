@@ -136,6 +136,82 @@ test("with instant play your own card's place sound is not repeated when the ser
   expect(sound.play).toHaveBeenCalledWith("place", expect.anything());
 });
 
+// Dealing: seat 0 is the dealer, so seat 1 selects trump.
+const FIVE = ["AS", "KS", "QS", "JS", "9S"];
+const THIRTEEN = [...FIVE, "AH", "KH", "QH", "JH", "AD", "KD", "QD", "JD"];
+const choosing = (my, hand) => ({
+  ...before, my_seat: my, dealer: 0, trump_selector: 1, round_no: 1, deal_stage: 0, phase: "trump_select", trump: null,
+  hand, hand_counts: [0, 5, 0, 0], tricks_played: 0, trick: [], turn: null,
+});
+const dealt = (my, hand) => ({
+  ...choosing(my, hand), deal_stage: 3, phase: "playing", trump: "H", hand_counts: [13, 13, 13, 13], turn: 1,
+});
+
+test("before trump only the selector is dealt cards; the other first fives follow the trump choice", async () => {
+  await step(choosing(1, FIVE));
+  expect(fx.pending).toEqual([0, 5, 0, 0]);
+  expect([...fx.hidden]).toEqual(FIVE);
+  await act(async () => { jest.advanceTimersByTime(5000); });
+  expect(fx.pending).toEqual([0, 0, 0, 0]);
+  expect(fx.hidden.size).toBe(0);
+
+  await step(dealt(1, THIRTEEN));
+  expect(fx.pending).toEqual([13, 8, 13, 13]);
+  expect([...fx.hidden]).toEqual(THIRTEEN.slice(5));
+  // Well within the server's 12-second limit for this deal (game_service.DEAL_CONFIRM_LIMIT).
+  await act(async () => { jest.advanceTimersByTime(4600); });
+  expect(fx.pending).toEqual([0, 0, 0, 0]);
+  expect(fx.hidden.size).toBe(0);
+  expect(fx.dealing).toBe(false);
+});
+
+test("a waiting player is dealt nothing before trump and all thirteen cards after it", async () => {
+  await step(choosing(2, []));
+  expect(fx.pending).toEqual([0, 5, 0, 0]);
+  expect(fx.hidden.size).toBe(0);
+  await act(async () => { jest.advanceTimersByTime(5000); });
+  await step(dealt(2, THIRTEEN));
+  expect(fx.hidden.size).toBe(13);
+  await act(async () => { jest.advanceTimersByTime(4600); });
+  expect(fx.pending).toEqual([0, 0, 0, 0]);
+  expect(fx.hidden.size).toBe(0);
+});
+
+test("the selector's five are also dealt when the next round starts, and only once", async () => {
+  await step(before); // the previous round
+  const next = { ...choosing(1, FIVE), round_no: 3 };
+  await step(next);
+  expect(fx.pending).toEqual([0, 5, 0, 0]);
+  expect([...fx.hidden]).toEqual(FIVE);
+  await act(async () => { jest.advanceTimersByTime(5000); });
+  sound.play.mockClear();
+  await step({ ...next }); // a repeated state, e.g. after a reconnect
+  expect(fx.pending).toEqual([0, 0, 0, 0]);
+  await step({ ...dealt(1, THIRTEEN), round_no: 3 });
+  expect(fx.pending).toEqual([13, 8, 13, 13]);
+  await act(async () => { jest.advanceTimersByTime(4600); });
+  expect(fx.hidden.size).toBe(0);
+  expect(sound.play).not.toHaveBeenCalledWith("shuffle"); // the deck is shuffled once, before trump
+});
+
+test.each([1, 2])("a round saved by the previous version (five cards each, stage 1) deals 4 + 4 after trump to seat %i", async (my) => {
+  await step({ ...choosing(my, FIVE), deal_stage: 1, hand_counts: [5, 5, 5, 5] });
+  expect(fx.pending).toEqual([5, 5, 5, 5]);
+  await act(async () => { jest.advanceTimersByTime(5000); });
+  expect(fx.hidden.size).toBe(0);
+  await step(dealt(my, THIRTEEN));
+  expect(fx.pending).toEqual([8, 8, 8, 8]);
+  await act(async () => { jest.advanceTimersByTime(4600); });
+  expect(fx.pending).toEqual([0, 0, 0, 0]);
+  expect(fx.hidden.size).toBe(0);
+});
+
+test("a client that missed the trump selection of a new round animates one full 13-card deal", async () => {
+  await step(before); // the last state it saw was the previous round
+  await step({ ...dealt(2, THIRTEEN), round_no: 3 });
+  expect(fx.pending).toEqual([13, 13, 13, 13]);
+});
+
 test("a trick without tens plays no ten effects", async () => {
   await step(before);
   await step(after(0, ["3H", "9H", "4H", "5H"], [[], []]));

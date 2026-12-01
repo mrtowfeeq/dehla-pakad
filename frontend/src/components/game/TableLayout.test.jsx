@@ -293,6 +293,25 @@ test("compact seat panel keeps name, team, cards, dealer badge and online state"
   expect(container.querySelector('[data-testid="turn-timer"]')).not.toBeNull();
 });
 
+test("before the first turn starts (no turn, no deadline) no seat is active or timed and the header names nobody", async () => {
+  const me = { seat: 0, team: 0, user_id: "me", username: "me", online: true, is_bot: false };
+  const draw = (turn, deadline) => act(async () => {
+    const st = { ...hudState(), phase: "playing", turn, hand_counts: [13, 13, 13, 13] };
+    root.render(<>
+      <Hud st={st} players={players} roomCode="ROOM7" gameStatus="active" connected density="regular" />
+      <SeatPanel player={me} st={st} mySeat={0} turnDeadline={deadline} turnPhase={deadline ? "normal" : "dealing"} turnDuration={30} turnSeat={0} />
+    </>);
+  });
+  await draw(null, null);
+  expect(container.querySelector('[data-testid="turn-timer"]')).toBeNull();
+  expect(container.querySelector(".seat-panel-active")).toBeNull();
+  expect(container.textContent).not.toContain("Your turn");
+  await draw(0, "2099-01-01T00:00:30.000Z");
+  expect(container.querySelector('[data-testid="turn-timer"]')).not.toBeNull();
+  expect(container.querySelector(".seat-panel-active")).not.toBeNull();
+  expect(container.textContent).toContain("Your turn");
+});
+
 test("mini seat panel keeps the name, card count, dealer and online badges with full details in the tooltip", async () => {
   const player = { seat: 0, team: 0, user_id: "me", username: "me", online: true, is_bot: false };
   const st = { ...makeState([4, 3]), dealer: 0, hand_counts: [5, 5, 5, 5] };

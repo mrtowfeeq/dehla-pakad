@@ -466,6 +466,8 @@ async def play_to_round_end(service, game):
         gid = game["id"]
         if s["phase"] == "trump_select":
             await service.handle(UIDS[s["trump_selector"]], {"game_id": gid, "action": "select_trump", "suit": "S"})
+            for uid in UIDS:
+                await service.confirm_deal(uid, {"game_id": gid, "round": s["round_no"]})
         elif s["phase"] == "playing":
             seat = s["turn"]
             card = legal_cards(s["hands"][seat], s["trick"])[0]

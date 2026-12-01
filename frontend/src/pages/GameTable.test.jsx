@@ -1,6 +1,6 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
-import { tableTrick, useLastTrickFlash } from "./GameTable";
+import { tableTrick, turnState, useLastTrickFlash } from "./GameTable";
 
 // GameTable pulls in the router, app context, sockets and Clerk; only its small helpers are tested here.
 jest.mock("react-router-dom", () => ({ useNavigate: () => () => {}, useParams: () => ({}) }));
@@ -53,6 +53,19 @@ describe("tableTrick (instant card play)", () => {
 
   test("outside play (e.g. trump selection) a tapped card is never shown", () => {
     expect(tableTrick(st({ phase: "trump_select" }), "AS", null).mine).toBeNull();
+  });
+});
+
+describe("turnState", () => {
+  test("while the server waits for the deal it is nobody's turn, and the server's state is not changed", () => {
+    const g = { turn_phase: "dealing", state: st({ turn: 0 }) };
+    expect(turnState(g)).toEqual({ ...g.state, turn: null });
+    expect(g.state.turn).toBe(0);
+  });
+
+  test.each(["normal", "grace", null, undefined])("otherwise (turn phase %s) the state is used as it is", (turn_phase) => {
+    const g = { turn_phase, state: st({ turn: 0 }) };
+    expect(turnState(g)).toBe(g.state);
   });
 });
 

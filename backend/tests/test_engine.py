@@ -38,12 +38,14 @@ def test_deck_has_52_unique_cards():
 
 def test_each_player_receives_13_cards_and_staged_dealing():
     m = Match.new(dealer=0, target=5)
-    assert [len(h) for h in m.s["hands"]] == [5, 5, 5, 5]
-    assert m.s["deal_stage"] == 1 and m.s["phase"] == "trump_select"
+    assert [len(h) for h in m.s["hands"]] == [0, 5, 0, 0]
+    assert m.s["deal_stage"] == 0 and m.s["phase"] == "trump_select"
     m.select_trump(1, "H")
-    assert [len(h) for h in m.s["hands"]] == [13] * 4
+    assert [len(h) for h in m.s["hands"]] == [13] * 4 and m.s["deal_stage"] == 3
     deals = [e for e in m.s["events"] if e["type"] == "deal"]
-    assert [e["cards_each"] for e in deals] == [5, 4, 4]
+    assert [(e["stage"], e["cards_each"]) for e in deals] == [(1, 5), (1, 5), (2, 4), (3, 4)]
+    # The selector's five come before the trump choice; everything else is dealt after it.
+    assert [e["type"] for e in m.s["events"]] == ["deal", "trump", "deal", "deal", "deal"]
     all_cards = sum(m.s["hands"], [])
     assert len(set(all_cards)) == 52
 
@@ -51,7 +53,7 @@ def test_each_player_receives_13_cards_and_staged_dealing():
 def test_deal_order_follows_5_4_4_from_dealer_right():
     hands = rotate_deck_hands()
     m = Match.new(dealer=2, target=5, deck=deck_for_hands(hands, 2))
-    assert m.s["hands"][3] == hands[3][:5]
+    assert m.s["hands"] == [[], [], [], hands[3][:5]]
     m.select_trump(3, "C")
     for seat in range(4):
         assert m.s["hands"][seat] == hands[seat]
@@ -328,7 +330,7 @@ def test_full_random_match_reaches_target(seed):
             assert r["type"] in (NORMAL, KOTH, GRAND_SLAM)
             m.next_round()
             rounds += 1
-            assert sum(len(h) for h in m.s["hands"]) == 20
+            assert [len(h) for h in m.s["hands"]] == [5 if p == m.s["trump_selector"] else 0 for p in range(4)]
         tens_total = len(m.s["tens"][0]) + len(m.s["tens"][1])
         assert tens_total <= 4
         assert sum(m.s["tricks_won"]) == len(m.s["tricks"]) <= 13

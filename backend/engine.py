@@ -109,16 +109,21 @@ class Match:
                  gs_eligible=None, gs_pending=False, gs_decided=False, gs_declared=None, auto_koth_pending=None,
                  result=None,
                  turn=None, phase="trump_select", trump_selector=right_of(s["dealer"]), events=[])
-        self._deal()
+        # Only the trump selector gets cards before trump is chosen (see select_trump for the rest).
+        self._deal(0, [s["trump_selector"]])
 
-    def _deal(self):
+    def _deal(self, stage, seats):
         s = self.s
-        n = DEAL_STAGES[s["deal_stage"]]
-        for seat in deal_order(s["dealer"]):
+        n = DEAL_STAGES[stage]
+        for seat in seats:
             s["hands"][seat].extend(s["deck"][:n])
             s["deck"] = s["deck"][n:]
-        s["deal_stage"] += 1
-        self._event("deal", stage=s["deal_stage"], cards_each=n)
+        # A stage counts once every player has its cards, so it stays 0 until trump is chosen. Browser tabs
+        # opened before this rule was enforced rely on that: after trump they reveal only the cards of the
+        # stages that were added, so counting the selector's five as stage 1 would hide five of the others'.
+        if all(s["hands"]):
+            s["deal_stage"] = stage + 1
+        self._event("deal", stage=stage + 1, cards_each=n)
 
     def _event(self, kind, **data):
         self.s["seq"] += 1
@@ -142,8 +147,14 @@ class Match:
             raise GameError("Invalid suit")
         s["trump"] = trump
         self._event("trump", seat=seat, suit=trump)
-        self._deal()
-        self._deal()
+        order = deal_order(s["dealer"])
+        # The other three players' first five. Rounds saved before this rule was enforced may already
+        # have dealt them, so only empty hands are filled.
+        waiting = [p for p in order if not s["hands"][p]]
+        if waiting:
+            self._deal(0, waiting)
+        self._deal(1, order)
+        self._deal(2, order)
         s["phase"] = "playing"
         s["turn"] = s["trump_selector"]
 

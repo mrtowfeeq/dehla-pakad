@@ -5,7 +5,7 @@ import json
 import random
 import sys
 
-from ws_auth import connect_authenticated
+from ws_auth import connect_authenticated, deal_complete
 
 sys.path.insert(0, "/app/backend/tests")
 import e2e_match  # noqa: E402
@@ -28,7 +28,9 @@ async def main():
             async for raw in p.ws:
                 m = json.loads(raw)
                 if m["type"] == "game_state":
-                    p.state = m["state"]
+                    p.state, p.dealing = m["state"], m["turn_phase"] == "dealing"
+                if deal_complete(m):
+                    await p.ws.send(deal_complete(m))
         asyncio.create_task(rd())
     await asyncio.sleep(2)
     for p in ps:
@@ -46,7 +48,7 @@ async def main():
             a, msg = by[st["trump_selector"]], {"action": "select_trump", "suit": "H"}
         elif ph == "playing":
             a = by[st["turn"]]
-            if not a.state["legal"]:
+            if a.dealing or not a.state["legal"]:
                 continue
             msg = {"action": "play", "card": rng.choice(a.state["legal"])}
         elif ph == "koth_decision":

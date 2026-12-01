@@ -7,8 +7,16 @@
 #
 # Only releases that were live before (marked DEPLOYED by deploy.sh) can be rolled back to; a release that
 # was built but never switched to, or that failed, is refused (to go forward, use deploy.sh). If the target
-# does not come up healthy it is marked FAILED and the release that was running is restored. Database
-# changes made by newer releases are additive (new fields, collections, indexes), which older code ignores.
+# does not come up healthy it is marked FAILED and the release that was running is restored.
+#
+# Older code ignores most database changes made by newer releases (new fields, collections, indexes), but
+# not all of them. WARNING: releases before the trump-selection dealing release (no DEAL_CONFIRM_LIMIT in
+# backend/game_service.py) misinterpret the existing deal_stage field of a match saved during trump
+# selection and can deal the wrong number of cards. Do not roll back to one of them while any match is
+# active: wait until all active matches have finished, and never use --allow-active for that rollback. This
+# script does not check for this incompatibility. See deploy/README.md, section 10 (it also covers the
+# automatic rollback in deploy.sh).
+#
 # Refused while matches, lobbies or queued players are in progress, unless --allow-active is given and
 # confirmed by typing. If the database shows nothing in progress but the running backend cannot report or
 # drain its queue, --queue-unknown (typed confirmation) is needed instead; it never overrides matches or

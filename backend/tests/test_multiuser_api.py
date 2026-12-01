@@ -150,7 +150,7 @@ class TestPrivateFlow:
         st = views[0][1]["state"]
         assert st["dealer"] == 1 and st["trump_selector"] == 2 and st["phase"] == "trump_select"
         hands = {s: set(v["state"]["hand"]) for s, (p, v) in views.items()}
-        assert all(len(h) == 5 for h in hands.values())
+        assert {s: len(h) for s, h in hands.items()} == {0: 0, 1: 0, 2: 5, 3: 0}  # only the selector
         for s, (p, v) in views.items():
             payload = json.dumps({k: x for k, x in v["state"].items() if k not in ("hand", "legal", "partner_hand")})
             for os_, h in hands.items():
@@ -175,6 +175,13 @@ class TestPrivateFlow:
         gs = [m for m in msgs if m["type"] == "game_state"]
         assert gs and gs[-1]["state"]["trump"] == "S" and len(gs[-1]["state"]["hand"]) == 13
         assert gs[-1]["state"]["phase"] == "playing"
+        # The first turn starts only once every player has confirmed the deal.
+        assert gs[-1]["turn_phase"] == "dealing" and gs[-1]["turn_deadline"] is None
+        confirmation = {"type": "deal_complete", "game_id": gid, "round": gs[-1]["state"]["round_no"]}
+        for p in bs.values():
+            asyncio.run(ws_collect(p, [confirmation], wait=0.5))
+        v = bs[0].api("GET", f"/games/{gid}").json()
+        assert v["turn_phase"] == "normal" and v["turn_deadline"]
 
     def test_07_ws_out_of_turn_and_illegal(self):
         bs, gid = ST["by_seat"], ST["gid"]

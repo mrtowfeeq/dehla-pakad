@@ -4,7 +4,7 @@ import json
 import random
 import sys
 
-from ws_auth import connect_authenticated
+from ws_auth import connect_authenticated, deal_complete
 
 sys.path.insert(0, "/app/backend/tests")
 import e2e_match as e  # noqa: E402
@@ -25,6 +25,9 @@ async def main():
         if m.get("type") == "match_cancelled":
             print("cancelled"); return
         if m.get("type") != "game_state":
+            continue
+        if deal_complete(m):
+            await ws.send(deal_complete(m))
             continue
         st = m["state"]; me = st["my_seat"]
         if st["phase"] == "match_over":

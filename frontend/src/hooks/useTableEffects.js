@@ -13,6 +13,8 @@ export const TRICK_ARRIVE_MS = 1900;
 export const TRICK_BURST_MS = 1000;
 export const prefersReducedMotion = () => !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 
+const dealId = (g) => `${g.game_id}:${g.state.round_no}:${g.state.deal_stage}`;
+
 // Turns authoritative server state transitions into synchronized sounds + client-side animations.
 // localPlays: the table already played the "place" sound when you tapped your card (instant play), so the
 // sound is not repeated when the server confirms it.
@@ -20,6 +22,11 @@ export function useTableEffects(g, onPresence, { localPlays = false } = {}) {
   const st = g?.state;
   const prev = useRef(null);
   const prevPlayers = useRef(null);
+  const prevWaiting = useRef(false);
+  // The latest deal (game, round, stage) to show, and the latest one that has been shown completely.
+  // `dealing` alone cannot tell: it is still false in the first render with newly dealt cards.
+  const latestDeal = useRef(null);
+  const [shownDeal, setShownDeal] = useState(null);
   const timers = useRef([]);
   const queueEnd = useRef(0);
   const [flying, setFlying] = useState([]);
@@ -64,7 +71,7 @@ export function useTableEffects(g, onPresence, { localPlays = false } = {}) {
       t += rm ? 0 : perPacket;
     });
     queueEnd.current = now + t + 360;
-    later(() => { if (performance.now() >= queueEnd.current - 10) setDealing(false); }, t + 380);
+    later(() => { if (performance.now() >= queueEnd.current - 10) { setDealing(false); setShownDeal(latestDeal.current); } }, t + 380);
   };
 
   useEffect(() => {
@@ -85,19 +92,37 @@ export function useTableEffects(g, onPresence, { localPlays = false } = {}) {
     if (!st) return;
     const p = prev.current;
     prev.current = st;
+    // The server holds the first turn until every player has seen the deal.
+    const waiting = g.turn_phase === "dealing";
+    const wasWaiting = prevWaiting.current;
+    prevWaiting.current = waiting;
     if (g.status !== "active" && st.phase !== "match_over") return;
     const my = st.my_seat;
     const myTeam = my % 2;
     const order = [0, 1, 2, 3].map((i) => (st.dealer + 1 + i) % 4);
     const sameRound = p && p.round_no === st.round_no;
 
-    // Dealing follows the real 5 + 4 + 4 sequence, one card at a time from the dealer's right.
+    // Dealing follows the real 5 + 4 + 4 sequence, one card at a time from the dealer's right. Only the
+    // trump selector has cards before trump is chosen; the other first fives are dealt right after it.
+    // deal_stage counts the stages every player has, so it is still 0 while the selector holds five. (It is
+    // 1, with five cards each, for a round saved by the previous version.)
     const fromStage = sameRound ? p.deal_stage : p ? 0 : st.phase === "trump_select" ? 0 : st.deal_stage;
-    if (st.deal_stage > fromStage) {
+    const deal = dealId(g);
+    const choosingTrump = st.phase === "trump_select";
+    if (st.deal_stage > fromStage || (choosingTrump && !sameRound)) {
+      latestDeal.current = deal;
       const packets = [];
-      for (let s = fromStage; s < st.deal_stage; s++) order.forEach((seat) => packets.push({ seat, n: STAGES[s] }));
+      if (choosingTrump) {
+        order.filter((seat) => st.hand_counts[seat] > 0).forEach((seat) => packets.push({ seat, n: STAGES[0] }));
+      } else {
+        for (let s = fromStage; s < st.deal_stage; s++) {
+          // The selector's first five were already dealt if this client saw the trump selection.
+          const seats = s === 0 && sameRound ? order.filter((seat) => p.hand_counts[seat] === 0) : order;
+          seats.forEach((seat) => packets.push({ seat, n: STAGES[s] }));
+        }
+      }
       const known = sameRound ? new Set(p.hand) : new Set();
-      const fresh = fromStage === 0;
+      const fresh = !sameRound;
       if (fresh && !prefersReducedMotion()) {
         later(() => sound.play("shuffle"), afterDeal());
         later(() => sound.play("cut"), afterDeal() + 1150);
@@ -107,6 +132,9 @@ export function useTableEffects(g, onPresence, { localPlays = false } = {}) {
       }
       scheduleDeal(packets, st.hand.filter((c) => !known.has(c)), my, fresh ? 85 : 48, fresh ? 150 : 100, fresh ? 1750 : 420);
       if (st.phase === "trump_select" && st.trump_selector === my) later(() => sound.play("turn"), afterDeal() + 100);
+    } else if (latestDeal.current !== deal) {
+      latestDeal.current = deal; // nothing to animate, e.g. after a page refresh
+      setShownDeal(deal);
     }
     if (!p) return;
 
@@ -153,7 +181,7 @@ export function useTableEffects(g, onPresence, { localPlays = false } = {}) {
           else if (p.tens[wTeam].length < 3 && st.tens[wTeam].length >= 3) later(() => sound.play("third_ten"), afterLanding);
         }
       }
-      if (st.phase === "playing" && st.turn === my && (p.turn !== my || p.phase !== "playing")) {
+      if (st.phase === "playing" && st.turn === my && !waiting && (p.turn !== my || p.phase !== "playing" || wasWaiting)) {
         later(() => sound.play("turn"), (completed ? 1600 : 250) + afterDeal());
       }
     }
@@ -181,5 +209,8 @@ export function useTableEffects(g, onPresence, { localPlays = false } = {}) {
   }, [st]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const stop = () => { timers.current.forEach(clearTimeout); timers.current = []; sound.stopAll(); setFlying([]); setTenFlights([]); setTrickWin(null); };
-  return { flying, pending, hidden, dealing, tenFlights, trickWin, announce, stop };
+  // The round whose whole deal has been shown: the last card has landed and nothing is still moving.
+  const dealtRound = st && st.deal_stage === STAGES.length && shownDeal === dealId(g) && !dealing && pending.every((n) => n === 0)
+    ? st.round_no : null;
+  return { flying, pending, hidden, dealing, dealtRound, tenFlights, trickWin, announce, stop };
 }

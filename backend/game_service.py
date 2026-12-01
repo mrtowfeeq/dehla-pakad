@@ -32,6 +32,10 @@ TurnDuration = Literal[15, 20, 30, 45, 60]
 DEFAULT_TURN_DURATION = 30
 PUBLIC_TURN_DURATION = 30
 TURN_GRACE_SECONDS = 5
+# After trump is chosen the first turn starts once every human player's client has finished showing the
+# deal (turn_phase "dealing", see _begin_dealing). This is only the safety limit for a missing
+# confirmation (closed tab, lost connection), so a match can never wait forever.
+DEAL_CONFIRM_LIMIT = 12
 # Timer outcomes that already changed the game, so a racing player or bot action must not also apply.
 TIMEOUT_ACTIONS = ("auto_play", "auto_decision", "forfeit", "error")
 EMOJIS = {"👏", "😂", "🔥", "😮", "😢", "🙏", "👍", "😎"}
@@ -273,6 +277,9 @@ class GameService:
         self.timers: dict[str, asyncio.Task] = {}
         self.turn_timers: dict[str, asyncio.Task] = {}
         self.turn_timer_tokens: dict[str, tuple] = {}
+        # game_id -> (turn_id, seats that finished showing the deal). Memory only: after a restart every
+        # client reconnects and confirms again, while the saved deal_deadline keeps its original time.
+        self.deal_confirmations: dict[str, tuple[str, set[int]]] = {}
         self.bot_tasks: dict[str, asyncio.Task] = {}
         # Called as on_game_end(game_id, room_code) once a match has finished (server.py: close its voice
         # channel). Always run outside the per-match lock, see _run_game_end_hook.
@@ -299,7 +306,7 @@ class GameService:
                 await self.db.games.update_one(self._scope({"id": doc["id"]}), {"$set": {
                     "turn_duration": doc["turn_duration"], "turn_id": doc.get("turn_id"),
                     "turn_deadline": doc.get("turn_deadline"), "turn_phase": doc.get("turn_phase"),
-                    "turn_grace_deadline": doc.get("turn_grace_deadline"),
+                    "turn_grace_deadline": doc.get("turn_grace_deadline"), "deal_deadline": doc.get("deal_deadline"),
                 }})
             self._schedule_turn_timeout(doc)
             # Recovery: finish any medal award that was stored but not applied before a restart (no repeats).
@@ -379,7 +386,7 @@ class GameService:
                 await self.db.games.update_one(self._scope({"id": gid}), {"$set": {
                     "turn_duration": game["turn_duration"], "turn_id": game.get("turn_id"),
                     "turn_deadline": game.get("turn_deadline"), "turn_phase": game.get("turn_phase"),
-                    "turn_grace_deadline": game.get("turn_grace_deadline"),
+                    "turn_grace_deadline": game.get("turn_grace_deadline"), "deal_deadline": game.get("deal_deadline"),
                 }})
             self._schedule_turn_timeout(game)
         if game and game.get("state", {}).get("phase") == "match_over":
@@ -628,7 +635,10 @@ class GameService:
                 try:
                     if action == "select_trump":
                         m.select_trump(seat, str(msg.get("suit", "")))
+                        self._begin_dealing(game)
                     elif action == "play":
+                        if game.get("turn_phase") == "dealing":
+                            raise GameError("Cards are still being dealt")
                         m.play(seat, str(msg.get("card", "")))
                     elif action == "koth":
                         m.koth_decide(seat, bool(msg.get("declare")))
@@ -656,8 +666,10 @@ class GameService:
                 return {"type": "error", "message": "Turn expired during a decision. The match was forfeited."}
             return {"type": "error", "message": "Turn expired, but the game engine could not recover the turn."}
         if action_error:
-            if timeout_outcome == "grace":
+            if timeout_outcome in ("grace", "turn_started"):
                 await self.broadcast(game)
+            if timeout_outcome == "turn_started":
+                self.kick_bots(gid)
             return {"type": "error", "message": action_error}
         if exit_requested:
             return await self.cancel(gid, uid)
@@ -710,7 +722,13 @@ class GameService:
             game["turn_deadline"] = None
             game["turn_phase"] = None
             game["turn_grace_deadline"] = None
+            game["deal_deadline"] = None
             return
+        if self._waiting_for_deal(game, key):
+            return  # only _start_first_turn may end this wait
+        self._start_turn_clock(game, key)
+
+    def _start_turn_clock(self, game, key):
         duration = game.get("turn_duration", DEFAULT_TURN_DURATION)
         if duration not in TURN_DURATIONS:
             duration = DEFAULT_TURN_DURATION
@@ -719,6 +737,74 @@ class GameService:
         game["turn_deadline"] = utc_iso(self.clock() + duration)
         game["turn_phase"] = "normal"
         game["turn_grace_deadline"] = None
+        game["deal_deadline"] = None
+
+    @staticmethod
+    def _waiting_for_deal(game, key):
+        """True while turn `key` waits for the clients to finish showing the deal."""
+        return (game.get("turn_phase") == "dealing" and game.get("turn_id") == key
+                and deadline_timestamp(game.get("deal_deadline")) is not None)
+
+    def _human_seats(self, game):
+        seats = {self._valid_seat(p.get("seat")) for p in game.get("players", ()) if not p.get("is_bot")}
+        return seats - {None}
+
+    def _begin_dealing(self, game):
+        """Trump was just confirmed: hold the first turn until the deal has been shown.
+
+        Must follow Match.select_trump with no await in between. get() repairs a missing turn deadline
+        without the match lock, so a reconnect in that gap would start the first turn's timer early."""
+        key = self._turn_key(game)
+        if key is None or not self._human_seats(game):
+            return  # nobody to wait for: _after_change starts the turn normally
+        game["turn_id"] = key
+        game["turn_phase"] = "dealing"
+        game["turn_deadline"] = None
+        game["turn_grace_deadline"] = None
+        game["deal_deadline"] = utc_iso(self.clock() + DEAL_CONFIRM_LIMIT)
+        self.deal_confirmations[game["id"]] = (key, set())
+        self._schedule_turn_timeout(game)
+
+    async def confirm_deal(self, uid, msg):
+        """A player's client finished showing the deal. Anything that does not match is ignored: the sender
+        must hold a human seat in this match, for the round that is being dealt, while it is waiting."""
+        gid, round_no = msg.get("game_id"), msg.get("round")
+        game = self.games.get(gid) if isinstance(gid, str) else None
+        seat = self.seat_of(game, uid) if game else None
+        if seat is None or not isinstance(round_no, int) or isinstance(round_no, bool):
+            return
+        started = False
+        async with self.locks[gid]:
+            if (game.get("status") != "active" or seat not in self._human_seats(game)
+                    or not self._waiting_for_deal(game, self._turn_key(game))
+                    or round_no != game["state"].get("round_no")):
+                return
+            # At or past the safety limit the fallback wins, even if this message got the lock first.
+            started = await self._advance_turn_timer_locked(game) == "turn_started"
+            if not started:
+                turn_id, seats = self.deal_confirmations.get(gid) or (None, set())
+                if turn_id != game["turn_id"]:
+                    seats = set()  # first confirmation since a restart
+                seats.add(seat)
+                self.deal_confirmations[gid] = (game["turn_id"], seats)
+                if self._human_seats(game) <= seats:
+                    started = await self._start_first_turn(game, "confirmed")
+        if started:
+            await self.broadcast(game)
+            self.kick_bots(gid)
+
+    async def _start_first_turn(self, game, reason):
+        """End the dealing wait and start the first turn with its full duration. Call with the match lock
+        held. The phase changes before the first await, so it can only happen once per deal."""
+        if not self._waiting_for_deal(game, self._turn_key(game)):
+            return False
+        _, seats = self.deal_confirmations.pop(game["id"], (None, set()))
+        self._start_turn_clock(game, game["turn_id"])
+        self._schedule_turn_timeout(game)  # replaces the safety-limit timer
+        await self._persist_turn_timing(game)
+        await self._log(game["id"], "first_turn_started", self._turn_seat(game),
+                        {"reason": reason, "confirmed_seats": sorted(seats), "turn_id": game["turn_id"]})
+        return True
 
     def _ensure_turn_deadline(self, game):
         previous_duration = game.get("turn_duration")
@@ -735,8 +821,11 @@ class GameService:
             game["turn_deadline"] = None
             game["turn_phase"] = None
             game["turn_grace_deadline"] = None
+            game["deal_deadline"] = None
             return (previous_duration != duration or previous_turn_id is not None
                     or any(value is not None for value in previous_timing))
+        if self._waiting_for_deal(game, key):
+            return previous_duration != duration  # no deadline on purpose: nothing to repair
         deadline = deadline_timestamp(game.get("turn_deadline"))
         if game.get("turn_id") != key or deadline is None:
             self._assign_turn_deadline(game)
@@ -754,6 +843,8 @@ class GameService:
                 or previous_timing != (game.get("turn_deadline"), game.get("turn_phase"), game.get("turn_grace_deadline")))
 
     def _timer_deadline_value(self, game):
+        if game.get("turn_phase") == "dealing":
+            return game.get("deal_deadline")
         if game.get("turn_phase") == "grace":
             return game.get("turn_grace_deadline")
         return game.get("turn_deadline")
@@ -770,6 +861,7 @@ class GameService:
             "turn_duration": game.get("turn_duration", DEFAULT_TURN_DURATION),
             "turn_id": game.get("turn_id"), "turn_deadline": game.get("turn_deadline"),
             "turn_phase": game.get("turn_phase"), "turn_grace_deadline": game.get("turn_grace_deadline"),
+            "deal_deadline": game.get("deal_deadline"),
         }})
 
     def _schedule_turn_timeout(self, game):
@@ -832,6 +924,8 @@ class GameService:
         if (game.get("status") != "active" or not expected_token
                 or self._timer_token(game) != expected_token or not self._deadline_expired(game)):
             return None
+        if game.get("turn_phase") == "dealing":
+            return "turn_started" if await self._start_first_turn(game, "time_limit") else None
         if game.get("turn_phase") == "normal":
             normal_deadline = deadline_timestamp(game.get("turn_deadline"))
             if normal_deadline is None:
@@ -884,6 +978,7 @@ class GameService:
             if expired_phase == "trump_select":
                 data = {"suit": bots.choose_trump(match.s["hands"][seat])}
                 match.select_trump(seat, data["suit"])
+                self._begin_dealing(game)
             elif expired_phase == "koth_decision":
                 data = {"declare": False}
                 match.koth_decide(seat, False)
@@ -927,11 +1022,14 @@ class GameService:
             await self.db.games.update_one(self._scope({"id": gid}), {"$set": {"state": game["state"], "status": "cancelled",
                                                                   "cancelled_by": uid, "updated_at": game["updated_at"],
                                                                   "turn_id": None, "turn_deadline": None,
-                                                                  "turn_phase": None, "turn_grace_deadline": None}})
+                                                                  "turn_phase": None, "turn_grace_deadline": None,
+                                                                  "deal_deadline": None}})
             game["turn_id"] = None
             game["turn_deadline"] = None
             game["turn_phase"] = None
             game["turn_grace_deadline"] = None
+            game["deal_deadline"] = None
+            self.deal_confirmations.pop(gid, None)
             self._cancel_turn_timeout(gid)
             await self.db.rooms.update_one(self._scope({"code": game["room_code"]}), {"$set": {"status": "cancelled"}})
             await self._log(gid, "exit_match", seat, {})
@@ -954,8 +1052,8 @@ class GameService:
     def _bot_turn(self, game):
         s = game["state"]
         bot_seats = {p["seat"] for p in game["players"] if p.get("is_bot")}
-        if not bot_seats:
-            return None
+        if not bot_seats or game.get("turn_phase") == "dealing":
+            return None  # kicked again when the first turn starts
         team_is_bots = lambda t: {t, t + 2} <= bot_seats
         if s["phase"] == "trump_select" and s["trump_selector"] in bot_seats:
             return "select_trump", s["trump_selector"]
@@ -979,11 +1077,10 @@ class GameService:
             if not game or not self._bot_turn(game):
                 return
             s = game["state"]
-            # Pace bots to the table: let clients finish dealing / trick-collection animations first.
+            # Pace bots to the table: let clients finish the selector's deal / trick-collection animations
+            # first. The first lead needs no pause for the deal: its turn only starts after it.
             if s["phase"] == "trump_select":
                 delay = 4.5
-            elif s["phase"] == "playing" and not s["tricks"] and not s["trick"]:
-                delay = 3.6
             elif s["phase"] == "playing" and not s["trick"] and s["tricks"]:
                 delay = 1.9
             else:
@@ -1012,6 +1109,7 @@ class GameService:
                         if action == "select_trump":
                             data["suit"] = bots.choose_trump(m.s["hands"][seat])
                             m.select_trump(seat, data["suit"])
+                            self._begin_dealing(game)
                         elif action == "play":
                             data["card"] = bots.choose_card(m.s, seat)
                             m.play(seat, data["card"])
@@ -1060,7 +1158,7 @@ class GameService:
                 "state": s, "status": game["status"], "updated_at": game["updated_at"],
                 "turn_duration": game["turn_duration"], "turn_id": game.get("turn_id"),
                 "turn_deadline": game.get("turn_deadline"), "turn_phase": game.get("turn_phase"),
-                "turn_grace_deadline": game.get("turn_grace_deadline"),
+                "turn_grace_deadline": game.get("turn_grace_deadline"), "deal_deadline": game.get("deal_deadline"),
                 "next_round_at": game.get("next_round_at"), "medal_rounds": game.get("medal_rounds") or [],
             }})
             if self.medals is not None and await self.medals.award_all(game):
@@ -1081,6 +1179,8 @@ class GameService:
         game["turn_deadline"] = None
         game["turn_phase"] = None
         game["turn_grace_deadline"] = None
+        game["deal_deadline"] = None
+        self.deal_confirmations.pop(game["id"], None)
         self._cancel_turn_timeout(game["id"])
         game["finished_at"] = game.get("finished_at") or game.get("updated_at") or now_iso()
         game["updated_at"] = game["finished_at"]
@@ -1097,6 +1197,7 @@ class GameService:
             "state": s, "status": "finished", "updated_at": game["updated_at"],
             "finished_at": game["finished_at"], "result_summary": summary, "medal_rounds": game.get("medal_rounds") or [],
             "turn_id": None, "turn_deadline": None, "turn_phase": None, "turn_grace_deadline": None,
+            "deal_deadline": None,
         }})
         match = {
             "id": str(uuid.uuid4()), "env": self.env or game.get("env"), "game_id": game["id"], "room_code": game["room_code"], "is_public": game.get("is_public", False), "has_bots": game.get("has_bots", False),

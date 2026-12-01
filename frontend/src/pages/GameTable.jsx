@@ -20,6 +20,7 @@ import { ChatPanel, ReactionBar } from "@/components/Chat";
 import { PlayingCard } from "@/components/PlayingCard";
 import { VoicePanel } from "@/components/voice/VoicePanel";
 import { useGameSync } from "@/hooks/useGameSync";
+import { useDealConfirmation } from "@/hooks/useDealConfirmation";
 import { useTableDensity } from "@/hooks/useTableDensity";
 import { isGameSnapshot, mergeGameSnapshot } from "@/lib/gameSnapshot";
 import { useLastTrickFlash } from "@/hooks/useLastTrickFlash";
@@ -38,6 +39,12 @@ export function tableTrick(st, optimistic, flash) {
   const trickCards = mine ? [...st.trick, [st.my_seat, mine]] : st.trick.length ? st.trick : flash ? flash.cards : [];
   const winner = !mine && !st.trick.length && flash ? flash.winner : null;
   return { mine, trickCards, winner };
+}
+
+// The state used for everything that shows or allows a turn. While the server waits for the deal to be shown
+// to every player ("dealing"), the first turn has not started, so it is nobody's turn yet.
+export function turnState(g) {
+  return g.turn_phase === "dealing" ? { ...g.state, turn: null } : g.state;
 }
 
 function PhaseLayer({ g, st, act, nameOf, dealing, center, serverOffsetMs = 0 }) {
@@ -91,6 +98,7 @@ export default function GameTable() {
   const { resolvedTheme, setTheme } = useTheme();
   const fx = useTableEffects(g, (pl) => (pl.online ? toast.success(`${pl.username} reconnected`) : toast(`${pl.username} disconnected — waiting for them to return`)), { localPlays: true });
   useGameSync(gameId, connected, send);
+  useDealConfirmation(g, fx.dealtRound, connected, send);
   const { density, narrow } = useTableDensity();
 
   useEffect(() => {
@@ -197,7 +205,8 @@ export default function GameTable() {
     } catch (error) { toast.error(errMsg(error)); }
   };
   const nameOf = (seat) => g.players.find((p) => p.seat === seat)?.username;
-  const myTurn = st.phase === "playing" && st.turn === st.my_seat;
+  const turnSt = turnState(g);
+  const myTurn = st.phase === "playing" && turnSt.turn === st.my_seat;
   const { mine, trickCards, winner } = tableTrick(st, optimistic, flash);
   // Short screens (phones ≤ 700px high) slim the partner's panel; landscape phones (≤ 500px high) slim every
   // panel and move the bottom row ("You" panel and turn pill) beside the hand. Desktop is unchanged.
@@ -205,7 +214,7 @@ export default function GameTable() {
   const compactTop = density !== "regular";
   const seatAt = (rel, horizontal, compact = false, mini = false) => {
     const p = g.players.find((x) => (x.seat - st.my_seat + 4) % 4 === rel);
-    return <SeatPanel player={p} st={st} mySeat={st.my_seat} reaction={reactions[p.user_id]} pending={fx.pending[p.seat] + (mine && p.seat === st.my_seat ? 1 : 0)}
+    return <SeatPanel player={p} st={turnSt} mySeat={st.my_seat} reaction={reactions[p.user_id]} pending={fx.pending[p.seat] + (mine && p.seat === st.my_seat ? 1 : 0)}
       dealing={fx.dealing} highlight={winner !== null && winner === p.seat} horizontal={horizontal} compact={compact} mini={mini}
       turnDeadline={g.status === "active" ? g.turn_deadline : null} turnPhase={g.turn_phase}
       turnGraceDeadline={g.turn_grace_deadline} turnDuration={g.turn_duration} serverOffsetMs={serverOffsetMs.current}
@@ -218,7 +227,7 @@ export default function GameTable() {
   ) : <span className="w-8 shrink-0" />;
   const turnIndicator = (
     <div className={`shrink-0 text-[11px] sm:text-xs font-semibold text-center ${narrow ? "" : "min-w-[72px]"}`} data-testid="turn-indicator">
-      {st.phase === "playing" && (myTurn
+      {st.phase === "playing" && turnSt.turn !== null && (myTurn
         ? <span className="inline-block px-3 py-1 rounded-full border border-amber-100/70 bg-gradient-to-r from-amber-300 to-amber-500 font-bold text-slate-950 shadow-[0_0_18px_rgba(251,191,36,.55)]">Your turn</span>
         : <span className="inline-block px-3 py-1 rounded-full border border-white/15 bg-black/50 text-white/85 max-w-[120px] truncate align-middle">{nameOf(st.turn)}</span>)}
     </div>
@@ -229,7 +238,7 @@ export default function GameTable() {
     {/* No "grain" texture here: it is a full-screen overlay-blended layer the browser had to recomposite on every
         animation frame, a real cost on phones for almost no visible difference over the dark table. */}
     <div className="game-shell fixed inset-0 overflow-hidden select-none flex flex-col" data-testid="game-table-container">
-      <Hud st={st} connected={connected} roomCode={g.room_code} gameStatus={g.status} players={g.players} density={density} narrow={narrow}
+      <Hud st={turnSt} connected={connected} roomCode={g.room_code} gameStatus={g.status} players={g.players} density={density} narrow={narrow}
         left={
           <DropdownMenu onOpenChange={(o) => sound.play(o ? "menu_open" : "menu_close")}>
             <DropdownMenuTrigger asChild>

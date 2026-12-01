@@ -10,7 +10,7 @@ import urllib.parse
 import urllib.request
 
 import requests
-from ws_auth import connect_authenticated
+from ws_auth import connect_authenticated, deal_complete
 from dotenv import load_dotenv
 from live_env import backend_env_file
 
@@ -56,6 +56,8 @@ async def reader(p, q):
         m = json.loads(raw)
         if m["type"] == "game_state":
             p.state = m
+        if deal_complete(m):
+            await p.ws.send(deal_complete(m))
         await q.put((p, m))
 
 
@@ -88,7 +90,8 @@ async def main():
     await asyncio.sleep(1.5)
     by_seat = {p.state["state"]["my_seat"]: p for p in ps}
     st0 = by_seat[0].state["state"]
-    assert st0["dealer"] == 2 and st0["trump_selector"] == 3 and all(len(p.state["state"]["hand"]) == 5 for p in ps)
+    assert st0["dealer"] == 2 and st0["trump_selector"] == 3
+    assert [len(by_seat[s].state["state"]["hand"]) for s in range(4)] == [0, 0, 0, 5]  # only the selector
 
     # privacy: no other player's cards ever in a player's payload
     def check_privacy():
@@ -121,6 +124,8 @@ async def main():
         elif st["phase"] == "playing":
             actor = by_seat[st["turn"]]
             mine = actor.state["state"]
+            if actor.state["turn_phase"] == "dealing":
+                continue  # the first turn starts once every player has confirmed the deal
             if mine["turn"] != mine["my_seat"] or not mine["legal"]:
                 continue
             # out-of-turn attempt must be rejected

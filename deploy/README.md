@@ -331,7 +331,39 @@ running backend and checks again right before switching (overrides as for a depl
 target does not come up healthy, it is marked `FAILED` and the release that was running is restored. A
 `FAILED` mark is permanent: if the cause was passing (for example a short database outage) and that release
 is known to be good, remove its `FAILED` file by hand before trying it again.
-Code-only: newer releases add fields, collections and indexes that older code ignores.
+Code-only: the database is not changed back. Older code ignores most of what newer releases add (fields,
+collections, indexes), but not every change is compatible with it:
+
+> **WARNING: rolling back past the trump-selection dealing release.** From this release on, only the trump
+> selector has cards (five) until trump is chosen. Releases before it have no `DEAL_CONFIRM_LIMIT` in
+> `backend/game_service.py`. When rolling back to one of them:
+>
+> - **Do not roll back while any match is active.** Wait until all active matches have finished.
+> - **Never use `--allow-active` for this rollback.**
+> - Why: the older backend misinterprets the existing `deal_stage` field of a match saved during trump
+>   selection (it expects all four players to have their first five cards already). It can then deal the
+>   wrong number of cards, for example 9, 14, 9 and 9 instead of 13 each, with 11 left in the deck. This
+>   is a new meaning for an existing field, not a new field, so the older code does not ignore it.
+>
+> **Deploying an older release with `deploy.sh` carries the same risk as `rollback.sh`.** Releases that
+> predate `DEAL_CONFIRM_LIMIT` may misinterpret matches saved during trump selection, and `deploy.sh` does
+> not check whether the release it deploys is older than the live one. When deploying one of them:
+>
+> - **Do not deploy it while any match is active.** Wait until all active matches have finished.
+> - **Do not bypass the active-match protection with `--allow-active`.**
+>
+> **Automatic rollback in `deploy.sh`:** if the new release cannot be restarted or fails its health check
+> (about 45 seconds or more), `deploy.sh` switches back to the previous release by itself **without
+> checking again for active matches**. Matches started during the deployment, while the new release was
+> running, could therefore be affected in the same way. After an automatic rollback to a release before
+> this one, check for active matches that were started during the deployment.
+
+To list the release folders this warning applies to (whether or not they were ever live):
+
+```bash
+grep -L DEAL_CONFIRM_LIMIT /opt/dehla-pakad/releases/*/backend/game_service.py
+```
+
 Database recovery (only for confirmed corruption): stop the backend; take a fresh dump of the current state
 (`backup.sh`); restore the chosen archive into a scratch database and check it; then restore into
 production with `--drop`, limited to the affected collections with `--nsInclude "<db>.<collection>"`, in a

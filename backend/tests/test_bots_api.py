@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import live_env  # noqa: E402
 
 BASE_URL = live_env.configure()  # skips unless RUN_LIVE_TESTS=1
-from ws_auth import connect_authenticated  # noqa: E402
+from ws_auth import connect_authenticated, deal_complete  # noqa: E402
 import e2e_match  # noqa: E402
 
 e2e_match.BASE = BASE_URL
@@ -142,6 +142,9 @@ async def _play(h, gid):
         if m["type"] == "error":
             res.setdefault("errors", []).append(m.get("message"))
         if m["type"] != "game_state":
+            continue
+        if deal_complete(m):
+            await ws.send(deal_complete(m))
             continue
         st = m["state"]
         me = st["my_seat"]

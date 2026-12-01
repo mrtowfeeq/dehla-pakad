@@ -68,12 +68,20 @@ def uid_for(seat):
     return f"u{seat}"
 
 
+async def confirm_deal(service, game, seats=range(4)):
+    """What each seat's client sends once it has shown the deal."""
+    for seat in seats:
+        await service.confirm_deal(uid_for(seat), {"game_id": game["id"], "round": game["state"]["round_no"]})
+
+
 async def act_once(service, game):
     """Perform the next required action as the correct player, declining every optional bonus."""
     s = game["state"]
     gid = game["id"]
     if s["phase"] == "trump_select":
-        return await service.handle(uid_for(s["trump_selector"]), {"game_id": gid, "action": "select_trump", "suit": "S"})
+        reply = await service.handle(uid_for(s["trump_selector"]), {"game_id": gid, "action": "select_trump", "suit": "S"})
+        await confirm_deal(service, game)
+        return reply
     if s["phase"] == "playing":
         seat = s["turn"]
         legal = service.view_for(game, uid_for(seat))["state"]["legal"]
@@ -230,6 +238,76 @@ def test_restart_restores_an_active_mid_trick_game_exactly_and_play_continues():
         legal = restored.view_for(again, uid_for(seat))["state"]["legal"]
         assert await restored.handle(uid_for(seat), {"game_id": again["id"], "action": "play", "card": legal[0]}) is None
         assert len(again["state"]["trick"]) == 2
+
+    run(case())
+
+
+def test_only_the_selector_gets_cards_until_trump_is_confirmed_across_broadcasts_reconnect_and_restart():
+    async def case():
+        service, game, db, sockets = await new_game(dealer=0)
+        gid = game["id"]
+        first_five = sorted(game["state"]["hands"][1])
+
+        def assert_waiting(message, seat):
+            state = message["state"]
+            assert state["phase"] == "trump_select" and state["deal_stage"] == 0 and state["trump"] is None
+            assert state["hand_counts"] == [0, 5, 0, 0]
+            assert sorted(state["hand"]) == (first_five if seat == 1 else [])
+            assert_private(message, seat)
+
+        # Rejected choices deal nothing.
+        for seat, suit in ((0, "S"), (2, "S"), (3, "S"), (1, "X")):
+            reply = await service.handle(uid_for(seat), {"game_id": gid, "action": "select_trump", "suit": suit})
+            assert reply["type"] == "error"
+        await service.broadcast(game)
+        for seat in range(4):
+            assert_waiting(sockets[uid_for(seat)].states()[-1], seat)
+            assert_waiting(service.view_for(game, uid_for(seat)), seat)  # what a refresh or reconnect gets
+
+        # A server restart keeps the same stage, and the deal then completes normally.
+        hub = Hub()
+        restored = GameService(db, hub, schedule_turn_timers=False)
+        await restored.load_active()
+        again = restored.games[gid]
+        fresh = {uid_for(seat): Socket() for seat in range(4)}
+        for seat in range(4):
+            assert_waiting(restored.view_for(again, uid_for(seat)), seat)
+            hub.add(uid_for(seat), fresh[uid_for(seat)])
+        assert await restored.handle("u1", {"game_id": gid, "action": "select_trump", "suit": "H"}) is None
+        for seat in range(4):
+            message = fresh[uid_for(seat)].states()[-1]
+            state = message["state"]
+            assert (state["phase"], state["trump"], state["deal_stage"], state["turn"]) == ("playing", "H", 3, 1)
+            assert len(state["hand"]) == 13 and state["hand_counts"] == [13] * 4
+            assert_private(message, seat)
+        assert set(first_five) <= set(again["state"]["hands"][1])
+        assert len(set(sum(again["state"]["hands"], []))) == 52
+
+    run(case())
+
+
+def test_bot_selector_chooses_trump_from_its_five_cards_then_everyone_is_dealt(monkeypatch):
+    async def case():
+        service, game, _, _ = await new_game(dealer=0)
+        game["players"][1]["is_bot"] = True
+        seen = []
+        original = game_service_module.bots.choose_trump
+
+        def choose(hand):
+            seen.append((len(hand), [len(h) for h in game["state"]["hands"]]))
+            return original(hand)
+
+        async def stop_after_trump(_):
+            # Let the bot choose trump, then end the loop before it leads the first trick.
+            if game["state"]["phase"] != "trump_select":
+                service.games.pop(game["id"], None)
+
+        monkeypatch.setattr(game_service_module.bots, "choose_trump", choose)
+        monkeypatch.setattr(service, "sleep", stop_after_trump)
+        await service._run_bots(game["id"])
+        s = game["state"]
+        assert seen == [(5, [0, 5, 0, 0])]
+        assert s["phase"] == "playing" and s["turn"] == 1 and [len(h) for h in s["hands"]] == [13] * 4
 
     run(case())
 
@@ -527,6 +605,7 @@ def test_approved_rule_expired_trump_selection_picks_the_strongest_suit_and_neve
         now = [1_000_000.0]
         service, game, _, _ = await new_game(now=now)
         first_five = list(game["state"]["hands"][1])
+        assert [len(h) for h in game["state"]["hands"]] == [0, 5, 0, 0]
         expected = game_service_module.bots.choose_trump(first_five)
         now[0] += game["turn_duration"] + TURN_GRACE_SECONDS + 1
         # A racing action from the selector after expiry is not applied on top of the default.
