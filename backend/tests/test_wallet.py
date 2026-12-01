@@ -1,117 +1,15 @@
 import asyncio
-import copy
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from pymongo.errors import DuplicateKeyError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fake_mongo import Collection  # noqa: E402
 from wallet import (DAILY_REWARDS, STARTING_COINS, STAKE_TIERS, TOPUP_AMOUNT, InsufficientCoins, Wallet,  # noqa: E402
                     WalletError, tier_view, winner_payout)
-
-
-def _get(doc, path):
-    value = doc
-    for part in path.split("."):
-        if not isinstance(value, dict):
-            return None
-        value = value.get(part)
-    return value
-
-
-def _matches(doc, query):
-    for field, expected in query.items():
-        if field == "$or":
-            if not any(_matches(doc, option) for option in expected):
-                return False
-            continue
-        actual = _get(doc, field)
-        if isinstance(expected, dict) and any(k.startswith("$") for k in expected):
-            for op, operand in expected.items():
-                if op == "$ne":
-                    if (operand in actual) if isinstance(actual, list) else actual == operand:
-                        return False
-                elif op == "$exists":
-                    if (actual is not None) != operand:
-                        return False
-                elif op == "$gte" and (actual is None or actual < operand):
-                    return False
-                elif op == "$lt" and (actual is None or actual >= operand):
-                    return False
-                elif op == "$lte" and (actual is None or actual > operand):
-                    return False
-        elif actual != expected:
-            return False
-    return True
-
-
-def _apply(doc, update):
-    for path, value in update.get("$set", {}).items():
-        doc[path] = copy.deepcopy(value)
-    for path, amount in update.get("$inc", {}).items():
-        doc[path] = doc.get(path, 0) + amount
-    for path, spec in update.get("$push", {}).items():
-        items = list(doc.get(path) or []) + list(spec["$each"])
-        doc[path] = items[spec["$slice"]:] if "$slice" in spec else items
-
-
-class Result:
-    def __init__(self, modified):
-        self.modified_count = modified
-        self.matched_count = modified
-
-
-class Users:
-    def __init__(self, docs):
-        self.docs = docs
-
-    async def find_one(self, query, projection=None):
-        return next((copy.deepcopy(d) for d in self.docs if _matches(d, query)), None)
-
-    async def update_one(self, query, update):
-        doc = next((d for d in self.docs if _matches(d, query)), None)
-        if doc is None:
-            return Result(0)
-        _apply(doc, update)
-        return Result(1)
-
-    async def find_one_and_update(self, query, update, projection=None, return_document=None):
-        doc = next((d for d in self.docs if _matches(d, query)), None)
-        if doc is None:
-            return None
-        _apply(doc, update)
-        return copy.deepcopy(doc)
-
-
-class Cursor:
-    def __init__(self, docs):
-        self.docs = docs
-
-    def sort(self, field, direction):
-        self.docs.sort(key=lambda d: d[field], reverse=direction == -1)
-        return self
-
-    def limit(self, n):
-        self.docs = self.docs[:n]
-        return self
-
-    async def to_list(self, n):
-        return self.docs[:n]
-
-
-class Ledger:
-    def __init__(self):
-        self.docs = []
-
-    async def insert_one(self, doc):
-        if any(d["env"] == doc["env"] and d["user_id"] == doc["user_id"] and d["key"] == doc["key"] for d in self.docs):
-            raise DuplicateKeyError("duplicate")
-        self.docs.append(copy.deepcopy(doc))
-
-    def find(self, query, projection=None):
-        return Cursor([{k: v for k, v in d.items() if k != "env"} for d in self.docs if _matches(d, query)])
 
 
 class Hub:
@@ -124,8 +22,8 @@ class Hub:
 
 class DB:
     def __init__(self, uids, coins=None):
-        self.users = Users([{"user_id": u, "env": "preview", **({"coins": coins[u]} if coins and u in coins else {})} for u in uids])
-        self.coin_ledger = Ledger()
+        self.users = Collection([{"user_id": u, "env": "preview", **({"coins": coins[u]} if coins and u in coins else {})} for u in uids])
+        self.coin_ledger = Collection(unique=("env", "user_id", "key"))
 
 
 class Clock:
@@ -191,8 +89,9 @@ def test_entries_then_winner_payout_once():
     # A retried start does not charge twice.
     assert run(wallet.collect_entries(list("abcd"), "chai", "G1")) == list("abcd")
     assert [coins_of(db, u) for u in "abcd"] == [900] * 4
-    assert run(wallet.pay_winners(["a", "c"], "chai", "G1")) == 180
-    run(wallet.pay_winners(["a", "c"], "chai", "G1"))  # recovery replay pays nothing more
+    for _ in range(2):  # a recovery replay pays nothing more
+        for uid in ("a", "c"):
+            run(wallet.settle(uid, "win", 180, "G1"))
     assert [coins_of(db, u) for u in "abcd"] == [1080, 900, 1080, 900]
 
 

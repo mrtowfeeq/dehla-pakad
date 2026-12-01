@@ -7,24 +7,19 @@ of a real round); the spectator page only drew the current trick (fixed in Spect
 SpectatorView.test.jsx).
 """
 import asyncio
+import copy
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from engine import Match, legal_cards, new_deck  # noqa: E402
 from game_service import GameService, Hub, SpectatorHub  # noqa: E402
 
-from test_spectator_mode import MemoryCollection, MemoryDatabase, Socket  # noqa: E402
+from test_spectator_mode import MemoryDatabase, Socket  # noqa: E402
 
 PRIVATE_KEYS = {"hand", "hands", "deck", "events", "legal", "partner_hand", "user_id", "host_id",
                 "room_code", "turn_id"}
-
-
-class Users(MemoryCollection):
-    async def update_many(self, query, update):  # round-end statistics; not under test here
-        return SimpleNamespace(modified_count=0)
 
 
 def keys_of(value):
@@ -46,7 +41,6 @@ def setup():
             "spectators_enabled": True, "players": players, "state": match.s, "status": "active",
             "created_at": "2026-11-28T10:00:00Z", "turn_duration": 30}
     db = MemoryDatabase()
-    db.users = Users()
     hub = Hub()
     player_sockets = {}
     for player in players:
@@ -54,6 +48,7 @@ def setup():
         hub.add(player["user_id"], player_sockets[player["user_id"]])
     service = GameService(db, hub, spectator_hub=SpectatorHub(), schedule_turn_timers=False)
     service.games[game["id"]] = game
+    db.games.documents.append(copy.deepcopy(game))
     return game, service, player_sockets
 
 

@@ -2,101 +2,24 @@ import asyncio
 import copy
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import fake_mongo  # noqa: E402
 from engine import Match  # noqa: E402
 from game_service import GameService, Hub  # noqa: E402
 
 
-class Cursor:
-    def __init__(self, docs):
-        self.docs = docs
-        self.index = 0
-
-    def __aiter__(self):
-        return self
-
-    def sort(self, key, direction=1):
-        self.docs.sort(key=lambda doc: doc.get(key) or "", reverse=direction < 0)
-        return self
-
-    async def __anext__(self):
-        if self.index >= len(self.docs):
-            raise StopAsyncIteration
-        doc = self.docs[self.index]
-        self.index += 1
-        return copy.deepcopy(doc)
-
-
-class Collection:
+class Collection(fake_mongo.Collection):
     def __init__(self, name, db, docs=None):
-        self.name = name
+        super().__init__(docs, fake_mongo.UNIQUE.get(name, ()), name)
         self.db = db
-        self.docs = docs or []
 
-    @staticmethod
-    def _matches(doc, query):
-        for key, expected in query.items():
-            value = doc
-            for part in key.split("."):
-                value = value.get(part) if isinstance(value, dict) else None
-            if isinstance(expected, dict) and "$in" in expected:
-                if value not in expected["$in"]:
-                    return False
-            elif isinstance(expected, dict) and "$ne" in expected:
-                if value == expected["$ne"]:
-                    return False
-            elif value != expected and not (isinstance(value, list) and expected in value):
-                return False
-        return True
-
-    async def find_one(self, query, projection=None):
-        doc = next((d for d in self.docs if self._matches(d, query)), None)
-        return copy.deepcopy(doc) if doc else None
-
-    def find(self, query, projection=None):
-        return Cursor([d for d in self.docs if self._matches(d, query)])
-
-    async def insert_one(self, doc):
-        saved = copy.deepcopy(doc)
-        self.docs.append(saved)
-        self.db.events.append((self.name, "insert", saved.get("id")))
-        return SimpleNamespace(inserted_id=saved.get("id"))
-
-    async def update_one(self, query, update, upsert=False):
-        doc = next((d for d in self.docs if self._matches(d, query)), None)
-        if doc is None and upsert:
-            doc = {k: v for k, v in query.items() if not k.startswith("$")}
-            doc.update(copy.deepcopy(update.get("$setOnInsert", {})))
-            self.docs.append(doc)
-            self.db.events.append((self.name, "upsert", query.get("game_id")))
-            return SimpleNamespace(upserted_id=doc.get("id", query.get("game_id")))
-        if doc is None:
-            return SimpleNamespace(upserted_id=None)
-        self._apply(doc, update)
-        self.db.events.append((self.name, "update", query.get("id", query.get("user_id", query.get("code")))))
-        return SimpleNamespace(upserted_id=None)
-
-    async def update_many(self, query, update):
-        count = 0
-        for doc in self.docs:
-            if self._matches(doc, query):
-                self._apply(doc, update)
-                count += 1
-        return SimpleNamespace(modified_count=count)
-
-    @staticmethod
-    def _apply(doc, update):
-        for key, value in update.get("$set", {}).items():
-            doc[key] = copy.deepcopy(value)
-        for path, amount in update.get("$inc", {}).items():
-            target = doc
-            parts = path.split(".")
-            for part in parts[:-1]:
-                target = target.setdefault(part, {})
-            target[parts[-1]] = target.get(parts[-1], 0) + amount
+    async def _write(self, operation, payload, work):
+        result = await super()._write(operation, payload, work)
+        self.db.events.append((self.name, operation))
+        return result
 
 
 class Database:

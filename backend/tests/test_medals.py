@@ -5,175 +5,14 @@ import copy
 import sys
 from pathlib import Path
 
-from pymongo.errors import DuplicateKeyError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from fake_mongo import Collection  # noqa: E402
 from engine import GRAND_SLAM, KOTH, NORMAL, Match, legal_cards, team_of  # noqa: E402
 from game_service import GameService, Hub  # noqa: E402
 from medals import Medals, match_is_eligible, match_medal_summary, round_breakdown  # noqa: E402
-
-
-# ---------------- a small fake MongoDB ----------------
-def _get(doc, path):
-    value = doc
-    for part in path.split("."):
-        if not isinstance(value, dict):
-            return None
-        value = value.get(part)
-    return value
-
-
-def _matches(doc, query):
-    for field, expected in query.items():
-        if field == "$or":
-            if not any(_matches(doc, option) for option in expected):
-                return False
-            continue
-        actual = _get(doc, field)
-        if isinstance(expected, dict) and expected and all(k.startswith("$") for k in expected):
-            for op, operand in expected.items():
-                if op == "$ne" and ((operand in actual) if isinstance(actual, list) else actual == operand):
-                    return False
-                if op == "$in" and not (set(actual) & set(operand) if isinstance(actual, list) else actual in operand):
-                    return False
-                if op == "$exists" and (actual is not None) != operand:
-                    return False
-                if op == "$gt" and (actual is None or actual <= operand):
-                    return False
-                if op == "$gte" and (actual is None or actual < operand):
-                    return False
-                if op == "$lt" and (actual is None or actual >= operand):
-                    return False
-                if op == "$lte" and (actual is None or actual > operand):
-                    return False
-                if op == "$nin" and actual in operand:
-                    return False
-        elif isinstance(actual, list) and not isinstance(expected, list):
-            if expected not in actual:
-                return False
-        elif actual != expected:
-            return False
-    return True
-
-
-def _set(doc, path, value):
-    parts = path.split(".")
-    for part in parts[:-1]:
-        doc = doc.setdefault(part, {})
-    doc[parts[-1]] = copy.deepcopy(value)
-
-
-def _apply(doc, update):
-    for path, value in update.get("$set", {}).items():
-        _set(doc, path, value)
-    for path, amount in update.get("$inc", {}).items():
-        _set(doc, path, (_get(doc, path) or 0) + amount)
-    for path, value in update.get("$max", {}).items():
-        current = _get(doc, path)
-        if current is None or value > current:
-            _set(doc, path, value)
-    for path, spec in update.get("$push", {}).items():
-        items = list(_get(doc, path) or []) + list(spec["$each"])
-        _set(doc, path, items[spec["$slice"]:] if "$slice" in spec else items)
-
-
-class Result:
-    def __init__(self, matched=0, upserted_id=None):
-        self.matched_count = self.modified_count = matched
-        self.upserted_id = upserted_id
-
-
-class Cursor:
-    def __init__(self, docs):
-        self.docs = [copy.deepcopy(d) for d in docs]
-
-    def __aiter__(self):
-        self._it = iter(self.docs)
-        return self
-
-    async def __anext__(self):
-        try:
-            return next(self._it)
-        except StopIteration:
-            raise StopAsyncIteration
-
-    def sort(self, field, direction=1):
-        keys = field if isinstance(field, list) else [(field, direction)]
-        for name, order in reversed(keys):  # stable sorts, last key first
-            def value(d, name=name):
-                v = _get(d, name)
-                if v is None:  # like MongoDB: a missing value sorts below every number and string
-                    return (-1, 0)
-                return (0, v) if isinstance(v, (int, float)) else (1, str(v))
-            self.docs.sort(key=value, reverse=order == -1)
-        return self
-
-    def skip(self, n):
-        self.docs = self.docs[n:]
-        return self
-
-    def limit(self, n):
-        self.docs = self.docs[:n]
-        return self
-
-    async def to_list(self, n):
-        return self.docs if n is None else self.docs[:n]
-
-
-class Collection:
-    def __init__(self, docs=None, unique=None):
-        self.docs = [copy.deepcopy(d) for d in (docs or [])]
-        self.unique = unique
-        self.interleave = False  # yield to other tasks between reads and writes (concurrency tests)
-
-    def _first(self, query):
-        return next((d for d in self.docs if _matches(d, query)), None)
-
-    async def find_one(self, query, projection=None):
-        found = copy.deepcopy(self._first(query))
-        if self.interleave:
-            await asyncio.sleep(0)
-        return found
-
-    def find(self, query, projection=None):
-        return Cursor(d for d in self.docs if _matches(d, query))
-
-    async def insert_one(self, doc):
-        if self.unique and any(all(d.get(k) == doc.get(k) for k in self.unique) for d in self.docs):
-            raise DuplicateKeyError("duplicate")
-        self.docs.append(copy.deepcopy(doc))
-
-    async def update_one(self, query, update, upsert=False):
-        doc = self._first(query)
-        if doc is None:
-            if not upsert:
-                return Result()
-            doc = {k: v for k, v in query.items() if not isinstance(v, dict)}
-            doc.update(copy.deepcopy(update.get("$setOnInsert", {})))
-            self.docs.append(doc)
-            _apply(doc, {k: v for k, v in update.items() if k != "$setOnInsert"})
-            return Result(upserted_id=len(self.docs))
-        _apply(doc, {k: v for k, v in update.items() if k != "$setOnInsert"})
-        return Result(matched=1)
-
-    async def count_documents(self, query):
-        return sum(1 for d in self.docs if _matches(d, query))
-
-    async def update_many(self, query, update):
-        hits = [d for d in self.docs if _matches(d, query)]
-        for d in hits:
-            _apply(d, update)
-        return Result(matched=len(hits))
-
-    async def find_one_and_update(self, query, update, projection=None, return_document=None):
-        if self.interleave:
-            await asyncio.sleep(0)
-        doc = self._first(query)
-        if doc is None:
-            return None
-        _apply(doc, update)
-        return copy.deepcopy(doc)
 
 
 UIDS = ["u0", "u1", "u2", "u3"]
@@ -567,7 +406,7 @@ def test_a_restart_between_the_balance_change_and_the_history_entry_recreates_th
     run(finish_round(service, game, koth_round()))
     key = f"{game['id']}:1"
     medals = Medals(db)
-    run(medals._apply_once("u1", key, -4))  # the balance changed, then the process stopped
+    run(medals._apply_once("u1", key, -4, game["id"], 1))  # the balance changed, then the process stopped
     assert lifetime(db)["u1"] == 0 and db.medal_awards.docs == []
     restarted, _ = make_service(db)
     run(restarted.load_active())
@@ -580,8 +419,11 @@ def test_finished_match_recovery_replays_without_duplicates():
     game = run(new_game(service, target=1))
     run(finish_round(service, game, three_tens_round(target=1)))
     assert game["status"] == "finished"
-    run(service._finish_match(copy.deepcopy(db.games.docs[0])))
-    run(service._finish_match(copy.deepcopy(db.games.docs[0])))
+    for _ in range(2):  # even if the settlement were opened again
+        db.games.docs[0]["settlement"].update(status="pending", lease_until=0.0)
+        restarted, _ = make_service(db)
+        run(restarted.load_active())
+        assert db.games.docs[0]["settlement"]["status"] == "complete"
     assert lifetime(db) == {"u0": 22, "u1": 9, "u2": 12, "u3": 9} and len(db.matches.docs) == 1
 
 

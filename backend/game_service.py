@@ -3,14 +3,17 @@ import logging
 import time
 import uuid
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import WebSocket
+from pymongo.errors import DuplicateKeyError
 
+from durable import durable
 from engine import Match, GameError, legal_cards, team_of
 import bots
-from progression import ensure_streak_history, match_profile_update
+from settlement import Settlements, build_settlement
 try:
     from backend.medals import match_is_eligible, match_medal_summary, private_view, round_breakdown
 except ModuleNotFoundError:
@@ -261,6 +264,11 @@ class SpectatorHub:
         return removed
 
 
+class SaveConflict(Exception):
+    """The stored match is not the one this change was based on (for example it has already ended). The
+    stored match is the truth: the copy in memory is reloaded from it before anything else happens."""
+
+
 class GameService:
     """Owns live matches in memory; every change is persisted so games survive restarts."""
 
@@ -273,7 +281,11 @@ class GameService:
         self.sleep = sleep
         self.games: dict[str, dict] = {}
         self.locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-        self.profile_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        # The move number (state.seq) last known to be stored, and matches whose copy in memory may be ahead
+        # of the stored one because a result could not be saved (see _locked).
+        self.saved_seq: dict[str, int] = {}
+        self.unsynced: set[str] = set()
+        self._resync_tasks: dict[str, asyncio.Task] = {}
         self.timers: dict[str, asyncio.Task] = {}
         self.turn_timers: dict[str, asyncio.Task] = {}
         self.turn_timer_tokens: dict[str, tuple] = {}
@@ -290,46 +302,161 @@ class GameService:
         # Individual medals (medals.Medals); None skips awarding (tests, tools). The per-round breakdown is
         # still stored with the game either way.
         self.medals = None
+        # Pays, counts and records ended matches from their stored plan (see settlement.py).
+        self.settlements = Settlements(self)
 
     def _scope(self, query):
         return scoped_query(query, self.env)
 
-    async def load_active(self):
-        async for doc in self.db.games.find(self._scope({"status": "active"}), {"_id": 0}):
-            if doc.get("state", {}).get("phase") == "match_over":
-                async with self.locks[doc["id"]]:
-                    await self._persist_completed_game(doc)
-                continue
-            self.games[doc["id"]] = doc
-            changed = self._ensure_turn_deadline(doc)
-            if changed:
-                await self.db.games.update_one(self._scope({"id": doc["id"]}), {"$set": {
-                    "turn_duration": doc["turn_duration"], "turn_id": doc.get("turn_id"),
-                    "turn_deadline": doc.get("turn_deadline"), "turn_phase": doc.get("turn_phase"),
-                    "turn_grace_deadline": doc.get("turn_grace_deadline"), "deal_deadline": doc.get("deal_deadline"),
-                }})
-            self._schedule_turn_timeout(doc)
-            # Recovery: finish any medal award that was stored but not applied before a restart (no repeats).
-            if self.medals is not None and await self.medals.award_all(doc):
-                await self._save_medal_rounds(doc)
-            if doc["state"]["phase"] == "round_over":
-                if deadline_timestamp(doc.get("next_round_at")) is None:
-                    # Games saved before the deadline existed get a fresh pause once.
-                    doc["next_round_at"] = utc_iso(self.clock() + NEXT_ROUND_DELAY)
-                    await self.db.games.update_one(self._scope({"id": doc["id"]}),
-                                                   {"$set": {"next_round_at": doc["next_round_at"]}})
-                self._schedule_next(doc["id"])  # resumes only the remaining time
-            self.kick_bots(doc["id"])
+    @property
+    def _games(self):
+        return durable(self.db.games)
 
-        # Recover a result row if the process stopped after persisting the terminal game state.
-        async for doc in self.db.games.find(self._scope({"status": "finished"}), {"_id": 0}):
-            if not await self.db.matches.find_one(self._scope({"game_id": doc["id"]}), {"_id": 1}):
-                async with self.locks[doc["id"]]:
-                    await self._finish_match(doc)
+    # ---------- the per-match lock ----------
+    @staticmethod
+    def _result_of(game):
+        """What must never differ between memory and the database once anything is based on it."""
+        s = (game or {}).get("state") or {}
+        ended = s.get("phase") in ("match_over", "cancelled") or (game or {}).get("status") != "active"
+        return len(s.get("rounds") or []), ended
+
+    @asynccontextmanager
+    async def _locked(self, gid):
+        """The per-match lock. If a round or match result was reached but could not be saved, the stored
+        match is the truth: it is loaded again before anybody can continue from the unsaved result."""
+        async with self.locks[gid]:
+            game = self.games.get(gid)
+            if game is not None and gid in self.unsynced:
+                await self._resync(game)
+            before = self._result_of(game)
+            try:
+                yield
+            except BaseException as exc:
+                # Includes a cancelled task (shutdown): its save may or may not have been stored.
+                if game is not None and (isinstance(exc, SaveConflict) or self._result_of(game) != before):
+                    self.unsynced.add(gid)
+                    self._schedule_resync(gid)
+                raise
+
+    async def _resync(self, game):
+        gid = game["id"]
+        saved = await self._games.find_one(self._scope({"id": gid}), {"_id": 0})
+        if saved is not None:
+            game.clear()
+            game.update(saved)
+            self.saved_seq[gid] = saved["state"]["seq"]
+        self.unsynced.discard(gid)
+        if game.get("status") != "active":
+            self._retire(game)
+            self._run_game_end_hook(gid, game["room_code"])
+            return
+        self._ensure_turn_deadline(game)
+        self._schedule_turn_timeout(game)
+        if game["state"]["phase"] == "round_over":
+            self._schedule_next(gid)
+
+    def _schedule_resync(self, gid):
+        """Reload in the background too, so a match nobody touches does not wait with an unsaved result."""
+        running = self._resync_tasks.get(gid)
+        if running and not running.done():
+            return
+
+        async def retry():
+            delay = 1
+            while gid in self.unsynced:
+                await asyncio.sleep(delay)
+                game = self.games.get(gid)
+                if game is None:
+                    self.unsynced.discard(gid)
+                    return
+                try:
+                    async with self._locked(gid):
+                        pass
+                    await self.broadcast(game)
+                    if game.get("status") == "active":
+                        self.kick_bots(gid)
+                    else:
+                        await self.settlements.settle(gid)
+                except Exception as exc:
+                    log.warning("match %s could not be reloaded yet (%s)", gid, type(exc).__name__)
+                delay = min(delay * 2, 30)
+
+        try:
+            self._resync_tasks[gid] = asyncio.create_task(retry())
+        except RuntimeError:
+            return  # the event loop is closing: the next start loads the stored match
+
+    def _retire(self, game):
+        """Take an ended match out of play: its players are free, however long its settlement takes."""
+        gid = game["id"]
+        self.games.pop(gid, None)
+        self.saved_seq.pop(gid, None)
+        self.unsynced.discard(gid)
+        self.deal_confirmations.pop(gid, None)
+        self._cancel_turn_timeout(gid)
+        # A finished match's bot task ends by itself (a bot may be the one that just played the last card).
+        for tasks in (self.timers, self.bot_tasks) if game.get("status") == "cancelled" else (self.timers,):
+            task = tasks.pop(gid, None)
+            if task and not task.done() and task is not asyncio.current_task():
+                task.cancel()
+
+    # ---------- loading ----------
+    async def load_active(self):
+        async for doc in self._games.find(self._scope({"status": "active"}), {"_id": 0}):
+            try:
+                await self._load(doc)
+            except Exception as exc:
+                # Kept in the database for review; every other match still loads.
+                gid = doc.get("id")
+                self.games.pop(gid, None)
+                self._cancel_turn_timeout(gid)
+                log.error("match %s could not be restored and was skipped (%s)", gid, type(exc).__name__)
+
+        try:
+            await self.settle_older_matches()
+            await self.settlements.recover_due()
+        except Exception as exc:
+            log.error("settlement recovery could not run and will be retried (%s)", type(exc).__name__)
         log.info("restored %d active games", len(self.games))
 
-    async def create(self, room, stake=None):
-        """stake: {"tier", "name", "entry", "payout", "ref"} when every player's entry was already taken."""
+    async def settle_older_matches(self):
+        """Matches finished by an older version that stopped before storing their history row."""
+        async for doc in self._games.find(self._scope({"status": "finished", "settlement": {"$exists": False}}), {"_id": 0}):
+            try:
+                await self._settle_legacy(doc)
+            except Exception as exc:
+                log.error("finished match %s could not be checked (%s)", doc.get("id"), type(exc).__name__)
+
+    async def _load(self, doc):
+        if doc["state"]["phase"] == "match_over":
+            async with self._locked(doc["id"]):
+                await self._persist_completed_game(doc)
+            return
+        # A recovered stake start may already have loaded it: never replace a live match.
+        doc = self.games.setdefault(doc["id"], doc)
+        self.saved_seq.setdefault(doc["id"], doc["state"]["seq"])
+        changed = self._ensure_turn_deadline(doc)
+        if changed:
+            await self.db.games.update_one(self._scope({"id": doc["id"]}), {"$set": {
+                "turn_duration": doc["turn_duration"], "turn_id": doc.get("turn_id"),
+                "turn_deadline": doc.get("turn_deadline"), "turn_phase": doc.get("turn_phase"),
+                "turn_grace_deadline": doc.get("turn_grace_deadline"), "deal_deadline": doc.get("deal_deadline"),
+            }})
+        self._schedule_turn_timeout(doc)
+        # Recovery: finish round stats and medals that were stored but not applied before a restart (no repeats).
+        await self._apply_results(doc)
+        if doc["state"]["phase"] == "round_over":
+            if deadline_timestamp(doc.get("next_round_at")) is None:
+                # Games saved before the deadline existed get a fresh pause once.
+                doc["next_round_at"] = utc_iso(self.clock() + NEXT_ROUND_DELAY)
+                await self.db.games.update_one(self._scope({"id": doc["id"]}),
+                                               {"$set": {"next_round_at": doc["next_round_at"]}})
+            self._schedule_next(doc["id"])  # resumes only the remaining time
+        self.kick_bots(doc["id"])
+
+    async def create(self, room, stake=None, game_id=None):
+        """stake: {"tier", "name", "entry", "payout", "ref"} when every player's entry was already taken for
+        ``game_id``. Raising means the game may or may not have been stored (see void_start)."""
         players = []
         room_bots = room.get("bots") or {}
         for seat, uid in enumerate(room["seats"]):
@@ -341,7 +468,7 @@ class GameService:
         if turn_duration not in TURN_DURATIONS:
             turn_duration = DEFAULT_TURN_DURATION
         is_public = room.get("is_public", False)
-        game = {"id": str(uuid.uuid4()), "env": self.env or room.get("env"), "room_code": room["code"], "is_public": is_public,
+        game = {"id": game_id or str(uuid.uuid4()), "env": self.env or room.get("env"), "room_code": room["code"], "is_public": is_public,
                 "host_id": room.get("host_id"),
                 "spectators_enabled": bool(is_public or room.get("spectators_enabled")),
                 "players": players, "has_bots": bool(room_bots), "state": match.s, "status": "active",
@@ -350,12 +477,42 @@ class GameService:
         if stake:
             game["stake"] = dict(stake)
         self._assign_turn_deadline(game)
-        await self.db.games.insert_one(dict(game))
+        await self._games.insert_one(dict(game))
         game.pop("_id", None)
         self.games[game["id"]] = game
+        self.saved_seq[game["id"]] = game["state"]["seq"]
         self._schedule_turn_timeout(game)
-        await self._log(game["id"], "game_started", None, {"dealer": room["dealer_seat"], "target": room["target"]})
+        # The game exists from here on, so nothing below may make its start look failed.
+        await self._log_quietly(game["id"], "game_started", None,
+                                {"dealer": room["dealer_seat"], "target": room["target"]})
         return game
+
+    async def void_start(self, game_id, room_code, stake, uids):
+        """Decide a stake start that may have failed: the game itself, or a "void" record with the same id
+        whose plan returns the entries. The unique id lets only one of them exist, so entries are never
+        refunded for a match that is played. Returns the game if it was stored after all, otherwise None.
+        Raises when it cannot be decided yet (the caller keeps the room's hold and it is tried again)."""
+        record = {"id": game_id, "env": self.env, "room_code": room_code, "status": "void", "is_public": False,
+                  "has_bots": False, "players": [], "stake": dict(stake), "state": {"phase": "void", "seq": 0},
+                  "created_at": now_iso(), "updated_at": now_iso()}
+        parties = {**record, "players": [{"user_id": uid} for uid in uids if uid]}
+        record["settlement"] = build_settlement(parties, "start_refund", self.clock())
+        if self.env is None:
+            record.pop("env")
+        error = None
+        try:
+            await self._games.insert_one(dict(record))
+        except DuplicateKeyError:
+            pass  # the game, or an earlier void record
+        except Exception as exc:
+            error = exc  # unknown: it may have been stored
+        saved = await self._games.find_one(self._scope({"id": game_id}), {"_id": 0, "status": 1})
+        if saved is None:
+            raise error or RuntimeError("start not decided")
+        if saved["status"] != "void":
+            return await self.get(game_id)
+        await self.settlements.settle(game_id)
+        return None
 
     def seat_of(self, game, uid):
         for p in game["players"]:
@@ -375,27 +532,51 @@ class GameService:
         return game
 
     async def get(self, gid):
+        if gid in self.unsynced:
+            async with self._locked(gid):  # reloads the stored match, so an unsaved result is never shown
+                pass
         game = self.games.get(gid)
         if game is None:
-            game = await self.db.games.find_one(self._scope({"id": gid}), {"_id": 0})
+            game = await self._games.find_one(self._scope({"id": gid}), {"_id": 0})
             if game and game.get("status") == "active":
-                self.games[gid] = game
-        if game and game.get("status") == "active":
+                # Read again under the lock: the match may be ending right now, and must not be revived.
+                async with self._locked(gid):
+                    game = self.games.get(gid)
+                    if game is None:
+                        game = await self._games.find_one(self._scope({"id": gid}), {"_id": 0})
+                        if game and game.get("status") == "active":
+                            self.games[gid] = game
+                            self.saved_seq[gid] = game["state"]["seq"]
+        # While a change is being saved, its owner also sets the timers. Touching them here could cancel the
+        # timer task that is saving a result.
+        if game and game.get("status") == "active" and not self.locks[gid].locked():
             changed = self._ensure_turn_deadline(game)
-            if changed:
-                await self.db.games.update_one(self._scope({"id": gid}), {"$set": {
-                    "turn_duration": game["turn_duration"], "turn_id": game.get("turn_id"),
-                    "turn_deadline": game.get("turn_deadline"), "turn_phase": game.get("turn_phase"),
-                    "turn_grace_deadline": game.get("turn_grace_deadline"), "deal_deadline": game.get("deal_deadline"),
-                }})
             self._schedule_turn_timeout(game)
-        if game and game.get("state", {}).get("phase") == "match_over":
-            async with self.locks[gid]:
-                game = self.games.get(gid) or game
-                if game.get("status") != "finished":
-                    await self._persist_completed_game(game)
-                elif not await self.db.matches.find_one(self._scope({"game_id": gid}), {"_id": 1}):
-                    await self._finish_match(game)
+            if changed:
+                await self._persist_turn_timing(game)
+        phase = ((game or {}).get("state") or {}).get("phase")
+        if phase == "match_over" and not game.get("settlement"):
+            async with self._locked(gid):
+                game = self.games.get(gid) or await self._games.find_one(self._scope({"id": gid}), {"_id": 0}) or game
+                if game["state"].get("phase") == "match_over" and not game.get("settlement"):
+                    if game.get("status") == "active":
+                        await self._persist_completed_game(game)
+                    else:
+                        game = await self._settle_legacy(game)
+        elif game and (game.get("settlement") or {}).get("status") == "pending" and gid not in self.games:
+            await self.settlements.settle(gid, force=False)
+        return game
+
+    async def _settle_legacy(self, game):
+        """A finished match without a settlement (older version): see Settlements.adopt_legacy."""
+        if (game.get("state") or {}).get("phase") != "match_over":
+            return game
+        finished_at = game.get("finished_at") or game.get("updated_at") or now_iso()
+        fields = {"finished_at": finished_at}
+        fields["result_summary"] = game.get("result_summary") or match_result_summary({**game, **fields})
+        if await self.settlements.adopt_legacy(game, fields):
+            await self.settlements.settle(game["id"])
+            game = await self._games.find_one(self._scope({"id": game["id"]}), {"_id": 0}) or game
         return game
 
     def view_for(self, game, uid):
@@ -609,6 +790,13 @@ class GameService:
         return len(game_ids)
 
     async def handle(self, uid, msg):
+        try:
+            return await self._handle(uid, msg)
+        except SaveConflict:
+            # The stored match is being reloaded and sent to everybody.
+            return {"type": "error", "message": "The match has changed. Please try again."}
+
+    async def _handle(self, uid, msg):
         gid = msg.get("game_id")
         game = self.games.get(gid)
         if not game or self.seat_of(game, uid) is None:
@@ -618,7 +806,7 @@ class GameService:
         timeout_outcome = None
         action_error = None
         exit_requested = False
-        async with self.locks[gid]:
+        async with self._locked(gid):
             if game["status"] != "active":
                 return {"type": "error", "message": "Match has already ended"}
             if self._ensure_turn_deadline(game):
@@ -774,7 +962,7 @@ class GameService:
         if seat is None or not isinstance(round_no, int) or isinstance(round_no, bool):
             return
         started = False
-        async with self.locks[gid]:
+        async with self._locked(gid):
             if (game.get("status") != "active" or seat not in self._human_seats(game)
                     or not self._waiting_for_deal(game, self._turn_key(game))
                     or round_no != game["state"].get("round_no")):
@@ -901,7 +1089,7 @@ class GameService:
             return
 
     async def _timeout_turn(self, gid, token):
-        async with self.locks[gid]:
+        async with self._locked(gid):
             game = self.games.get(gid)
             if not game:
                 return None
@@ -1005,39 +1193,26 @@ class GameService:
         return "auto_decision"
 
     async def cancel(self, gid, uid):
-        """Authoritative, idempotent match-wide cancellation (Exit Match)."""
-        async with self.locks[gid]:
-            game = self.games.get(gid)
-            if not game or game["status"] != "active":
-                return None  # already cancelled/finished: the single broadcast was already sent
-            seat = self.seat_of(game, uid)
-            Match(game["state"]).cancel(seat)
-            game["status"] = "cancelled"
-            game["updated_at"] = now_iso()
-            self.games.pop(gid, None)
-            for tasks in (self.timers, self.bot_tasks):
-                t = tasks.pop(gid, None)
-                if t and not t.done() and t is not asyncio.current_task():
-                    t.cancel()
-            await self.db.games.update_one(self._scope({"id": gid}), {"$set": {"state": game["state"], "status": "cancelled",
-                                                                  "cancelled_by": uid, "updated_at": game["updated_at"],
-                                                                  "turn_id": None, "turn_deadline": None,
-                                                                  "turn_phase": None, "turn_grace_deadline": None,
-                                                                  "deal_deadline": None}})
-            game["turn_id"] = None
-            game["turn_deadline"] = None
-            game["turn_phase"] = None
-            game["turn_grace_deadline"] = None
-            game["deal_deadline"] = None
-            self.deal_confirmations.pop(gid, None)
-            self._cancel_turn_timeout(gid)
-            await self.db.rooms.update_one(self._scope({"code": game["room_code"]}), {"$set": {"status": "cancelled"}})
-            await self._log(gid, "exit_match", seat, {})
-            # Stake table: the player who exited loses their entry; everyone else gets theirs back.
-            stake = game.get("stake")
-            if stake and self.wallet is not None:
-                others = [p["user_id"] for p in game["players"] if p["user_id"] != uid and not p.get("is_bot")]
-                await self.wallet.refund(others, stake["tier"], stake["ref"])
+        """Authoritative, idempotent match-wide cancellation (Exit Match).
+
+        Stake table: the player who exited loses their entry; everyone else gets theirs back. The refunds
+        are part of the plan stored with the cancellation, so they cannot be lost."""
+        try:
+            async with self._locked(gid):
+                game = self.games.get(gid)
+                if not game or game["status"] != "active":
+                    return None  # already cancelled/finished: the single broadcast was already sent
+                seat = self.seat_of(game, uid)
+                Match(game["state"]).cancel(seat)
+                await self._commit_end(game, "exit_refund", {
+                    "state": game["state"], "status": "cancelled", "cancelled_by": uid, "updated_at": now_iso(),
+                }, exited_by=uid)
+                # Only now: until it is stored, the match must not be loaded again as an active one.
+                self._retire(game)
+                await self._log_quietly(gid, "exit_match", seat, {})
+                await self.settlements.settle(gid)
+        except SaveConflict:
+            return None  # it ended another way first; the stored result is being sent to everybody
         if self.on_game_end:
             await self.on_game_end(gid, game["room_code"])
         name = next(p["username"] for p in game["players"] if p["user_id"] == uid)
@@ -1087,7 +1262,7 @@ class GameService:
                 delay = 0.9
             await self.sleep(delay)
             timeout_outcome = None
-            async with self.locks[gid]:
+            async with self._locked(gid):
                 game = self.games.get(gid)
                 turn = game and game["status"] == "active" and self._bot_turn(game)
                 if not turn:
@@ -1129,123 +1304,112 @@ class GameService:
                 return
 
     async def _after_change(self, game, rounds_before):
+        """Store a change made to ``game``. A round or match result is stored, together with the stats and
+        medals it earns, before any of them is applied: if it cannot be stored, it never happened."""
         s = game["state"]
-        for r in ([] if game.get("has_bots") else s["rounds"][rounds_before:]):
-            winners = [p["user_id"] for p in game["players"] if p["team"] == r["winner_team"]]
-            await self.db.users.update_many(self._scope({"user_id": {"$in": winners}}),
-                                            {"$inc": {f"stats.{r['type']}_wins": 1, "stats.rounds_won": 1}})
+        new_rounds = s["rounds"][rounds_before:]
+        counted = {e["round"] for e in game.get("round_effects") or []}
+        for r in ([] if game.get("has_bots") else new_rounds):
+            if r["round"] not in counted:
+                winners = [p["user_id"] for p in game["players"] if p["team"] == r["winner_team"]]
+                game.setdefault("round_effects", []).append(
+                    {"round": r["round"], "type": r["type"], "winners": winners, "done": False})
         # Medals: the breakdown of a just-completed round comes from that round's own tricks (still in the
         # state until the next round is dealt) and is saved together with the state before it is awarded.
         recorded = {r.get("round") for r in game.get("medal_rounds") or []}
-        for r in s["rounds"][rounds_before:]:
+        for r in new_rounds:
             breakdown = round_breakdown(game, r, s.get("tricks"))
             if breakdown and breakdown["round"] not in recorded:
                 game.setdefault("medal_rounds", []).append(breakdown)
         game["updated_at"] = now_iso()
         if s["phase"] == "match_over":
             await self._persist_completed_game(game)
-        else:
-            self._assign_turn_deadline(game)
-            new_round_result = s["phase"] == "round_over" and len(s["rounds"]) > rounds_before
-            if new_round_result:
-                # One authoritative deadline shared by every client, reconnects and restarts.
-                game["next_round_at"] = utc_iso(self.clock() + NEXT_ROUND_DELAY)
-            elif s["phase"] != "round_over":
-                game["next_round_at"] = None
-            if new_round_result:
-                self._schedule_next(game["id"])
-            await self.db.games.update_one(self._scope({"id": game["id"]}), {"$set": {
-                "state": s, "status": game["status"], "updated_at": game["updated_at"],
-                "turn_duration": game["turn_duration"], "turn_id": game.get("turn_id"),
-                "turn_deadline": game.get("turn_deadline"), "turn_phase": game.get("turn_phase"),
-                "turn_grace_deadline": game.get("turn_grace_deadline"), "deal_deadline": game.get("deal_deadline"),
-                "next_round_at": game.get("next_round_at"), "medal_rounds": game.get("medal_rounds") or [],
-            }})
+            return
+        self._assign_turn_deadline(game)
+        new_round_result = s["phase"] == "round_over" and bool(new_rounds)
+        if new_round_result:
+            # One authoritative deadline shared by every client, reconnects and restarts.
+            game["next_round_at"] = utc_iso(self.clock() + NEXT_ROUND_DELAY)
+        elif s["phase"] != "round_over":
+            game["next_round_at"] = None
+        saved = await self._games.update_one(self._unended(game, check_seq=bool(new_rounds)), {"$set": {
+            "state": s, "status": game["status"], "updated_at": game["updated_at"],
+            "turn_duration": game["turn_duration"], "turn_id": game.get("turn_id"),
+            "turn_deadline": game.get("turn_deadline"), "turn_phase": game.get("turn_phase"),
+            "turn_grace_deadline": game.get("turn_grace_deadline"), "deal_deadline": game.get("deal_deadline"),
+            "next_round_at": game.get("next_round_at"), "medal_rounds": game.get("medal_rounds") or [],
+            "round_effects": game.get("round_effects") or [],
+        }})
+        if not saved.matched_count:
+            raise SaveConflict("the stored match has changed")
+        self.saved_seq[game["id"]] = s["seq"]
+        if new_round_result:
+            self._schedule_next(game["id"])
+        await self._apply_results(game)
+        self._schedule_turn_timeout(game)
+
+    def _unended(self, game, *, check_seq):
+        """Matches the stored game only while nothing has ended it. check_seq: and only if no other change
+        was stored since this process last saved or loaded it."""
+        query = {"id": game["id"], "status": "active", "settlement": {"$exists": False}}
+        if check_seq and game["id"] in self.saved_seq:
+            query["state.seq"] = self.saved_seq[game["id"]]
+        return self._scope(query)
+
+    async def _apply_results(self, game):
+        """Apply stored round wins and medals. Never raises: both are repeated safely later (after the next
+        change, after a restart, or at the latest when the match is settled)."""
+        try:
+            for effect in game.get("round_effects") or []:
+                if not effect.get("done"):
+                    await self.settlements.apply_round_effect(game["id"], effect)
+                    effect["done"] = True  # stored with the next change; the players' receipts are the proof
+        except Exception as exc:
+            log.warning("round stats of match %s will be retried (%s)", game["id"], type(exc).__name__)
+        try:
             if self.medals is not None and await self.medals.award_all(game):
                 await self._save_medal_rounds(game)
-            self._schedule_turn_timeout(game)
+        except Exception as exc:
+            log.warning("medals of match %s will be retried (%s)", game["id"], type(exc).__name__)
 
     async def _persist_completed_game(self, game):
-        game["status"] = "finished"
-        game["finished_at"] = game.get("finished_at") or now_iso()
-        game["updated_at"] = game["finished_at"]
-        game["result_summary"] = match_result_summary(game)
-        await self._finish_match(game)
+        """Store the final result with its settlement plan, take the match out of play, then settle it."""
+        if not game.get("settlement"):
+            finished_at = game.get("finished_at") or now_iso()
+            game.update(status="finished", finished_at=finished_at, updated_at=finished_at)
+            summary = game["result_summary"] = match_result_summary(game)
+            outcome = "winner" if game["state"].get("winner_team") in (0, 1) else "draw_refund"
+            await self._commit_end(game, outcome, {
+                "state": game["state"], "status": "finished", "updated_at": finished_at, "finished_at": finished_at,
+                "result_summary": summary, "medal_rounds": game.get("medal_rounds") or [],
+                "round_effects": game.get("round_effects") or [],
+            })
+            # Every caller holds the per-match lock here; the hook (voice) takes its own locks, so it must
+            # not be awaited here: see _run_game_end_hook.
+            self._run_game_end_hook(game["id"], game["room_code"])
+        self._retire(game)
+        settled = await self.settlements.settle(game["id"])
+        if settled is not None:  # the final view shows the actual medal changes
+            game["medal_rounds"] = settled.get("medal_rounds") or []
+            game["settlement"] = settled["settlement"]
 
-    async def _finish_match(self, game):
-        s = game["state"]
-        game["status"] = "finished"
-        game["turn_id"] = None
-        game["turn_deadline"] = None
-        game["turn_phase"] = None
-        game["turn_grace_deadline"] = None
-        game["deal_deadline"] = None
-        self.deal_confirmations.pop(game["id"], None)
-        self._cancel_turn_timeout(game["id"])
-        game["finished_at"] = game.get("finished_at") or game.get("updated_at") or now_iso()
-        game["updated_at"] = game["finished_at"]
-        summary = game.get("result_summary") or match_result_summary(game)
-        game["result_summary"] = summary
-        wt = s["winner_team"]
-        # Medals are applied on every pass (each round at most once) and before the history row, so the
-        # row and the saved game carry the actual changes; a restart still applies anything missing.
-        if self.medals is not None:
-            await self.medals.award_all(game)
-        # Keep the authoritative terminal snapshot durable before the history upsert.
-        # This also repairs older finished documents encountered during startup/reconnect.
-        await self.db.games.update_one(self._scope({"id": game["id"]}), {"$set": {
-            "state": s, "status": "finished", "updated_at": game["updated_at"],
-            "finished_at": game["finished_at"], "result_summary": summary, "medal_rounds": game.get("medal_rounds") or [],
-            "turn_id": None, "turn_deadline": None, "turn_phase": None, "turn_grace_deadline": None,
-            "deal_deadline": None,
-        }})
-        match = {
-            "id": str(uuid.uuid4()), "env": self.env or game.get("env"), "game_id": game["id"], "room_code": game["room_code"], "is_public": game.get("is_public", False), "has_bots": game.get("has_bots", False),
-            "players": game["players"], "player_ids": [p["user_id"] for p in game["players"]],
-            "scores": summary["scores"], "target": summary["target"], "winner_team": wt, "rounds": s["rounds"], "forfeited_by": s.get("forfeited_by"),
-            "tricks_won": summary["tricks_won"], "total_tricks": summary["total_tricks"], "rounds_played": summary["rounds_played"],
-            "final_trump": summary["final_trump"], "last_trick": summary["last_trick"], "result_summary": summary,
-            "started_at": summary["started_at"], "finished_at": summary["finished_at"], "duration_seconds": summary["duration_seconds"],
-        }
-        if game.get("stake"):
-            match["stake"] = game["stake"]
-        match["medals"] = match_medal_summary(game)
-        inserted = await self.db.matches.update_one(self._scope({"game_id": game["id"]}), {"$setOnInsert": match}, upsert=True)
-        # Pay the stake on every pass, not only the first: if the process stopped after the history row was
-        # written, the startup recovery still pays. The wallet applies each payout at most once.
-        await self._settle_stake(game, wt)
-        if inserted.upserted_id is not None:
-            for p in ([] if game.get("has_bots") else game["players"]):
-                uid = p["user_id"]
-                async with self.profile_locks[uid]:
-                    user = await self.db.users.find_one(self._scope({"user_id": uid}), {"_id": 0, "stats": 1, "progression": 1, "achievement_unlocks": 1})
-                    if not user:
-                        continue
-                    user = await ensure_streak_history(self.db, uid, user, exclude_game_id=game["id"], env=self.env)
-                    update = match_profile_update(
-                        user,
-                        game_id=game["id"],
-                        team=p["team"],
-                        winner_team=wt,
-                        tricks_won=summary["tricks_won"],
-                        duration_seconds=summary["duration_seconds"],
-                        finished_at=summary["finished_at"],
-                    )
-                    increments = {f"stats.{key}": value for key, value in update["stats_increment"].items() if value}
-                    await self.db.users.update_one(self._scope({"user_id": uid}), {"$inc": increments, "$set": {
-                        "progression": update["progression"],
-                        "achievement_unlocks": update["achievement_unlocks"],
-                    }})
-                    if update["level_after"] > update["level_before"]:
-                        await self.hub.send(uid, {"type": "level_up", "level": update["level_after"]})
-        await self.db.rooms.update_one(self._scope({"code": game["room_code"]}), {"$set": {"status": "finished"}})
-        # Every caller holds the per-match lock here; the hook (voice) takes its own locks, so it must not be
-        # awaited here: see _run_game_end_hook.
-        self._run_game_end_hook(game["id"], game["room_code"])
-        self.games.pop(game["id"], None)
-        timer = self.timers.pop(game["id"], None)
-        if timer and not timer.done() and timer is not asyncio.current_task():
-            timer.cancel()
+    async def _commit_end(self, game, outcome, fields, *, exited_by=None):
+        """Store the one final result of a match together with its settlement plan, in one update."""
+        plan = build_settlement(game, outcome, self.clock(), exited_by=exited_by)
+        timing = {"turn_id": None, "turn_deadline": None, "turn_phase": None, "turn_grace_deadline": None,
+                  "deal_deadline": None}
+        changes = {**fields, **timing, "settlement": plan}
+        error, stored = None, False
+        try:
+            result = await self._games.update_one(self._unended(game, check_seq=True), {"$set": changes})
+            stored = bool(result.matched_count)
+        except Exception as exc:
+            error = exc  # unknown: it may have been stored
+        if not stored:
+            saved = await self._games.find_one(self._scope({"id": game["id"]}), {"_id": 0, "settlement.plan_id": 1})
+            if ((saved or {}).get("settlement") or {}).get("plan_id") != plan["plan_id"]:
+                raise error or SaveConflict("the match already has another result")
+        game.update(changes)
 
     def _run_game_end_hook(self, gid, room_code):
         """Run on_game_end in the background, once the per-match lock is free.
@@ -1274,22 +1438,10 @@ class GameService:
         """Wait for pending match-end hooks (used by tests)."""
         while self._background_tasks:
             await asyncio.gather(*list(self._background_tasks), return_exceptions=True)
+            await asyncio.sleep(0)  # gather() does not yield for finished tasks: let them be removed
 
     async def _save_medal_rounds(self, game):
         await self.db.games.update_one(self._scope({"id": game["id"]}), {"$set": {"medal_rounds": game.get("medal_rounds") or []}})
-
-    async def _settle_stake(self, game, winner_team):
-        """Stake table finished: the winning partners share the pot (after the table fee). A finished match
-        without a winner (not produced by the current rules) gives every entry back."""
-        stake = game.get("stake")
-        if not stake or self.wallet is None:
-            return
-        humans = [p for p in game["players"] if not p.get("is_bot")]
-        if winner_team in (0, 1):
-            winners = [p["user_id"] for p in humans if p["team"] == winner_team]
-            await self.wallet.pay_winners(winners, stake["tier"], stake["ref"])
-        else:
-            await self.wallet.refund([p["user_id"] for p in humans], stake["tier"], stake["ref"])
 
     def _schedule_next(self, gid):
         old = self.timers.get(gid)
@@ -1308,7 +1460,9 @@ class GameService:
         game = self.games.get(gid)
         if not game:
             return
-        async with self.locks[gid]:
+        async with self._locked(gid):
+            if game.get("status") != "active":
+                return
             m = Match(game["state"])
             # Only the timer for this exact result may start the next round (no duplicate rounds).
             if m.s["phase"] != "round_over" or game.get("next_round_at") != token:
@@ -1317,6 +1471,13 @@ class GameService:
             await self._after_change(game, len(m.s["rounds"]))
         await self.broadcast(game)
         self.kick_bots(gid)
+
+    async def _log_quietly(self, gid, kind, seat, data):
+        """For events after something was stored: a failed log entry must not make it look failed."""
+        try:
+            await self._log(gid, kind, seat, data)
+        except Exception as exc:
+            log.warning("event %s of match %s was not logged (%s)", kind, gid, type(exc).__name__)
 
     async def _log(self, gid, kind, seat, data):
         await self.db.game_events.insert_one({"env": self.env, "game_id": gid, "type": kind, "seat": seat, "data": data, "ts": now_iso()})

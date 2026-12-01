@@ -358,7 +358,18 @@ collections, indexes), but not every change is compatible with it:
 > running, could therefore be affected in the same way. After an automatic rollback to a release before
 > this one, check for active matches that were started during the deployment.
 
-To list the release folders this warning applies to (whether or not they were ever live):
+> **WARNING: rolling back past the settlement release** (releases without `backend/settlement.py`), with
+> `rollback.sh` or by deploying an older release with `deploy.sh`. Older backends ignore unfinished
+> settlements, so payouts, refunds or stats could be lost or repeated.
+>
+> - Roll back only when **no match is active** and `backend/settlement_audit.py` exits with code **0**:
+>   nothing is pending, in review or waiting to be added to the coin history (see `docs/settlement.md`).
+>   Running the audit on production needs its own approval.
+> - **Never use `--allow-active`.** Neither script checks settlements. The automatic rollback in `deploy.sh`
+>   does not check them either: after one, ask for approval to run the audit before anything else.
+> - Restore backups of all settlement data from the **same point in time** (`docs/settlement.md`, Backups).
+
+To list the release folders the first warning applies to (whether or not they were ever live):
 
 ```bash
 grep -L DEAL_CONFIRM_LIMIT /opt/dehla-pakad/releases/*/backend/game_service.py

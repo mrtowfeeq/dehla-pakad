@@ -3,12 +3,13 @@ import copy
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
 from pydantic import TypeAdapter, ValidationError
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from fake_mongo import Collection  # noqa: E402
 from engine import Match, legal_cards  # noqa: E402
 from game_service import (  # noqa: E402
     DEFAULT_TURN_DURATION,
@@ -23,66 +24,14 @@ from game_service import (  # noqa: E402
 import game_service as game_service_module  # noqa: E402
 
 
-class MemoryCollection:
-    def __init__(self, documents=()):
-        self.documents = [copy.deepcopy(document) for document in documents]
+class MemoryCollection(Collection):
+    @property
+    def documents(self):
+        return self.docs
 
-    @staticmethod
-    def matches(document, query):
-        for key, expected in query.items():
-            actual = document
-            for part in key.split("."):
-                actual = actual.get(part) if isinstance(actual, dict) else None
-            if isinstance(expected, dict) and "$in" in expected:
-                if actual not in expected["$in"]:
-                    return False
-            elif isinstance(expected, dict) and "$ne" in expected:
-                if actual == expected["$ne"]:
-                    return False
-            elif actual != expected and not (isinstance(actual, list) and expected in actual):
-                return False
-        return True
-
-    async def find_one(self, query, projection=None):
-        return copy.deepcopy(next((d for d in self.documents if self.matches(d, query)), None))
-
-    async def insert_one(self, document):
-        self.documents.append(copy.deepcopy(document))
-        return SimpleNamespace(inserted_id=document.get("id"))
-
-    async def update_one(self, query, update, upsert=False):
-        document = next((d for d in self.documents if self.matches(d, query)), None)
-        if document is None and upsert:
-            document = copy.deepcopy(update.get("$setOnInsert", {}))
-            document.update({key: value for key, value in query.items() if not key.startswith("$")})
-            self.documents.append(document)
-            return SimpleNamespace(upserted_id=document.get("id", query.get("game_id")))
-        if document is None:
-            return SimpleNamespace(upserted_id=None)
-        for path, value in update.get("$set", {}).items():
-            target = document
-            parts = path.split(".")
-            for part in parts[:-1]:
-                target = target.setdefault(part, {})
-            target[parts[-1]] = copy.deepcopy(value)
-        for path, amount in update.get("$inc", {}).items():
-            target = document
-            parts = path.split(".")
-            for part in parts[:-1]:
-                target = target.setdefault(part, {})
-            target[parts[-1]] = target.get(parts[-1], 0) + amount
-        return SimpleNamespace(upserted_id=None)
-
-    async def update_many(self, query, update):
-        for document in self.documents:
-            if self.matches(document, query):
-                for path, amount in update.get("$inc", {}).items():
-                    target = document
-                    parts = path.split(".")
-                    for part in parts[:-1]:
-                        target = target.setdefault(part, {})
-                    target[parts[-1]] = target.get(parts[-1], 0) + amount
-        return SimpleNamespace(modified_count=0)
+    @documents.setter
+    def documents(self, docs):
+        self.docs = docs
 
 
 class MemoryDatabase:
@@ -449,15 +398,15 @@ def test_timer_scheduler_uses_a_controllable_sleep_without_real_waits():
         assert sleeper.waiters[0][0] == 15
         now[0] += 15
         sleeper.release(0)
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+        for _ in range(20):
+            await asyncio.sleep(0)
         assert game["turn_phase"] == "grace"
         assert sleeper.waiters[1][0] == TURN_GRACE_SECONDS
         now[0] += TURN_GRACE_SECONDS
         sleeper.release(1)
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
         await original
+        for _ in range(20):  # the grace period has its own timer task
+            await asyncio.sleep(0)
         assert any(event["type"] == "turn_auto_play" for event in service.db.game_events.documents)
         service._cancel_turn_timeout(game["id"])
 

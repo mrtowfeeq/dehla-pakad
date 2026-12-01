@@ -3,11 +3,13 @@ import copy
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from fake_mongo import Collection  # noqa: E402
 
 from engine import Match  # noqa: E402
 from game_service import GameService, Hub, SpectatorHub  # noqa: E402
@@ -20,46 +22,14 @@ from spectator import (  # noqa: E402
 )
 
 
-class MemoryCollection:
-    def __init__(self, documents=()):
-        self.documents = [copy.deepcopy(document) for document in documents]
+class MemoryCollection(Collection):
+    @property
+    def documents(self):
+        return self.docs
 
-    @staticmethod
-    def matches(document, query):
-        for key, expected in query.items():
-            actual = document
-            for part in key.split("."):
-                actual = actual.get(part) if isinstance(actual, dict) else None
-            if isinstance(expected, dict) and "$gt" in expected:
-                if not actual or actual <= expected["$gt"]:
-                    return False
-            elif actual != expected:
-                return False
-        return True
-
-    async def find_one(self, query, projection=None):
-        return copy.deepcopy(next((doc for doc in self.documents if self.matches(doc, query)), None))
-
-    async def insert_one(self, document):
-        self.documents.append(copy.deepcopy(document))
-        return SimpleNamespace(inserted_id=document.get("id"))
-
-    async def update_one(self, query, update, upsert=False):
-        document = next((doc for doc in self.documents if self.matches(doc, query)), None)
-        if document is None and upsert:
-            document = copy.deepcopy(update.get("$set", {}))
-            self.documents.append(document)
-        if document:
-            document.update(copy.deepcopy(update.get("$set", {})))
-        return SimpleNamespace(matched_count=1 if document else 0)
-
-    async def delete_one(self, query):
-        old = len(self.documents)
-        self.documents = [doc for doc in self.documents if not self.matches(doc, query)]
-        return SimpleNamespace(deleted_count=old - len(self.documents))
-
-    async def delete_many(self, query):
-        return await self.delete_one(query)
+    @documents.setter
+    def documents(self, docs):
+        self.docs = docs
 
 
 class MemoryDatabase:
@@ -428,6 +398,7 @@ def test_match_cancellation_broadcasts_safe_final_state_then_clears_live_members
         spectator_hub = SpectatorHub()
         service = GameService(db, Hub(), spectator_hub=spectator_hub, schedule_turn_timers=False)
         service.games[game["id"]] = game
+        await db.games.insert_one(game)
         watcher = Socket()
         await service.join_spectator("watcher", game["id"], watcher)
 

@@ -69,13 +69,10 @@ def achievement_cards(stats, progression, unlocks=None):
     return cards
 
 
-async def ensure_streak_history(db, user_id, user, exclude_game_id=None, env=None):
-    """Backfill compact performance metrics once from legacy completed-match records."""
-    progression = user.get("progression") or {}
-    if progression.get("metrics_initialized"):
-        return user
-
-    query = {"player_ids": user_id, "has_bots": {"$ne": True}}
+async def history_metrics(db, user_id, exclude_game_id=None, env=None):
+    """Compact performance metrics of a player's completed matches, read from their history. A match that
+    is still to be added to the player's totals (``profile_pending``, see settlement.py) is left out."""
+    query = {"player_ids": user_id, "has_bots": {"$ne": True}, "profile_pending": {"$ne": user_id}}
     if env is not None:
         query["env"] = env
     if exclude_game_id:
@@ -116,8 +113,7 @@ async def ensure_streak_history(db, user_id, user, exclude_game_id=None, env=Non
             duration_total += int(duration)
             duration_count += 1
 
-    updated_progression = {
-        **progression,
+    return {
         "current_win_streak": current,
         "best_win_streak": best,
         "streaks_initialized": True,
@@ -126,17 +122,54 @@ async def ensure_streak_history(db, user_id, user, exclude_game_id=None, env=Non
         "match_duration_count": duration_count,
         "metrics_initialized": True,
     }
+
+
+async def ensure_streak_history(db, user_id, user, exclude_game_id=None, env=None):
+    """Backfill compact performance metrics once from legacy completed-match records."""
+    progression = user.get("progression") or {}
+    if progression.get("metrics_initialized"):
+        return user
+    metrics = await history_metrics(db, user_id, exclude_game_id, env)
+    # profile_rev: every writer of the profile raises it, so none overwrites another (see settlement.py).
     await db.users.update_one(
-        {"user_id": user_id, "progression.metrics_initialized": {"$ne": True},
+        {"user_id": user_id, "progression.metrics_initialized": {"$ne": True}, "profile_rev": user.get("profile_rev"),
          **({"env": env} if env is not None else {})},
-        {"$set": {"progression": updated_progression}},
+        {"$set": {"progression": {**progression, **metrics}}, "$inc": {"profile_rev": 1}},
     )
     return await db.users.find_one({"user_id": user_id, **({"env": env} if env is not None else {})},
                                    {"_id": 0}) or user
 
 
-def match_profile_update(user, *, game_id, team, winner_team, tricks_won, duration_seconds, finished_at):
-    """Return one user-document update for a completed competitive match."""
+async def late_streaks(db, user_id, game_id, receipts, env=None):
+    """(current, best) win streak when ``game_id`` is added after a match that finished later.
+
+    Counts the player's history in the order the matches finished: this match and those already added to
+    their totals (``receipts`` are the player's settlement receipts)."""
+    query = {"player_ids": user_id, "has_bots": {"$ne": True}}
+    if env is not None:
+        query["env"] = env
+    rows = []
+    async for match in db.matches.find(query, {
+        "game_id": 1, "finished_at": 1, "winner_team": 1, "players.user_id": 1, "players.team": 1, "profile_pending": 1,
+    }):
+        gid = match.get("game_id")
+        counted = user_id not in (match.get("profile_pending") or []) or (receipts.get(gid) or {}).get("profile")
+        if gid == game_id or counted:
+            team = next((p.get("team") for p in match.get("players", []) if p.get("user_id") == user_id), None)
+            rows.append((str(match.get("finished_at") or ""), str(gid or ""),
+                         team in (0, 1) and match.get("winner_team") == team))
+    current = best = 0
+    for _, _, won in sorted(rows):
+        current = current + 1 if won else 0
+        best = max(best, current)
+    return current, best
+
+
+def match_profile_update(user, *, game_id, team, winner_team, tricks_won, duration_seconds, finished_at, late=None):
+    """Return one user-document update for a completed competitive match.
+
+    late: (current, best) streaks from ``late_streaks`` when a later match was already added. Totals do not
+    depend on the order; streaks and the "last match" fields do."""
     current_stats = deepcopy(user.get("stats") or {})
     for key in (
         "games_played", "wins", "losses", "draws", "rounds_won", "normal_wins",
@@ -170,6 +203,8 @@ def match_profile_update(user, *, game_id, team, winner_team, tricks_won, durati
 
     streak = old_streak + 1 if won else 0
     best_streak = max(old_best, streak)
+    if late is not None:
+        streak, best_streak = late[0], max(old_best, late[1])
     team_tricks = 0
     if isinstance(tricks_won, list) and team in (0, 1) and len(tricks_won) > team:
         team_tricks = max(0, int(tricks_won[team] or 0))
@@ -184,12 +219,12 @@ def match_profile_update(user, *, game_id, team, winner_team, tricks_won, durati
         "current_win_streak": streak,
         "best_win_streak": best_streak,
         "streaks_initialized": True,
-        "last_completed_match_id": game_id,
         "team_tricks_won": current_stats["team_tricks_won"],
         "match_duration_seconds_total": current_stats["match_duration_seconds_total"],
         "match_duration_count": current_stats["match_duration_count"],
-        "last_completed_match_at": finished_at,
     })
+    if late is None:
+        current_progression.update({"last_completed_match_id": game_id, "last_completed_match_at": finished_at})
 
     # Unlock dates are set only when this match crosses a condition. Existing legacy
     # records can still make an achievement unlocked, without inventing its date.

@@ -205,7 +205,7 @@ def test_concurrent_rounds_keep_balance_league_and_events_consistent():
 def test_a_restart_after_the_balance_changed_recreates_missing_events_exactly_once():
     db = Database({"u1": 95})
     medals = Medals(db)
-    run(medals._apply_once("u1", "g1:1", 10))  # balance and league changed, then the process stopped
+    run(medals._apply_once("u1", "g1:1", 10, "g1", 1))  # balance and league changed, then the process stopped
     assert db.progression_events.docs == [] and user(db, "u1")["league"] == "silver"
     for _ in range(2):
         run(Medals(db).award_round(game_of(), breakdown(1, {"u1": 10})))

@@ -13,6 +13,7 @@ from fastapi import HTTPException
 from pymongo.errors import DuplicateKeyError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 _environment_keys = ("MONGO_URL", "DB_NAME", "CLERK_PUBLISHABLE_KEY", "CLERK_SECRET_KEY")
 _original_environment = {key: os.environ.get(key) for key in _environment_keys}
@@ -34,159 +35,19 @@ finally:
         else:
             os.environ[key] = value
 
+from fake_mongo import Collection  # noqa: E402
 from engine import Match  # noqa: E402
 from game_service import GameService  # noqa: E402
 from wallet import Wallet  # noqa: E402
-
-
-# ---------------- a small fake MongoDB ----------------
-def _get(doc, path):
-    value = doc
-    for part in path.split("."):
-        if isinstance(value, list) and part.isdigit():
-            value = value[int(part)] if int(part) < len(value) else None
-        elif isinstance(value, dict):
-            value = value.get(part)
-        else:
-            return None
-    return value
-
-
-def _matches(doc, query):
-    for field, expected in query.items():
-        if field == "$or":
-            if not any(_matches(doc, option) for option in expected):
-                return False
-            continue
-        actual = _get(doc, field)
-        if isinstance(expected, dict) and expected and all(k.startswith("$") for k in expected):
-            for op, operand in expected.items():
-                if op == "$ne" and ((operand in actual) if isinstance(actual, list) else actual == operand):
-                    return False
-                if op == "$exists" and ((actual is not None) != operand):
-                    return False
-                if op == "$gte" and (actual is None or actual < operand):
-                    return False
-                if op == "$lt" and (actual is None or actual >= operand):
-                    return False
-                if op == "$lte" and (actual is None or actual > operand):
-                    return False
-                if op == "$in" and actual not in operand:
-                    return False
-        elif isinstance(actual, list) and not isinstance(expected, list):
-            if expected not in actual:
-                return False
-        elif actual != expected:
-            return False
-    return True
-
-
-def _set(doc, path, value):
-    parts = path.split(".")
-    target = doc
-    for part in parts[:-1]:
-        target = target[int(part)] if isinstance(target, list) else target.setdefault(part, {})
-    if isinstance(target, list):
-        target[int(parts[-1])] = copy.deepcopy(value)
-    else:
-        target[parts[-1]] = copy.deepcopy(value)
-
-
-def _apply(doc, update):
-    for path, value in update.get("$set", {}).items():
-        _set(doc, path, value)
-    for path in update.get("$unset", {}):
-        parts = path.split(".")
-        parent = _get(doc, ".".join(parts[:-1])) if len(parts) > 1 else doc
-        if isinstance(parent, dict):
-            parent.pop(parts[-1], None)
-    for path, amount in update.get("$inc", {}).items():
-        _set(doc, path, (_get(doc, path) or 0) + amount)
-    for path, spec in update.get("$push", {}).items():
-        items = list(_get(doc, path) or []) + list(spec["$each"])
-        _set(doc, path, items[spec["$slice"]:] if "$slice" in spec else items)
-
-
-class Result:
-    def __init__(self, matched=0, deleted=0):
-        self.matched_count = self.modified_count = matched
-        self.deleted_count = deleted
-
-
-class Cursor:
-    def __init__(self, docs):
-        self.docs = docs
-
-    def __aiter__(self):
-        self._it = iter(self.docs)
-        return self
-
-    async def __anext__(self):
-        try:
-            return copy.deepcopy(next(self._it))
-        except StopIteration:
-            raise StopAsyncIteration
-
-    def sort(self, field, direction=1):
-        self.docs.sort(key=lambda d: d.get(field) or "", reverse=direction == -1)
-        return self
-
-    def limit(self, n):
-        self.docs = self.docs[:n]
-        return self
-
-    async def to_list(self, n):
-        return copy.deepcopy(self.docs[:n])
-
-
-class Collection:
-    def __init__(self, docs=None, unique=None):
-        self.docs = [copy.deepcopy(d) for d in (docs or [])]
-        self.unique = unique
-
-    def _first(self, query):
-        return next((d for d in self.docs if _matches(d, query)), None)
-
-    async def find_one(self, query, projection=None):
-        return copy.deepcopy(self._first(query))
-
-    def find(self, query, projection=None):
-        return Cursor([d for d in self.docs if _matches(d, query)])
-
-    async def insert_one(self, doc):
-        if self.unique and any(all(d.get(k) == doc.get(k) for k in self.unique) for d in self.docs):
-            raise DuplicateKeyError("duplicate")
-        self.docs.append(copy.deepcopy(doc))
-
-    async def update_one(self, query, update, upsert=False):
-        doc = self._first(query)
-        if doc is None:
-            return Result()
-        _apply(doc, update)
-        return Result(matched=1)
-
-    async def find_one_and_update(self, query, update, projection=None, return_document=None, upsert=False):
-        doc = self._first(query)
-        if doc is None:
-            return None
-        before = copy.deepcopy(doc)
-        _apply(doc, update)
-        return before if return_document == server.ReturnDocument.BEFORE else copy.deepcopy(doc)
-
-    async def delete_one(self, query):
-        doc = self._first(query)
-        if doc is None:
-            return Result()
-        self.docs.remove(doc)
-        return Result(deleted=1)
 
 
 class DB:
     def __init__(self, coins, rooms=(), games=()):
         self.users = Collection([{"user_id": u, "env": server.ENV, "username": u.upper(), "coins": c} for u, c in coins.items()])
         self.coin_ledger = Collection(unique=("env", "user_id", "key"))
-        self.rooms = Collection(rooms)
-        self.games = Collection(games)
+        self.rooms = Collection(rooms, name="rooms")
+        self.games = Collection(games, unique=("env", "id"), name="games")
+        self.matches = Collection(unique=("env", "game_id"))
         self.game_events = Collection()
         self.invitations = Collection()
 
@@ -211,7 +72,10 @@ def env(monkeypatch):
         monkeypatch.setattr(server, "db", db)
         wallet = Wallet(db, AsyncMock(), env=server.ENV)
         monkeypatch.setattr(server, "wallet", wallet)
-        create = AsyncMock(return_value={"id": "game-1"})
+        monkeypatch.setattr(server.games, "db", db)
+        monkeypatch.setattr(server.games, "wallet", wallet)
+        monkeypatch.setattr(server.games, "games", {})
+        create = AsyncMock(side_effect=lambda room, stake=None, game_id=None: {"id": game_id or "game-1", "stake": stake})
         monkeypatch.setattr(server.games, "create", create)
         monkeypatch.setattr(server.games, "broadcast", AsyncMock())
         monkeypatch.setattr(server.games, "kick_bots", Mock())
@@ -275,7 +139,12 @@ def test_a_failed_game_creation_gives_every_entry_back(env):
     with pytest.raises(RuntimeError):
         run(server._start(room()))
     assert coins(db) == {u: 1000 for u in SEATS}
-    assert db.rooms.docs[0]["status"] == "lobby"
+    assert db.rooms.docs[0]["status"] == "lobby" and "stake_hold" not in db.rooms.docs[0]
+    # The refund plan took the game's id, so that game can never be stored afterwards.
+    void = db.games.docs[0]
+    assert (void["status"], void["settlement"]["outcome"], void["settlement"]["status"]) == ("void", "start_refund", "complete")
+    with pytest.raises(DuplicateKeyError):
+        run(db.games.insert_one({"env": server.ENV, "id": void["id"], "status": "active"}))
 
 
 def test_startup_recovery_refunds_only_entries_taken_for_a_table_that_never_started(env):
@@ -296,6 +165,9 @@ def test_startup_recovery_leaves_entries_alone_when_the_game_was_created(env):
         db.users.docs[SEATS.index(u)]["wallet_keys"] = ["stake_entry:R2"]
     run(server.recover_stake_holds())
     assert coins(db) == {u: 900 for u in SEATS}
+    # The room is linked to its match instead of going back to the lobby.
+    saved = db.rooms.docs[0]
+    assert (saved["status"], saved["game_id"]) == ("playing", "g") and "stake_hold" not in saved
 
 
 # ---------------- private room settings ----------------
@@ -357,36 +229,60 @@ def test_stake_queues_are_separate_and_four_players_make_a_stake_lobby(env):
 
 
 # ---------------- game end ----------------
-class RecordingWallet:
-    def __init__(self):
-        self.calls = []
-
-    async def pay_winners(self, uids, tier, ref):
-        self.calls.append(("pay", sorted(uids), tier, ref))
-
-    async def refund(self, uids, tier, ref):
-        self.calls.append(("refund", sorted(uids), tier, ref))
+def stake_game(**stake):
+    match = Match.new(dealer=0, target=5)
+    return {"id": "g1", "env": server.ENV, "room_code": "ABC123", "status": "active", "has_bots": False,
+            "players": [{"user_id": u, "seat": i, "team": i % 2, "username": u} for i, u in enumerate(SEATS)],
+            "state": match.s, "created_at": "2026-11-28T10:00:00+00:00", "updated_at": "2026-11-28T10:00:00+00:00",
+            "stake": {"tier": "chai", "ref": "S1", **stake}}
 
 
-def stake_game(players=SEATS):
-    return {"id": "g1", "env": server.ENV, "room_code": "ABC123", "status": "active",
-            "players": [{"user_id": u, "seat": i, "team": i % 2, "username": u} for i, u in enumerate(players)],
-            "state": Match.new(dealer=0, target=5).s, "stake": {"tier": "chai", "ref": "S1"}}
+def stake_service(game):
+    db = DB({u: 900 for u in SEATS}, rooms=[{**room(), "status": "playing", "game_id": "g1"}], games=[game])
+    for doc in db.users.docs:
+        doc["wallet_keys"] = ["stake_entry:S1"]
+    service = GameService(db, server.Hub(), schedule_turn_timers=False, env=server.ENV)
+    service.hub.send_many = AsyncMock()
+    service.wallet = Wallet(db, env=server.ENV)
+    service.games["g1"] = copy.deepcopy(game)
+    return service, db
 
 
-def test_the_winning_partners_are_paid_and_a_game_without_stake_pays_nobody():
-    service = GameService(None, server.Hub())
-    service.wallet = RecordingWallet()
-    run(service._settle_stake(stake_game(), 1))
-    run(service._settle_stake({**stake_game(), "stake": None}, 1))
-    assert service.wallet.calls == [("pay", ["u1", "u3"], "chai", "S1")]
+def win(service):
+    game = service.games["g1"]
+    game["state"].update(phase="match_over", winner_team=1, scores=[0, 5])
+    run(service._persist_completed_game(game))
+
+
+def test_the_winning_partners_are_paid_and_the_losers_are_not_charged_again():
+    service, db = stake_service(stake_game())
+    win(service)
+    assert coins(db) == {"u0": 900, "u1": 1080, "u2": 900, "u3": 1080}
+    assert sorted((e["user_id"], e["key"], e["amount"]) for e in db.coin_ledger.docs) == [
+        ("u1", "stake_win:S1", 180), ("u3", "stake_win:S1", 180)]
+    assert db.games.docs[0]["settlement"]["status"] == "complete"
+    assert db.rooms.docs[0]["status"] == "finished"
+
+
+def test_the_saved_payout_is_paid_even_if_the_table_changes_meanwhile(monkeypatch):
+    service, db = stake_service(stake_game(entry=100, payout=180))
+    monkeypatch.setitem(server.STAKE_TIERS["chai"], "entry", 200)
+    win(service)
+    assert coins(db) == {"u0": 900, "u1": 1080, "u2": 900, "u3": 1080}
+
+
+def test_a_game_without_stake_pays_nobody():
+    service, db = stake_service({**stake_game(), "stake": None})
+    win(service)
+    assert coins(db) == {u: 900 for u in SEATS} and db.coin_ledger.docs == []
+    assert db.games.docs[0]["settlement"]["status"] == "complete"
 
 
 def test_exit_match_refunds_everyone_except_the_player_who_left():
-    db = DB({}, rooms=[room()], games=[stake_game()])
-    service = GameService(db, server.Hub(), schedule_turn_timers=False, env=server.ENV)
-    service.hub.send_many = AsyncMock()
-    service.wallet = RecordingWallet()
-    service.games["g1"] = stake_game()
+    service, db = stake_service(stake_game())
     run(service.cancel("g1", "u2"))
-    assert service.wallet.calls == [("refund", ["u0", "u1", "u3"], "chai", "S1")]
+    run(service.cancel("g1", "u0"))  # a second exit changes nothing
+    assert coins(db) == {"u0": 1000, "u1": 1000, "u2": 900, "u3": 1000}
+    saved = db.games.docs[0]
+    assert (saved["status"], saved["settlement"]["outcome"], saved["settlement"]["status"]) == ("cancelled", "exit_refund", "complete")
+    assert db.rooms.docs[0]["status"] == "cancelled" and db.matches.docs == []

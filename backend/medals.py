@@ -24,7 +24,9 @@ compare-and-set update of their own user document that
 * adds the key and a short record of the actual change (``medal_changes``) in the same update,
 
 so a retry, a reconnect, a repeated event, concurrent processing or a restart can never apply the same
-round twice, and the actual amount is never lost. An entry in ``medal_awards`` (the player's private
+round twice, and the actual amount is never lost. Both lists are short, so the same update also stores the
+change as a receipt (``settlement_receipts.<game_id>.medals``), which is kept until the whole match is
+settled (see settlement.py) and stops a retry however late it is. An entry in ``medal_awards`` (the player's private
 medal history) is written right after, and re-created from ``medal_changes`` if a restart happened
 in between.
 
@@ -44,9 +46,11 @@ from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 try:
+    from backend.durable import durable
     from backend.env_scope import scoped_query
     from backend import leagues
 except ModuleNotFoundError:  # pragma: no cover - run from the backend folder
+    from durable import durable
     from env_scope import scoped_query
     import leagues
 
@@ -168,17 +172,22 @@ class Medals:
         doc = await self.db.users.find_one(self._user(uid), {"_id": 0, "medals": 1}) or {}
         return int(doc.get("medals") or 0)
 
-    async def _apply_once(self, uid, key, requested):
+    async def _apply_once(self, uid, key, requested, game_id, number):
         """Apply one round's change to one player at most once, never below zero.
 
         Returns (applied_now, change, balance_after, record); (False, None, None, None) for an unknown
         player. ``record`` is the stored change with the league state before and after."""
+        users, receipts = durable(self.db.users), f"settlement_receipts.{game_id}"
         # Give older players a numeric balance first, so the compare-and-set below can match on it.
-        await self.db.users.update_one(self._user(uid, {"medals": {"$exists": False}}), {"$set": {"medals": 0}})
+        await users.update_one(self._user(uid, {"medals": {"$exists": False}}), {"$set": {"medals": 0}})
         for _ in range(CAS_ATTEMPTS):
-            doc = await self.db.users.find_one(self._user(uid), {"_id": 0, "medals": 1, "medal_keys": 1, "medal_changes": 1})
+            doc = await users.find_one(self._user(uid), {"_id": 0, "medals": 1, "medal_keys": 1, "medal_changes": 1,
+                                                         f"{receipts}.medals": 1})
             if doc is None:
                 return False, None, None, None
+            receipt = (((doc.get("settlement_receipts") or {}).get(game_id) or {}).get("medals") or {}).get(str(number))
+            if receipt:
+                return False, receipt["change"], receipt["balance_after"], receipt
             if key in (doc.get("medal_keys") or []):
                 record = next((c for c in doc.get("medal_changes") or [] if c.get("key") == key), None)
                 return False, (record or {}).get("change"), (record or {}).get("balance_after"), record
@@ -188,10 +197,12 @@ class Medals:
             before_state, after_state = leagues.state(balance), leagues.state(after)
             record = {"key": key, "change": change, "balance_before": balance, "balance_after": after,
                       "from": before_state, "to": after_state}
-            updated = await self.db.users.find_one_and_update(
-                self._user(uid, {"medal_keys": {"$ne": key}, "medals": balance}),
+            updated = await users.find_one_and_update(
+                self._user(uid, {"medal_keys": {"$ne": key}, "medals": balance,
+                                 f"{receipts}.medals.{number}": {"$exists": False}}),
                 {"$inc": {"medals": change},
-                 "$set": {"league": after_state["league"], "league_level": after_state["level"]},
+                 "$set": {"league": after_state["league"], "league_level": after_state["level"],
+                          f"{receipts}.medals.{number}": record, f"{receipts}.at": self.clock().timestamp()},
                  "$max": {"highest_league_rank": after_state["rank"]},
                  "$push": {"medal_keys": {"$each": [key], "$slice": -KEY_HISTORY},
                            "medal_changes": {"$each": [record], "$slice": -KEY_HISTORY}}},
@@ -233,7 +244,8 @@ class Medals:
                 p["change"], p["balance_after"] = 0, await self.total(p["user_id"])
                 filled = True
                 continue
-            applied_now, change, after, record = await self._apply_once(p["user_id"], key, requested)
+            applied_now, change, after, record = await self._apply_once(
+                p["user_id"], key, requested, game["id"], breakdown["round"])
             if change is None:
                 continue
             p["change"], p["balance_after"] = change, after

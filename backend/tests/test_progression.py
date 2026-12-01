@@ -1,10 +1,11 @@
 import asyncio
-import copy
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from fake_mongo import Collection  # noqa: E402
 from progression import (  # noqa: E402
     achievement_cards,
     ensure_streak_history,
@@ -18,60 +19,10 @@ def run(coro):
     return asyncio.run(coro)
 
 
-class Cursor:
-    def __init__(self, docs):
-        self.docs = docs
-        self.index = 0
-
-    def sort(self, key, direction=1):
-        self.docs.sort(key=lambda doc: doc.get(key) or "", reverse=direction < 0)
-        return self
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        if self.index >= len(self.docs):
-            raise StopAsyncIteration
-        result = copy.deepcopy(self.docs[self.index])
-        self.index += 1
-        return result
-
-
-class FakeCollection:
-    def __init__(self, docs):
-        self.docs = docs
-
-    @staticmethod
-    def matches(doc, query):
-        for key, expected in query.items():
-            value = doc
-            for part in key.split("."):
-                value = value.get(part) if isinstance(value, dict) else None
-            if isinstance(expected, dict) and "$ne" in expected:
-                if value == expected["$ne"]:
-                    return False
-            elif value != expected and not (isinstance(value, list) and expected in value):
-                return False
-        return True
-
-    async def find_one(self, query, projection=None):
-        return copy.deepcopy(next((doc for doc in self.docs if self.matches(doc, query)), None))
-
-    def find(self, query, projection=None):
-        return Cursor([doc for doc in self.docs if self.matches(doc, query)])
-
-    async def update_one(self, query, update):
-        doc = next((item for item in self.docs if self.matches(item, query)), None)
-        if doc:
-            for key, value in update.get("$set", {}).items():
-                doc[key] = copy.deepcopy(value)
-
-
 class FakeDatabase:
     def __init__(self, user, matches):
-        self.users = FakeCollection([copy.deepcopy(user)])
-        self.matches = FakeCollection(copy.deepcopy(matches))
+        self.users = Collection([user])
+        self.matches = Collection(matches)
 
 
 def test_xp_levels_and_legacy_progression_are_derived_consistently():

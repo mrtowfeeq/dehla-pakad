@@ -46,7 +46,9 @@ try:
     from backend.bots import BOT_NAMES
     from backend.admin_ops import (ROLES, ROLE_RANK, admin_audit_activity_visible, has_admin_permission,
                                    admin_lobby_projection, is_bootstrap_admin, role_change_denial)
+    from backend.durable import durable
     from backend.env_scope import scoped_query
+    from backend.settlement import RECOVERY_INTERVAL
     from backend.request_ip import client_ip, trusted_proxy_header
     from backend.voice import VoiceService
     from backend.wallet import STAKE_TIERS, InsufficientCoins, Wallet, WalletError, tier_view
@@ -64,7 +66,9 @@ except ModuleNotFoundError:
     from progression import achievement_cards, ensure_streak_history, public_progression
     from admin_ops import (ROLES, ROLE_RANK, admin_audit_activity_visible, has_admin_permission,
                            admin_lobby_projection, is_bootstrap_admin, role_change_denial)
+    from durable import durable
     from env_scope import scoped_query
+    from settlement import RECOVERY_INTERVAL
     from request_ip import client_ip, trusted_proxy_header
     from voice import VoiceService
     from wallet import STAKE_TIERS, InsufficientCoins, Wallet, WalletError, tier_view
@@ -108,7 +112,10 @@ INDEXES: dict[str, list[IndexModel]] = {
               IndexModel([("env", ASCENDING), ("stats.games_played", DESCENDING)], name="env_games_played_desc"),
               IndexModel([("env", ASCENDING), ("stats.wins", DESCENDING)], name="env_wins_desc"),
               # Medal leaderboard (lifetime medals, see medals.py).
-              IndexModel([("env", ASCENDING), ("medals", DESCENDING), ("stats.wins", DESCENDING)], name="env_medals_desc")],
+              IndexModel([("env", ASCENDING), ("medals", DESCENDING), ("stats.wins", DESCENDING)], name="env_medals_desc"),
+              # Coin-history entries not copied yet (see wallet.py).
+              IndexModel([("env", ASCENDING), ("wallet_outbox.key", ASCENDING)], name="env_wallet_outbox",
+                         partialFilterExpression={"wallet_outbox.key": {"$exists": True}})],
     "friends": [IndexModel([("env", ASCENDING), ("user_id", ASCENDING), ("friend_id", ASCENDING)], name="env_pair_unique", unique=True)],
     "friend_requests": [IndexModel([("env", ASCENDING), ("to_id", ASCENDING), ("status", ASCENDING)], name="env_to_status"),
                         IndexModel([("env", ASCENDING), ("from_id", ASCENDING), ("status", ASCENDING)], name="env_from_status"),
@@ -123,7 +130,10 @@ INDEXES: dict[str, list[IndexModel]] = {
               IndexModel([("env", ASCENDING), ("created_at", DESCENDING)], name="env_created_at_desc"),
               IndexModel([("env", ASCENDING), ("room_code", ASCENDING)], name="env_room_code"),
               IndexModel([("env", ASCENDING), ("is_public", ASCENDING), ("status", ASCENDING), ("updated_at", DESCENDING)], name="env_public_active_updated"),
-              IndexModel([("env", ASCENDING), ("status", ASCENDING), ("updated_at", DESCENDING)], name="env_status_updated")],
+              IndexModel([("env", ASCENDING), ("status", ASCENDING), ("updated_at", DESCENDING)], name="env_status_updated"),
+              # Settlements to retry (see settlement.py).
+              IndexModel([("env", ASCENDING), ("settlement.status", ASCENDING), ("settlement.next_attempt_at", ASCENDING)],
+                         name="env_settlement_due")],
     "admin_audit_logs": [IndexModel([("env", ASCENDING), ("timestamp", DESCENDING)], name="env_timestamp_desc"),
                          IndexModel([("env", ASCENDING), ("admin_id", ASCENDING), ("timestamp", DESCENDING)], name="env_admin_timestamp")],
     "spectator_sessions": [IndexModel([("env", ASCENDING), ("game_id", ASCENDING), ("user_id", ASCENDING)], name="env_game_user_unique", unique=True),
@@ -161,6 +171,33 @@ INDEXES: dict[str, list[IndexModel]] = {
                            IndexModel([("env", ASCENDING), ("user_id", ASCENDING), ("kind", ASCENDING), ("created_at", DESCENDING)],
                                       name="env_user_kind_recent")],
 }
+
+
+# Settlement relies on these being unique: without one, a result, coin-history entry or medal could be
+# stored twice. Nothing is settled, and no stake match starts, until they are confirmed to exist.
+SETTLEMENT_UNIQUE_INDEXES = {
+    "users": ("env", "user_id"), "games": ("env", "id"), "matches": ("env", "game_id"),
+    "coin_ledger": ("env", "user_id", "key"), "medal_awards": ("env", "user_id", "key"),
+    "progression_events": ("env", "user_id", "id"),
+}
+
+
+async def confirm_settlement_indexes() -> bool:
+    missing = []
+    for collection, fields in SETTLEMENT_UNIQUE_INDEXES.items():
+        try:
+            indexes = await _load_index_metadata(collection)
+        except Exception as exc:
+            logger.warning("settlement index check failed for %s (%s)", collection, type(exc).__name__)
+            missing.append(collection)
+            continue
+        if not any(index.get("unique") and not index.get("partialFilterExpression") and not index.get("sparse")
+                   and tuple(index.get("key", {})) == fields for index in indexes):
+            missing.append(collection)
+    if missing:
+        logger.error("settlement is paused: required unique indexes are not confirmed (%s)", ", ".join(missing))
+    games.settlements.ready = not missing
+    return games.settlements.ready
 
 
 async def ensure_indexes() -> None:
@@ -919,7 +956,8 @@ async def profile(username: str, member: dict = Depends(player)):
     friend = await db.friends.find_one({"user_id": member["user_id"], "friend_id": uid, **IN_ENV})
     pending = await db.friend_requests.find_one({"status": "pending", **IN_ENV, "$or": [
         {"from_id": member["user_id"], "to_id": uid}, {"from_id": uid, "to_id": member["user_id"]}]}, {"_id": 0})
-    recent = await db.matches.find({"player_ids": uid, **IN_ENV}, {"_id": 0}).sort("finished_at", -1).limit(5).to_list(5)
+    recent = await (db.matches.find({"player_ids": uid, **IN_ENV}, {"_id": 0, "profile_pending": 0})
+                    .sort("finished_at", -1).limit(5).to_list(5))
     recent = [hide_medal_balances(row, member["user_id"]) for row in recent]
     progression = u.get("progression") or {}
     duration_count = progression.get("match_duration_count") or 0
@@ -1337,7 +1375,21 @@ async def _release_start_claim(code):
     await db.rooms.update_one(scoped_query({"code": code, "status": "starting"}, ENV), {"$set": {"status": "lobby"}})
 
 
+# Rooms whose start is running in this process: the recovery worker leaves their holds alone.
+_starting_rooms: set[str] = set()
+
+
 async def _start(room):
+    if room["code"] in _starting_rooms:
+        raise HTTPException(409, "Game already starting")
+    _starting_rooms.add(room["code"])
+    try:
+        return await _start_claimed(room)
+    finally:
+        _starting_rooms.discard(room["code"])
+
+
+async def _start_claimed(room):
     refuse_if_draining()
     claimed = await db.rooms.find_one_and_update(
         scoped_query({"code": room["code"], "status": "lobby"}, ENV), {"$set": {"status": "starting"}},
@@ -1356,14 +1408,15 @@ async def _start(room):
     if not _all_ready(room):
         await _release_start_claim(room["code"])
         raise HTTPException(409, "All four seats must be filled and every player ready")
-    stake = await _collect_stakes(room) if room.get("stake_tier") else None
-    try:
-        game = await games.create(room, stake=stake)
-    except Exception:
-        if stake:
-            await wallet.refund(room["seats"], stake["tier"], stake["ref"])
-        await _release_start_claim(room["code"])
-        raise
+    if room.get("stake_tier"):
+        game = await _create_stake_game(room)
+    else:
+        try:
+            game = await games.create(room, stake=None)
+        except Exception:
+            await _release_start_claim(room["code"])
+            raise
+    stake = game.get("stake")
     room_update = {"$set": {"status": "playing", "game_id": game["id"]}}
     if stake:
         room_update["$unset"] = {"stake_hold": ""}
@@ -1376,41 +1429,110 @@ async def _start(room):
     return view
 
 
-async def _collect_stakes(room):
-    """Take every player's entry, all or nothing, for a claimed (``starting``) stake room.
+async def _create_stake_game(room):
+    """Take every player's entry, all or nothing, and create the game, for a claimed (``starting``) room.
 
-    The hold is written on the room first, so if the process stops part-way the startup recovery refunds
-    exactly the entries that were taken. A player who can no longer pay blocks the start: a private room
-    stays a lobby (409 naming the player); a public room is dissolved without them and the others requeue.
+    The game's id is chosen first and written on the room (the hold) before anybody is charged. Whatever
+    goes wrong, games.void_start then decides between the game and its refunds, so entries are never
+    refunded for a match that is played. If that cannot be decided yet, the room keeps its hold and stays
+    ``starting``, and recover_stake_holds tries again. A player who can no longer pay blocks the start: a
+    private room stays a lobby (409 naming the player); a public room is dissolved without them and the
+    others requeue.
     """
     tier = tier_view(room["stake_tier"])
     if not tier or room.get("bots"):
         await _release_start_claim(room["code"])
         raise HTTPException(409, "Stake tables are for four players and no bots")
-    ref = f"{room['code']}-{secrets.token_hex(6)}"
-    await db.rooms.update_one(scoped_query({"code": room["code"], "status": "starting"}, ENV),
-                              {"$set": {"stake_hold": {"tier": tier["id"], "ref": ref}}})
-    try:
-        await wallet.collect_entries(room["seats"], tier["id"], ref)
-    except InsufficientCoins as short:
-        await db.rooms.update_one(scoped_query({"code": room["code"]}, ENV), {"$unset": {"stake_hold": ""}})
+    if not games.settlements.ready:
         await _release_start_claim(room["code"])
+        raise HTTPException(503, "Stake tables are not available right now. Please try again later.")
+    game_id = str(uuid.uuid4())
+    stake = {"tier": tier["id"], "name": tier["name"], "entry": tier["entry"], "payout": tier["payout"],
+             "ref": f"{room['code']}-{secrets.token_hex(6)}"}
+    try:
+        await durable(db.rooms).update_one(scoped_query({"code": room["code"], "status": "starting"}, ENV),
+                                           {"$set": {"stake_hold": {**stake, "game_id": game_id}}})
+    except Exception:
+        # Nobody has been charged yet. The hold may have been stored all the same: remove it too.
+        await db.rooms.update_one(scoped_query({"code": room["code"], "status": "starting"}, ENV),
+                                  {"$set": {"status": "lobby"}, "$unset": {"stake_hold": ""}})
+        raise
+    try:
+        await wallet.collect_entries(room["seats"], tier["id"], stake["ref"], game_id=game_id, entry=stake["entry"])
+        return await games.create(room, stake=stake, game_id=game_id)
+    except Exception as error:
+        game = await games.void_start(game_id, room["code"], stake, room["seats"])
+        if game:
+            return game  # it was stored after all: the match goes on and nobody is refunded
+        await _release_hold(room["code"], game_id)
+        if not isinstance(error, WalletError):
+            raise
+        if not isinstance(error, InsufficientCoins):
+            raise HTTPException(409, str(error))
+        short = error
         name = ((await users_by_ids([short.user_id])).get(short.user_id) or {}).get("username") or "A player"
         if room.get("is_public"):
             fresh = await db.rooms.find_one(scoped_query({"code": room["code"], "status": "lobby"}, ENV), {"_id": 0})
             if fresh:
                 await _dissolve_public(fresh, {short.user_id})
         raise HTTPException(409, f"{name} doesn't have the {tier['entry']} coins for the {tier['name']}")
-    return {"tier": tier["id"], "name": tier["name"], "entry": tier["entry"], "payout": tier["payout"], "ref": ref}
+
+
+async def _release_hold(code, game_id):
+    await db.rooms.update_one(scoped_query({"code": code, "status": "starting", "stake_hold.game_id": game_id}, ENV),
+                              {"$set": {"status": "lobby"}, "$unset": {"stake_hold": ""}})
 
 
 async def recover_stake_holds():
-    """Startup: refund entries taken for stake rooms that never became a game (the process stopped)."""
+    """Startup and recovery worker: decide every interrupted stake start. The room keeps its hold (and stays
+    ``starting``) until either its game or its refund plan is stored. One bad room never stops the rest."""
+    if not games.settlements.ready:
+        return
     async for room in db.rooms.find(scoped_query({"status": "starting", "stake_hold": {"$exists": True}}, ENV), {"_id": 0}):
-        hold = room["stake_hold"]
-        if not await db.games.find_one(scoped_query({"stake.ref": hold["ref"]}, ENV), {"_id": 1}):
+        if room["code"] in _starting_rooms:
+            continue
+        try:
+            await _recover_stake_hold(room)
+        except Exception as exc:
+            logger.warning("an interrupted stake start will be retried (%s)", type(exc).__name__)
+
+
+async def _recover_stake_hold(room):
+    hold, code = room["stake_hold"], room["code"]
+    if hold.get("game_id"):
+        stake = {key: hold[key] for key in ("tier", "name", "entry", "payout", "ref")}
+        game = await games.void_start(hold["game_id"], code, stake, room["seats"])
+        if not game:
+            await _release_hold(code, hold["game_id"])
+            return
+    else:
+        # A hold written by an older version, which did not choose the game's id first.
+        game = await durable(db.games).find_one(scoped_query({"stake.ref": hold["ref"]}, ENV), {"_id": 0, "id": 1, "status": 1})
+        if not game:
             await wallet.refund_if_charged(room["seats"], hold["tier"], hold["ref"])
-        await db.rooms.update_one(scoped_query({"code": room["code"]}, ENV), {"$unset": {"stake_hold": ""}})
+            await db.rooms.update_one(scoped_query({"code": code, "status": "starting"}, ENV),
+                                      {"$set": {"status": "lobby"}, "$unset": {"stake_hold": ""}})
+            return
+    # The game exists: finish linking its room instead of returning it to the lobby.
+    status = {"finished": "finished", "cancelled": "cancelled"}.get(game.get("status"), "playing")
+    await db.rooms.update_one(scoped_query({"code": code, "status": "starting"}, ENV),
+                              {"$set": {"status": status, "game_id": game["id"]}, "$unset": {"stake_hold": ""}})
+
+
+async def settlement_worker(interval=RECOVERY_INTERVAL):
+    """Keep retrying what could not be finished: the index check, interrupted starts and settlements."""
+    older_checked = games.settlements.ready  # startup checks older matches only if settlement was ready
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            if games.settlements.ready or await confirm_settlement_indexes():
+                if not older_checked:
+                    await games.settle_older_matches()
+                    older_checked = True
+                await recover_stake_holds()
+                await games.settlements.recover_due()
+        except Exception as exc:
+            logger.warning("settlement recovery failed and will be retried (%s)", type(exc).__name__)
 
 
 @api_router.post("/rooms/{code}/start")
@@ -1700,7 +1822,8 @@ async def match_history(username: Optional[str] = None, member: dict = Depends(p
         if not u:
             raise HTTPException(404, "Player not found")
         uid = u["user_id"]
-    rows = await db.matches.find({"player_ids": uid, **IN_ENV}, {"_id": 0}).sort("finished_at", -1).limit(50).to_list(50)
+    rows = await (db.matches.find({"player_ids": uid, **IN_ENV}, {"_id": 0, "profile_pending": 0})
+                  .sort("finished_at", -1).limit(50).to_list(50))
     return [hide_medal_balances(row, member["user_id"]) for row in rows]
 
 
@@ -2826,16 +2949,25 @@ async def startup():
     for old, new in RETIRED_ROLES.items():
         await db.users.update_many({"role": old, **IN_ENV}, {"$set": {"role": new}})
     app.state.index_task = asyncio.create_task(ensure_indexes())
-    await recover_stake_holds()
-    await db.rooms.update_many(scoped_query({"status": "starting"}, ENV), {"$set": {"status": "lobby"}})
+    # Already there on a normal restart. On a new database the worker confirms them once they are built.
+    await confirm_settlement_indexes()
+    try:
+        await recover_stake_holds()
+    except Exception as exc:
+        logger.warning("interrupted stake starts will be recovered later (%s)", type(exc).__name__)
+    # A room that still has its hold is not decided yet: it must not be started again.
+    await db.rooms.update_many(scoped_query({"status": "starting", "stake_hold": {"$exists": False}}, ENV),
+                               {"$set": {"status": "lobby"}})
     await db.rooms.delete_many(scoped_query({"status": "lobby", "is_public": True}, ENV))  # queue is in-memory; stale public lobbies cannot recover
     await games.load_active()
+    app.state.settlement_task = asyncio.create_task(settlement_worker())
 
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
     await voice_service.close_all()
-    app.state.index_task.cancel()
-    with suppress(asyncio.CancelledError):
-        await app.state.index_task
+    for task in (app.state.settlement_task, app.state.index_task):
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
     client.close()
