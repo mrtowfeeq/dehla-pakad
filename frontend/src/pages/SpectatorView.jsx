@@ -71,10 +71,19 @@ export default function SpectatorView({ adminSpectator = false }) {
   const [error, setError] = useState("");
   const [infoOpen, setInfoOpen] = useState(false);
   const { muted } = useSoundPrefs();
+  // Browsers keep audio off until the first tap, click or key press (SoundBridge then unlocks it).
+  const [unlocked, setUnlocked] = useState(() => sound.unlocked);
+  const lockedAtPress = useRef(false);
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
   const wsRevision = useRef(0);
   const lastServerTime = useRef(0);
   const [invite] = useState(() => new URLSearchParams(window.location.hash.slice(1)).get("invite") || "");
+
+  useEffect(() => {
+    const update = () => setUnlocked(sound.unlocked);
+    update();
+    return sound.subscribe(update);
+  }, []);
 
   useEffect(() => {
     if (window.location.hash.includes("invite=")) {
@@ -162,9 +171,15 @@ export default function SpectatorView({ adminSpectator = false }) {
   const trickWinner = !liveTrick.length && flash ? flash.winner : null;
   const players = snapshot.players || [];
   const playerAt = (seat) => players.find((player) => player.seat === seat);
+  const soundOff = muted || !unlocked;
+  // Pressing the button already unlocks audio before its click: remember whether sound was really on, so
+  // the first tap turns it on instead of muting it.
+  const rememberLocked = () => { lockedAtPress.current = !sound.unlocked; };
   const toggleSound = () => {
+    const wasLocked = lockedAtPress.current || !sound.unlocked;
+    lockedAtPress.current = false;
     sound.unlock();
-    sound.update({ muted: !sound.prefs.muted });
+    sound.update({ muted: wasLocked ? false : !sound.prefs.muted });
   };
 
   if (snapshot.status === "cancelled") {
@@ -186,13 +201,14 @@ export default function SpectatorView({ adminSpectator = false }) {
         left={<Link to={adminSpectator ? "/admin/lobbies" : "/spectate"} className="flex h-9 items-center gap-1.5 rounded-full bg-black/50 px-3 text-xs text-white hover:bg-black/70" data-testid="spectator-list-btn"><Eye size={15} /> {adminSpectator ? "Lobbies" : "Games"}</Link>}
         right={<div className="flex items-center gap-2">
           {snapshot.status === "active" && <VoicePanel gameId={gameId} eligible={snapshot.status === "active"} />}
-          <button onClick={toggleSound} className="flex h-9 w-9 items-center justify-center rounded-full bg-black/50 hover:bg-black/70" data-testid="spectator-sound-toggle" aria-label={muted ? "Unmute sound" : "Mute sound"}>{muted ? <VolumeX size={17} /> : <Volume2 size={17} />}</button>
+          <button onClick={toggleSound} onPointerDownCapture={rememberLocked} onKeyDownCapture={rememberLocked} className="flex h-9 w-9 items-center justify-center rounded-full bg-black/50 hover:bg-black/70" data-testid="spectator-sound-toggle" aria-label={soundOff ? "Unmute sound" : "Mute sound"}>{soundOff ? <VolumeX size={17} /> : <Volume2 size={17} />}</button>
         </div>} />
 
       <div className="flex shrink-0 flex-wrap items-center justify-center gap-2 px-2 py-1.5 text-[10px] sm:text-xs" data-testid="spectator-status-bar">
         <span className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 font-bold uppercase tracking-wider ${adminSpectator ? "border-amber-300/30 bg-amber-300/10 text-amber-100" : "border-emerald-300/25 bg-emerald-300/10 text-emerald-200"}`}><span className={`h-1.5 w-1.5 rounded-full ${adminSpectator ? "bg-amber-300" : "bg-emerald-300"}`} /> {adminSpectator ? "ADMIN SPECTATING" : "LIVE"}</span>
         <span className="rounded-full border border-white/10 bg-black/30 px-2.5 py-1 font-bold uppercase tracking-wider text-white/70">Watching · Read only</span>
         <span className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-black/30 px-2.5 py-1 text-white/70" data-testid="spectator-count"><Users size={12} /> {snapshot.spectator_count} watching</span>
+        {!muted && !unlocked && <span className="inline-flex items-center gap-1 rounded-full bg-amber-300/10 px-2.5 py-1 font-semibold text-amber-200" data-testid="spectator-sound-hint"><VolumeX size={12} /> Tap anywhere for sound</span>}
         {!connected && <span className="inline-flex items-center gap-1 rounded-full bg-amber-300/10 px-2 py-1 text-amber-200" data-testid="spectator-disconnected"><WifiOff size={12} /> Reconnecting · last safe state</span>}
         <button onClick={() => setInfoOpen((open) => !open)} className="inline-flex items-center gap-1 rounded-full bg-white/5 px-2.5 py-1 text-white/75 hover:bg-white/10" data-testid="spectator-info-toggle"><Info size={12} /> Match info</button>
       </div>

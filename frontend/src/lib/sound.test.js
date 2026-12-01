@@ -72,6 +72,23 @@ test.each(["ten_gain", "ten_loss", "ten_land", "trick_gain", "trick_loss"])("%s 
   expect(sources().length).toBeGreaterThan(0);
 });
 
+test("subscribers hear when the browser lets audio start", () => {
+  jest.resetModules();
+  let context;
+  window.AudioContext = class extends FakeAudioContext {
+    constructor() { super(); this.state = "suspended"; context = this; }
+    resume() {} // still pending
+  };
+  ({ sound } = require("./sound"));
+  const seen = [];
+  sound.subscribe(() => seen.push(sound.unlocked));
+  sound.unlock();
+  expect(sound.unlocked).toBe(false);
+  context.state = "running";
+  context.onstatechange();
+  expect(seen).toEqual([true]);
+});
+
 test("muted sound plays nothing", () => {
   sound.update({ muted: true });
   created = [];

@@ -283,6 +283,7 @@ export const sound = {
     if (!Ctx) return;
     if (!ctx) {
       ctx = new Ctx();
+      ctx.onstatechange = notify; // `unlocked` may have changed
       gains.master = ctx.createGain();
       gains.master.connect(ctx.destination);
       for (const c of ["card", "game", "ambience"]) { gains[c] = ctx.createGain(); gains[c].connect(gains.master); }

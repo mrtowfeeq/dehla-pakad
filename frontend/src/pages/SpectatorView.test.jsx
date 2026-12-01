@@ -20,7 +20,7 @@ jest.mock("@/lib/api", () => ({
 jest.mock("@/lib/sound", () => {
   const listeners = new Set();
   const sound = {
-    prefs: { muted: true }, unlock: jest.fn(), play: jest.fn(), chime: jest.fn(), stopAll: jest.fn(),
+    prefs: { muted: true }, unlocked: true, unlock: jest.fn(), play: jest.fn(), chime: jest.fn(), stopAll: jest.fn(),
     subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); },
     update: (patch) => { sound.prefs = { ...sound.prefs, ...patch }; listeners.forEach((listener) => listener(sound.prefs)); },
   };
@@ -257,7 +257,12 @@ describe("spectator sounds", () => {
     jest.useFakeTimers();
     [sound.play, sound.chime, sound.stopAll, sound.unlock].forEach((mock) => mock.mockClear());
   });
-  afterEach(() => jest.useRealTimers());
+  afterEach(() => {
+    jest.useRealTimers();
+    sound.unlocked = true;
+    sound.unlock.mockReset();
+    sound.prefs = { muted: true };
+  });
 
   test.each([false, true])("live cards are heard once, and stop when leaving (admin: %s)", async (admin) => {
     const api = { post: jest.fn().mockResolvedValue({ data: safeSnapshot(4, [[0, "AS"]]) }) };
@@ -307,5 +312,57 @@ describe("spectator sounds", () => {
     expect(sound.prefs.muted).toBe(true);
     expect(sound.unlock).toHaveBeenCalled();
     expect(button().getAttribute("aria-label")).toBe("Unmute sound");
+  });
+
+  describe("before the browser allows sound", () => {
+    const button = () => container.querySelector('[data-testid="spectator-sound-toggle"]');
+    const hint = () => container.querySelector('[data-testid="spectator-sound-hint"]');
+    const startAudio = () => { sound.unlocked = true; sound.update({}); }; // the audio engine announces it
+
+    async function watchLocked(muted) {
+      sound.unlocked = false;
+      sound.prefs = { muted };
+      await watchLive();
+      await act(async () => { global.__spectatorEventHandler(safeSnapshot(1)); });
+    }
+
+    test("a hint is shown, and a tap anywhere turns sound on", async () => {
+      await watchLocked(false);
+      expect(hint().textContent).toContain("Tap anywhere for sound");
+      expect(button().getAttribute("aria-label")).toBe("Unmute sound");
+      await act(async () => { startAudio(); });
+      expect(hint()).toBeNull();
+      expect(button().getAttribute("aria-label")).toBe("Mute sound");
+    });
+
+    // A real press unlocks audio (SoundBridge, on window) before the button's click arrives.
+    test.each([
+      ["pointerdown", false], ["pointerdown", true], ["keydown", false], ["keydown", true],
+    ])("the first press of the button (%s, saved as muted: %s) turns sound on, the next one mutes it", async (type, muted) => {
+      await watchLocked(muted);
+      expect(!!hint()).toBe(!muted);
+      window.addEventListener(type, startAudio);
+      const press = () => act(async () => {
+        button().dispatchEvent(new Event(type, { bubbles: true }));
+        await Promise.resolve();
+        button().click();
+      });
+      await press();
+      expect(sound.prefs.muted).toBe(false);
+      expect(button().getAttribute("aria-label")).toBe("Mute sound");
+      expect(hint()).toBeNull();
+      await press();
+      expect(sound.prefs.muted).toBe(true);
+      expect(button().getAttribute("aria-label")).toBe("Unmute sound");
+      window.removeEventListener(type, startAudio);
+    });
+
+    test("without a press event (assistive technology) the first click also turns sound on", async () => {
+      await watchLocked(false);
+      sound.unlock.mockImplementation(startAudio);
+      await act(async () => { button().click(); });
+      expect(sound.prefs.muted).toBe(false);
+      expect(button().getAttribute("aria-label")).toBe("Mute sound");
+    });
   });
 });
