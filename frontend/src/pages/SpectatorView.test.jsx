@@ -13,17 +13,29 @@ jest.mock("@/context/AppContext", () => ({
   useApp: () => global.__spectatorContext,
   useSocketEvent: (handler) => { global.__spectatorEventHandler = handler; },
 }));
-jest.mock("@/lib/api", () => ({ errMsg: (error) => error?.message || "Request failed", TEAM_NAME: ["Team A", "Team B"] }));
-jest.mock("@/lib/sound", () => ({ sound: { prefs: { muted: true }, unlock: jest.fn(), update: jest.fn() } }));
+jest.mock("@/lib/api", () => ({
+  errMsg: (error) => error?.message || "Request failed", TEAM_NAME: ["Team A", "Team B"], SUIT_NAME: {},
+  cardRank: (card) => card.slice(0, -1),
+}));
+jest.mock("@/lib/sound", () => {
+  const listeners = new Set();
+  const sound = {
+    prefs: { muted: true }, unlock: jest.fn(), play: jest.fn(), chime: jest.fn(), stopAll: jest.fn(),
+    subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); },
+    update: (patch) => { sound.prefs = { ...sound.prefs, ...patch }; listeners.forEach((listener) => listener(sound.prefs)); },
+  };
+  return { sound };
+});
 jest.mock("@/components/PlayerAvatar", () => ({ PlayerAvatar: ({ user }) => <span>{user.username}</span> }));
 jest.mock("@/components/game/TurnTimer", () => ({ TurnTimer: () => null }));
 jest.mock("@/components/game/TableLayout", () => ({
-  Hud: ({ st }) => <div data-testid="spectator-seq">{st.seq}</div>,
+  Hud: ({ st, right }) => <><div data-testid="spectator-seq">{st.seq}</div>{right}</>,
   TrickSlots: ({ cards, currentTrick, winner }) => (
     <div data-testid="spectator-trick" data-shown={cards.map(([seat, card]) => `${seat}:${card}`).join(",")}
       data-winner={winner ?? ""}>{currentTrick.map(([, card]) => card).join(",")}</div>
   ),
 }));
+jest.mock("@/components/voice/VoicePanel", () => ({ VoicePanel: () => null }));
 jest.mock("@/components/game/Overlays", () => ({ MatchOver: () => <div data-testid="spectator-results" /> }));
 jest.mock("sonner", () => ({ toast: { error: jest.fn() } }));
 
@@ -56,6 +68,8 @@ function safeSnapshot(seq, trick = [[0, "AS"]]) {
       tens: [[], []],
       koth: null,
       gs_declared: null,
+      rounds: [],
+      winner_team: null,
     },
   };
 }
@@ -232,5 +246,66 @@ describe("completed tricks on the spectator table", () => {
     });
     // Between tricks the table is empty, exactly as for a player who reloads; the trick is in the history.
     expect(shown()).toBe("");
+  });
+});
+
+describe("spectator sounds", () => {
+  const { sound } = jest.requireMock("@/lib/sound");
+  const keys = () => sound.play.mock.calls.map(([key]) => key);
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    [sound.play, sound.chime, sound.stopAll, sound.unlock].forEach((mock) => mock.mockClear());
+  });
+  afterEach(() => jest.useRealTimers());
+
+  test.each([false, true])("live cards are heard once, and stop when leaving (admin: %s)", async (admin) => {
+    const api = { post: jest.fn().mockResolvedValue({ data: safeSnapshot(4, [[0, "AS"]]) }) };
+    global.__spectatorContext = { api, send: jest.fn(() => true), connected: true };
+    await act(async () => {
+      root.render(<SpectatorView adminSpectator={admin} />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => { global.__spectatorEventHandler(safeSnapshot(4, [[0, "AS"]])); });
+    expect(keys()).toEqual([]); // joining is silent
+
+    const next = safeSnapshot(6, [[0, "AS"], [1, "KS"]]);
+    await act(async () => { global.__spectatorEventHandler(next); });
+    await act(async () => { global.__spectatorEventHandler({ ...next, spectator_count: 3 }); });
+    expect(keys()).toEqual(["slide", "place"]);
+
+    act(() => root.unmount());
+    root = null;
+    expect(sound.stopAll).toHaveBeenCalledTimes(1);
+  });
+
+  test("the end of the match is still heard on the result screen", async () => {
+    await watchLive();
+    await act(async () => { global.__spectatorEventHandler(safeSnapshot(1)); });
+    const last = safeSnapshot(3);
+    await act(async () => {
+      global.__spectatorEventHandler({
+        ...last, status: "finished",
+        state: { ...last.state, phase: "match_over", winner_team: 1, rounds: [{ type: "koth", winner_team: 1 }] },
+      });
+    });
+    expect(container.querySelector('[data-testid="spectator-results"]')).not.toBeNull();
+    await act(async () => { jest.advanceTimersByTime(4000); });
+    expect(keys()).toEqual(["koth_won"]);
+    expect(sound.chime.mock.calls).toEqual([["victory"]]);
+  });
+
+  test("the mute button follows the saved setting and changes it", async () => {
+    await watchLive();
+    await act(async () => { global.__spectatorEventHandler(safeSnapshot(1)); });
+    const button = () => container.querySelector('[data-testid="spectator-sound-toggle"]');
+    expect(button().getAttribute("aria-label")).toBe("Unmute sound");
+    await act(async () => { sound.update({ muted: false }); }); // the saved setting finishes loading
+    expect(button().getAttribute("aria-label")).toBe("Mute sound");
+    await act(async () => { button().click(); });
+    expect(sound.prefs.muted).toBe(true);
+    expect(sound.unlock).toHaveBeenCalled();
+    expect(button().getAttribute("aria-label")).toBe("Unmute sound");
   });
 });

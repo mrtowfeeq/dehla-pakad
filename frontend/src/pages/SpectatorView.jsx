@@ -10,8 +10,10 @@ import { MatchOver } from "@/components/game/Overlays";
 import { useApp, useSocketEvent } from "@/context/AppContext";
 import { errMsg, TEAM_NAME } from "@/lib/api";
 import { sound } from "@/lib/sound";
+import { useSoundPrefs } from "@/components/SoundSettings";
 import { VoicePanel } from "@/components/voice/VoicePanel";
 import { useLastTrickFlash } from "@/hooks/useLastTrickFlash";
+import { useSpectatorSounds } from "@/hooks/useSpectatorSounds";
 
 function SpectatorSeat({ player, state, snapshot, serverOffsetMs, horizontal = false }) {
   const active = state.phase === "trump_select"
@@ -68,7 +70,7 @@ export default function SpectatorView({ adminSpectator = false }) {
   const [snapshot, setSnapshot] = useState(null);
   const [error, setError] = useState("");
   const [infoOpen, setInfoOpen] = useState(false);
-  const [muted, setMuted] = useState(() => sound.prefs.muted);
+  const { muted } = useSoundPrefs();
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
   const wsRevision = useRef(0);
   const lastServerTime = useRef(0);
@@ -138,6 +140,7 @@ export default function SpectatorView({ adminSpectator = false }) {
   // The update that completes a trick already has an empty current trick (the fourth card is only in
   // last_trick): keep the finished trick on the table exactly as long as the player table does.
   const flash = useLastTrickFlash(snapshot?.state);
+  useSpectatorSounds(snapshot?.game_id === gameId ? snapshot : null, connected);
 
   if (error && !snapshot) {
     return (
@@ -161,9 +164,7 @@ export default function SpectatorView({ adminSpectator = false }) {
   const playerAt = (seat) => players.find((player) => player.seat === seat);
   const toggleSound = () => {
     sound.unlock();
-    const nextMuted = !sound.prefs.muted;
-    sound.update({ muted: nextMuted });
-    setMuted(nextMuted);
+    sound.update({ muted: !sound.prefs.muted });
   };
 
   if (snapshot.status === "cancelled") {
