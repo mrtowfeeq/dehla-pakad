@@ -1,0 +1,110 @@
+"""The games on this platform: one registry, shared by rooms, matchmaking, matches and settlement.
+
+Every room, game and match-history row carries ``game_type``. A record without one was created before this
+registry existed and is Dehla Pakad, so no existing record needs to be rewritten. An unknown type (one added
+by a newer release) is never treated as Dehla Pakad: this release refuses to load, play or settle it.
+
+A game is *playable* only when its rules are implemented in this release and it is enabled. Bidding is
+registered for its seats and identity, but its rules are not implemented yet (docs/bidding-rules.md), so it
+cannot be played whatever ``BIDDING_ENABLED`` says.
+"""
+
+import os
+from dataclasses import dataclass
+from typing import Optional
+
+DEHLA_PAKAD = "dehla_pakad"
+BIDDING = "bidding"
+DEFAULT_GAME_TYPE = DEHLA_PAKAD
+
+# Shared by every game: one balance of each per player, on the user document. Lifetime medals also decide
+# the player's league and the overall medal ranking; XP decides the level (and which coin tables unlock).
+SHARED_PROFILE_FIELDS = ("coins", "medals", "league", "league_level", "highest_league_rank", "progression.xp")
+
+
+class UnsupportedGame(Exception):
+    """A game type this release cannot run, or one that is not enabled."""
+
+
+@dataclass(frozen=True)
+class GameDefinition:
+    id: str
+    name: str
+    seats: int            # players at the table, in two alternating teams
+    winners: int          # players on the winning team
+    public_target: int    # match target of public (matchmaking) tables
+    implemented: bool     # its rules, engine and settlement exist in this release
+    # Where this game's own statistics, win streaks and achievement dates live on the user document. They
+    # are never shared: a game only ever reads and writes its own. (Dehla Pakad keeps its original fields;
+    # its streaks sit in "progression" next to the shared "progression.xp".)
+    stats_field: str
+    streaks_field: str
+    achievements_field: str
+    enable_setting: Optional[str] = None  # environment switch; None means always enabled
+
+    @property
+    def enabled(self) -> bool:
+        if self.enable_setting is None:
+            return True
+        return os.environ.get(self.enable_setting, "").strip().lower() == "true"
+
+    @property
+    def playable(self) -> bool:
+        return self.implemented and self.enabled
+
+
+GAMES = {
+    DEHLA_PAKAD: GameDefinition(id=DEHLA_PAKAD, name="Dehla Pakad", seats=4, winners=2, public_target=7,
+                                implemented=True, stats_field="stats", streaks_field="progression",
+                                achievements_field="achievement_unlocks"),
+    BIDDING: GameDefinition(id=BIDDING, name="Bidding", seats=6, winners=3, public_target=30,
+                            implemented=False, stats_field="game_stats.bidding.stats",
+                            streaks_field="game_stats.bidding.progression",
+                            achievements_field="game_stats.bidding.achievement_unlocks",
+                            enable_setting="BIDDING_ENABLED"),
+}
+
+
+def game_type_of(doc) -> str:
+    """The game of a room, game, match row or settlement plan. Missing (older records) is Dehla Pakad."""
+    value = (doc or {}).get("game_type")
+    return DEFAULT_GAME_TYPE if value is None else value
+
+
+def definition(game_type) -> Optional[GameDefinition]:
+    return GAMES.get(game_type)
+
+
+def is_playable(game_type) -> bool:
+    game = definition(game_type)
+    return bool(game and game.playable)
+
+
+def require_playable(game_type) -> GameDefinition:
+    game = definition(game_type)
+    if not game or not game.playable:
+        name = game.name if game else "This game"
+        raise UnsupportedGame(f"{name} isn't available yet")
+    return game
+
+
+def runs_here(doc) -> bool:
+    """True when this release can load and play the record's game (its rules are implemented)."""
+    game = definition(game_type_of(doc))
+    return bool(game and game.implemented)
+
+
+def of_game(game_type) -> dict:
+    """Query fragment selecting one game's records. Dehla Pakad also matches records without a game type."""
+    if game_type == DEFAULT_GAME_TYPE:
+        return {"game_type": {"$in": [None, DEFAULT_GAME_TYPE]}}
+    return {"game_type": game_type}
+
+
+def implemented_types() -> list:
+    return [game.id for game in GAMES.values() if game.implemented]
+
+
+def of_implemented_games() -> dict:
+    """Query fragment selecting records whose game this release can run (and records without a type)."""
+    return {"game_type": {"$in": [None, *implemented_types()]}}

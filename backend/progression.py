@@ -3,6 +3,11 @@
 from copy import deepcopy
 from datetime import datetime
 
+try:
+    from backend.game_types import DEFAULT_GAME_TYPE, of_game
+except ModuleNotFoundError:  # pragma: no cover - run from the backend folder
+    from game_types import DEFAULT_GAME_TYPE, of_game
+
 MATCH_XP = 100
 WIN_BONUS_XP = 50
 XP_PER_LEVEL = 500
@@ -72,7 +77,8 @@ def achievement_cards(stats, progression, unlocks=None):
 async def history_metrics(db, user_id, exclude_game_id=None, env=None):
     """Compact performance metrics of a player's completed matches, read from their history. A match that
     is still to be added to the player's totals (``profile_pending``, see settlement.py) is left out."""
-    query = {"player_ids": user_id, "has_bots": {"$ne": True}, "profile_pending": {"$ne": user_id}}
+    query = {"player_ids": user_id, "has_bots": {"$ne": True}, "profile_pending": {"$ne": user_id},
+             **of_game(DEFAULT_GAME_TYPE)}
     if env is not None:
         query["env"] = env
     if exclude_game_id:
@@ -145,7 +151,7 @@ async def late_streaks(db, user_id, game_id, receipts, env=None):
 
     Counts the player's history in the order the matches finished: this match and those already added to
     their totals (``receipts`` are the player's settlement receipts)."""
-    query = {"player_ids": user_id, "has_bots": {"$ne": True}}
+    query = {"player_ids": user_id, "has_bots": {"$ne": True}, **of_game(DEFAULT_GAME_TYPE)}
     if env is not None:
         query["env"] = env
     rows = []

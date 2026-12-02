@@ -369,6 +369,18 @@ collections, indexes), but not every change is compatible with it:
 >   does not check them either: after one, ask for approval to run the audit before anything else.
 > - Restore backups of all settlement data from the **same point in time** (`docs/settlement.md`, Backups).
 
+> **WARNING: rolling back past the multi-game release** (releases without `backend/game_types/`).
+> Older backends know only Dehla Pakad: they would load a match of another game with Dehla Pakad's rules,
+> or count its result in Dehla Pakad's totals.
+>
+> - The multi-game release must be live, with every other game switched off, **before** another game is
+>   enabled. From then on, never roll back past it while any room, match or settlement of another game
+>   exists.
+> - Before another game is enabled, a second service guard is needed (separate approval): see
+>   `docs/multi-game.md`, Rollback safeguards.
+> - The same rules as above still apply: no active match, the settlement audit exits with code 0, and never
+>   `--allow-active`.
+
 To list the release folders the first warning applies to (whether or not they were ever live):
 
 ```bash

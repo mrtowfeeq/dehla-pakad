@@ -49,10 +49,12 @@ try:
     from backend.durable import durable
     from backend.env_scope import scoped_query
     from backend import leagues
+    from backend.game_types import DEFAULT_GAME_TYPE, game_type_of
 except ModuleNotFoundError:  # pragma: no cover - run from the backend folder
     from durable import durable
     from env_scope import scoped_query
     import leagues
+    from game_types import DEFAULT_GAME_TYPE, game_type_of
 
 MEDALS_PER_TRICK = 1
 MEDALS_PER_TEN = 3
@@ -73,7 +75,8 @@ def _now_iso(clock):
 def match_is_eligible(game):
     """Human-only matches only: one bot anywhere makes the whole match ineligible."""
     players = game.get("players") or []
-    return (not game.get("has_bots")) and len(players) == 4 and not any(p.get("is_bot") for p in players)
+    return (game_type_of(game) == DEFAULT_GAME_TYPE and not game.get("has_bots") and len(players) == 4
+            and not any(p.get("is_bot") for p in players))
 
 
 def round_breakdown(game, round_result, tricks):

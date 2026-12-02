@@ -120,6 +120,7 @@ def patched(monkeypatch):
         create = AsyncMock(return_value={"id": "game-1"})
         monkeypatch.setattr(server.games, "create", create)
         monkeypatch.setattr(server.games, "broadcast", AsyncMock())
+        monkeypatch.setattr(server.games, "unsupported_game_for", AsyncMock(return_value=None))
         monkeypatch.setattr(server.games, "kick_bots", Mock())
         monkeypatch.setattr(server.hub, "send_many", AsyncMock())
         monkeypatch.setattr(server.hub, "send", AsyncMock())

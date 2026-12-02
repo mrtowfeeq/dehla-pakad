@@ -2,6 +2,11 @@
 
 from datetime import datetime, timezone
 
+try:
+    from backend.game_types import definition, game_type_of
+except ModuleNotFoundError:  # pragma: no cover - run from the backend folder
+    from game_types import definition, game_type_of
+
 
 ROLES = ("admin", "moderator", "support", "member")
 DEFAULT_ROLE = "member"
@@ -91,7 +96,9 @@ def admin_lobby_projection(room, game, users_by_id, online_by_user, spectator_co
     }
     bot_users = room.get("bots") if isinstance(room.get("bots"), dict) else {}
     players = []
-    for seat, uid in enumerate(room.get("seats", ())[:4]):
+    game_def = definition(game_type_of(room))
+    seat_limit = game_def.seats if game_def else len(room.get("seats") or ())
+    for seat, uid in enumerate(room.get("seats", ())[:seat_limit]):
         if not uid:
             continue
         player = game_players.get(uid) or bot_users.get(uid) or {}
@@ -129,7 +136,8 @@ def admin_lobby_projection(room, game, users_by_id, online_by_user, spectator_co
         "owner": host.get("display_name") or host.get("username") or host_bot.get("username") or "Unknown",
         "players": players,
         "occupied_seats": len(players),
-        "seat_limit": 4,
+        "game_type": game_type_of(room),
+        "seat_limit": seat_limit,
         "status": status,
         "created_at": room.get("created_at"),
         "match_started_at": started_at,

@@ -818,7 +818,8 @@ def test_an_undecided_start_keeps_its_hold_and_is_decided_later(starts):
         service = starts(db, now)
 
         def hook(when, label, payload):
-            if label.startswith("games."):
+            # From the claim on: a games collection that is unreachable before it leaves the lobby untouched.
+            if label.startswith("games.") and db.rooms.docs[0]["status"] == "starting":
                 raise ConnectionError("games is unreachable")
         db.hook = hook
         with pytest.raises(ConnectionError):

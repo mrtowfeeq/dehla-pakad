@@ -54,8 +54,10 @@ try:
     from backend.wallet import STAKE_TIERS, InsufficientCoins, Wallet, WalletError, tier_view
     from backend.medals import MEDALS_PER_TEN, MEDALS_PER_TRICK, VICTORY_MEDALS, Medals, private_view
     from backend import leagues
+    from backend.game_types import DEFAULT_GAME_TYPE, GAMES, definition, game_type_of, is_playable, of_implemented_games
 except ModuleNotFoundError:
     from bots import BOT_NAMES
+    from game_types import DEFAULT_GAME_TYPE, GAMES, definition, game_type_of, is_playable, of_implemented_games
     from clerk_auth import (clerk_router, fetch_clerk_session, require_user, revoke_clerk_session,
                             verify_session_token)
     from session_guard import (SESSION_REPLACED_CODE, SESSION_REPLACED_MESSAGE, SessionGuard,
@@ -1046,9 +1048,20 @@ async def remove_friend(friend_id: str, member: dict = Depends(player)):
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
+GameTypeIn = Literal["dehla_pakad", "bidding"]
+
+
 class RoomCreateIn(BaseModel):
     target: int = Field(7, ge=1, le=99)
     turn_duration: TurnDuration = DEFAULT_TURN_DURATION
+    # Omitted by clients that predate the game choice: Dehla Pakad.
+    game_type: Optional[GameTypeIn] = None
+
+
+class RoomJoinIn(BaseModel):
+    # A room of a game other than Dehla Pakad is joined only by a client that names that game, so a client
+    # built for Dehla Pakad alone never sits down at another game's table.
+    game_type: Optional[GameTypeIn] = None
 
 
 StakeTierIn = Literal["free", "chai", "city", "royal", "maharaja"]
@@ -1056,7 +1069,7 @@ StakeTierIn = Literal["free", "chai", "city", "royal", "maharaja"]
 
 class RoomSettingsIn(BaseModel):
     target: Optional[int] = Field(None, ge=1, le=99)
-    dealer_seat: Optional[int] = Field(None, ge=0, le=3)
+    dealer_seat: Optional[int] = Field(None, ge=0, le=5)  # checked against the room's seats
     turn_duration: Optional[TurnDuration] = None
     spectators_enabled: Optional[bool] = None
     # "free" removes the stake; any other value makes the private room a stake table.
@@ -1065,10 +1078,11 @@ class RoomSettingsIn(BaseModel):
 
 class MatchmakingJoinIn(BaseModel):
     tier: Optional[StakeTierIn] = None
+    game_type: Optional[GameTypeIn] = None  # omitted: Dehla Pakad
 
 
 class SeatsIn(BaseModel):
-    seats: List[Optional[str]] = Field(..., min_length=4, max_length=4)
+    seats: List[Optional[str]] = Field(..., min_length=4, max_length=6)  # checked against the room
 
 
 class ReadyIn(BaseModel):
@@ -1102,8 +1116,8 @@ def bot_user(bid, b):
 async def room_view(room):
     users = await users_by_ids(room["seats"])
     bots = room.get("bots") or {}
-    return {"code": room["code"], "host_id": room.get("host_id"), "is_public": room.get("is_public", False),
-            "status": room["status"], "target": room["target"], "dealer_seat": room["dealer_seat"],
+    return {"code": room["code"], "game_type": game_type_of(room), "host_id": room.get("host_id"),
+            "is_public": room.get("is_public", False), "status": room["status"], "target": room["target"], "dealer_seat": room["dealer_seat"],
             "spectators_enabled": bool(room.get("is_public") or room.get("spectators_enabled")),
             "turn_duration": room.get("turn_duration", PUBLIC_TURN_DURATION if room.get("is_public") else DEFAULT_TURN_DURATION),
             "game_id": room.get("game_id"), "ready": {**room.get("ready", {}), **{b: True for b in bots}},
@@ -1125,7 +1139,7 @@ async def get_member_room(code, uid):
 
 
 async def ensure_free(uid):
-    if games.active_game_for(uid):
+    if await games.is_busy(uid):
         raise HTTPException(409, "You are already in an active game")
     _remove_from_queues(uid)
 
@@ -1133,11 +1147,12 @@ async def ensure_free(uid):
 @api_router.post("/rooms")
 async def create_room(body: RoomCreateIn, member: dict = Depends(player)):
     uid = member["user_id"]
+    game = _playable_game(body.game_type or DEFAULT_GAME_TYPE)
     await ensure_free(uid)
     await leave_all_lobbies(uid)
-    room = {"env": ENV, "code": await new_code(), "host_id": uid, "is_public": False, "status": "lobby", "target": body.target,
-            "turn_duration": body.turn_duration,
-            "dealer_seat": 0, "seats": [uid, None, None, None], "ready": {}, "created_at": now_iso()}
+    room = {"env": ENV, "code": await new_code(), "game_type": game.id, "host_id": uid, "is_public": False,
+            "status": "lobby", "target": body.target, "turn_duration": body.turn_duration,
+            "dealer_seat": 0, "seats": [uid] + [None] * (game.seats - 1), "ready": {}, "created_at": now_iso()}
     await db.rooms.insert_one(dict(room))
     return await room_view(room)
 
@@ -1147,14 +1162,32 @@ async def get_room(code: str, member: dict = Depends(player)):
     return await room_view(await get_member_room(code, member["user_id"]))
 
 
+def _playable_game(game_type):
+    """The game's definition, or 409 when this release cannot run it or it is switched off."""
+    if not is_playable(game_type):
+        name = (definition(game_type).name if definition(game_type) else "This game")
+        raise HTTPException(409, f"{name} isn't available yet")
+    return definition(game_type)
+
+
+def _all_seats_message(room):
+    if len(room["seats"]) == 4:
+        return "All four seats must be filled and every player ready"
+    return f"All {len(room['seats'])} seats must be filled and every player ready"
+
+
 @api_router.post("/rooms/{code}/join")
-async def join_room(code: str, member: dict = Depends(player)):
+async def join_room(code: str, body: Optional[RoomJoinIn] = None, member: dict = Depends(player)):
     uid = member["user_id"]
     room = await db.rooms.find_one(scoped_query({"code": code.upper()}, ENV), {"_id": 0})
     if not room or room.get("is_public"):
         raise HTTPException(404, "No room with that invite code")
+    game_type = game_type_of(room)
+    if game_type != DEFAULT_GAME_TYPE and (body is None or body.game_type != game_type):
+        raise HTTPException(409, "This room is for another game. Refresh the page to join it.")
     if uid in room["seats"]:
         return await room_view(room)
+    _playable_game(game_type)
     if room["status"] != "lobby":
         raise HTTPException(409, "That game has already started")
     await ensure_free(uid)
@@ -1187,15 +1220,16 @@ async def _dissolve_public(room, removed):
         await voice_service.close_room(room["code"], "The room was closed")
         keep = [s for s in room["seats"] if s and s not in removed and hub.online(s)]
         tier = room.get("stake_tier") or "free"
-        queue = _queue_for(tier)
+        game_type = game_type_of(room)
+        queue = _queue_for(tier, game_type)
         for u in reversed(keep):
-            if _queued_tier(u) is None:
+            if _queued_key(u) is None:
                 queue.insert(0, u)
     finally:
         mm_forming -= transit  # no await since the queue insert: the players are always counted
     await hub.send_many(keep, {"type": "requeued", "code": room["code"]})
     await hub.send_many(list(removed), {"type": "room_left", "code": room["code"]})
-    await _try_match(tier=tier)
+    await _try_match(tier=tier, game_type=game_type)
 
 
 async def _leave(room, uid):
@@ -1260,6 +1294,8 @@ async def room_settings(code: str, body: RoomSettingsIn, member: dict = Depends(
     room = await get_member_room(code, member["user_id"])
     _host_only(room, member["user_id"])
     upd = {k: v for k, v in body.model_dump().items() if v is not None}
+    if upd.get("dealer_seat", 0) >= len(room["seats"]):
+        raise HTTPException(422, "There is no such seat at this table")
     unset = {"spectator_invite_hash": ""} if upd.get("spectators_enabled") is False else {}
     stake_tier = upd.pop("stake_tier", None)
     if stake_tier == "free":
@@ -1267,7 +1303,7 @@ async def room_settings(code: str, body: RoomSettingsIn, member: dict = Depends(
         upd["ready"] = {}
     elif stake_tier:
         if room.get("bots"):
-            raise HTTPException(409, "Remove the bots first: stake tables are for four players")
+            raise HTTPException(409, "Remove the bots first: stake tables are for human players only")
         await _require_stake_seat(member, stake_tier)
         # A new stake clears every Ready, so each player confirms the stake by readying again.
         upd.update(stake_tier=stake_tier, ready={})
@@ -1345,7 +1381,7 @@ async def create_spectator_invite(code: str, member: dict = Depends(player)):
 async def arrange_seats(code: str, body: SeatsIn, member: dict = Depends(player)):
     room = await get_member_room(code, member["user_id"])
     _host_only(room, member["user_id"])
-    if sorted(filter(None, body.seats)) != sorted(filter(None, room["seats"])):
+    if len(body.seats) != len(room["seats"]) or sorted(filter(None, body.seats)) != sorted(filter(None, room["seats"])):
         raise HTTPException(400, "Seats must contain exactly the players in the room")
     await db.rooms.update_one(scoped_query({"code": room["code"]}, ENV), {"$set": {"seats": body.seats, "ready": {}}})
     room.update(seats=body.seats, ready={})
@@ -1391,6 +1427,11 @@ async def _start(room):
 
 async def _start_claimed(room):
     refuse_if_draining()
+    # A player can still be in an unfinished match of a game this release does not load (active_game_for
+    # cannot see it). Checked before the claim, so an error here never leaves the room "starting".
+    for uid in room.get("seats") or ():
+        if uid and uid not in (room.get("bots") or {}) and await games.unsupported_game_for(uid):
+            raise HTTPException(409, "A player is still in another match")
     claimed = await db.rooms.find_one_and_update(
         scoped_query({"code": room["code"], "status": "lobby"}, ENV), {"$set": {"status": "starting"}},
         projection={"_id": 0}, return_document=ReturnDocument.BEFORE,
@@ -1407,7 +1448,10 @@ async def _start_claimed(room):
     # removed in between. Re-validate the claimed snapshot, which no lobby edit can change any more.
     if not _all_ready(room):
         await _release_start_claim(room["code"])
-        raise HTTPException(409, "All four seats must be filled and every player ready")
+        raise HTTPException(409, _all_seats_message(room))
+    if not is_playable(game_type_of(room)):
+        await _release_start_claim(room["code"])
+        _playable_game(game_type_of(room))
     if room.get("stake_tier"):
         game = await _create_stake_game(room)
     else:
@@ -1461,7 +1505,7 @@ async def _create_stake_game(room):
         await wallet.collect_entries(room["seats"], tier["id"], stake["ref"], game_id=game_id, entry=stake["entry"])
         return await games.create(room, stake=stake, game_id=game_id)
     except Exception as error:
-        game = await games.void_start(game_id, room["code"], stake, room["seats"])
+        game = await games.void_start(game_id, room["code"], stake, room["seats"], game_type_of(room))
         if game:
             return game  # it was stored after all: the match goes on and nobody is refunded
         await _release_hold(room["code"], game_id)
@@ -1501,7 +1545,7 @@ async def _recover_stake_hold(room):
     hold, code = room["stake_hold"], room["code"]
     if hold.get("game_id"):
         stake = {key: hold[key] for key in ("tier", "name", "entry", "payout", "ref")}
-        game = await games.void_start(hold["game_id"], code, stake, room["seats"])
+        game = await games.void_start(hold["game_id"], code, stake, room["seats"], game_type_of(room))
         if not game:
             await _release_hold(code, hold["game_id"])
             return
@@ -1540,7 +1584,8 @@ async def start_game(code: str, member: dict = Depends(player)):
     room = await get_member_room(code, member["user_id"])
     _host_only(room, member["user_id"])
     if not _all_ready(room):
-        raise HTTPException(400, "All four seats must be filled and every player ready")
+        raise HTTPException(400, _all_seats_message(room))
+    _playable_game(game_type_of(room))
     return await _start(room)
 
 
@@ -1635,6 +1680,10 @@ async def private_lobby_chat(code: str, member: dict = Depends(player)):
 # Free tables use mm_queue; each stake table has its own queue. A player is in at most one queue.
 mm_queue: list[str] = []
 mm_stake_queues: dict[str, list[str]] = {tier: [] for tier in STAKE_TIERS}
+# Every other game has its own queues, free and per stake table: (game type, tier) -> players. Dehla Pakad
+# keeps mm_queue and mm_stake_queues above.
+mm_game_queues: dict[tuple[str, str], list[str]] = {
+    (game, tier): [] for game in GAMES if game != DEFAULT_GAME_TYPE for tier in ("free", *STAKE_TIERS)}
 mm_lock = asyncio.Lock()
 # Players in transit between a matchmaking queue and a public lobby, in either direction: taken off a queue
 # for a room not stored yet, or from a lobby being dissolved and not yet back in a queue. Counted as queued
@@ -1665,34 +1714,56 @@ def refuse_if_draining():
         raise HTTPException(503, DRAIN_MESSAGE)
 
 
-def _queue_for(tier):
+def _queue_for(tier, game_type=DEFAULT_GAME_TYPE):
+    tier = tier if tier in mm_stake_queues else "free"
+    if game_type != DEFAULT_GAME_TYPE:
+        return mm_game_queues[(game_type, tier)]
     return mm_stake_queues[tier] if tier in mm_stake_queues else mm_queue
 
 
+def _all_queues():
+    """(game type, tier, queue) for every matchmaking queue of every game."""
+    yield DEFAULT_GAME_TYPE, "free", mm_queue
+    for tier, queue in mm_stake_queues.items():
+        yield DEFAULT_GAME_TYPE, tier, queue
+    for (game_type, tier), queue in mm_game_queues.items():
+        yield game_type, tier, queue
+
+
+def _queued_players():
+    return sum(len(queue) for _, _, queue in _all_queues())
+
+
+def _queued_key(uid):
+    """(game type, tier) of the one queue the player is in, or None."""
+    return next(((game_type, tier) for game_type, tier, queue in _all_queues() if uid in queue), None)
+
+
 def _queued_tier(uid):
-    if uid in mm_queue:
-        return "free"
-    return next((tier for tier, queue in mm_stake_queues.items() if uid in queue), None)
+    key = _queued_key(uid)
+    return key[1] if key else None
 
 
 def _remove_from_queues(uid):
-    for queue in (mm_queue, *mm_stake_queues.values()):
+    for _, _, queue in _all_queues():
         if uid in queue:
             queue.remove(uid)
 
 
 def _queue_status(uid):
-    tier = _queued_tier(uid)
-    queue = _queue_for(tier)
+    game_type, tier = _queued_key(uid)
+    queue = _queue_for(tier, game_type)
     return {"queued": True, "position": queue.index(uid) + 1, "waiting": len(queue), "tier": tier,
-            "stake": tier_view(tier) if tier != "free" else None}
+            "game_type": game_type, "stake": tier_view(tier) if tier != "free" else None}
 
 
 @api_router.post("/matchmaking/join")
 async def mm_join(body: Optional[MatchmakingJoinIn] = None, member: dict = Depends(player)):
     uid = member["user_id"]
     tier = (body.tier if body else None) or "free"
-    if games.active_game_for(uid):
+    game_type = (body.game_type if body else None) or DEFAULT_GAME_TYPE
+    _playable_game(game_type)
+    if await games.is_busy(uid):
         raise HTTPException(409, "You are already in an active game")
     if tier != "free":
         await _require_stake_seat(member, tier)
@@ -1702,10 +1773,10 @@ async def mm_join(body: Optional[MatchmakingJoinIn] = None, member: dict = Depen
         # Checked again under the lock with no await before the append, so a join can never land in a
         # queue after the drain was switched on.
         refuse_if_draining()
-        if _queued_tier(uid) != tier:
+        if _queued_key(uid) != (game_type, tier):
             _remove_from_queues(uid)
-            _queue_for(tier).append(uid)
-    code = await _try_match(uid, tier)
+            _queue_for(tier, game_type).append(uid)
+    code = await _try_match(uid, tier, game_type)
     if code:
         return {"queued": False, "room_code": code}
     if _queued_tier(uid) is None:
@@ -1716,21 +1787,23 @@ async def mm_join(body: Optional[MatchmakingJoinIn] = None, member: dict = Depen
 READY_TIMEOUT = 60
 
 
-async def _try_match(uid=None, tier="free"):
+async def _try_match(uid=None, tier="free", game_type=DEFAULT_GAME_TYPE):
     global mm_forming
-    queue = _queue_for(tier)
+    game = definition(game_type)
+    queue = _queue_for(tier, game_type)
     async with mm_lock:
         # While draining no public lobby is formed: requeued players stay in the queue, where the deploy
-        # activity check counts them (a restart drops the in-memory queue anyway).
-        if len(queue) < 4 or drain_seconds_left() > 0:
+        # activity check counts them (a restart drops the in-memory queue anyway). A game that was switched
+        # off meanwhile forms no new table either.
+        if len(queue) < game.seats or drain_seconds_left() > 0 or not game.playable:
             return None
-        group = [queue.pop(0) for _ in range(4)]
+        group = [queue.pop(0) for _ in range(game.seats)]
         mm_forming += len(group)
     try:
         random.SystemRandom().shuffle(group)
-        room = {"env": ENV, "code": await new_code(), "host_id": None, "is_public": True, "status": "lobby", "target": 7,
-                "turn_duration": PUBLIC_TURN_DURATION,
-                "dealer_seat": secrets.randbelow(4), "seats": group, "ready": {}, "created_at": now_iso()}
+        room = {"env": ENV, "code": await new_code(), "game_type": game.id, "host_id": None, "is_public": True,
+                "status": "lobby", "target": game.public_target, "turn_duration": PUBLIC_TURN_DURATION,
+                "dealer_seat": secrets.randbelow(game.seats), "seats": group, "ready": {}, "created_at": now_iso()}
         if tier in mm_stake_queues:
             room["stake_tier"] = tier
         await db.rooms.insert_one(dict(room))
@@ -1752,7 +1825,7 @@ async def _ready_deadline(code):
 @api_router.get("/matchmaking/status")
 async def mm_status(member: dict = Depends(player)):
     uid = member["user_id"]
-    if _queued_tier(uid):
+    if _queued_key(uid):
         return _queue_status(uid)
     room = await db.rooms.find_one(scoped_query({"seats": uid, "status": "lobby", "is_public": True}, ENV),
                                    {"_id": 0, "code": 1})
@@ -1776,7 +1849,8 @@ async def spectator_games(member: dict = Depends(player)):
         "state.phase": 1, "state.round_no": 1, "state.turn": 1, "state.scores": 1,
         "state.target": 1, "state.tricks_won": 1,
     }
-    cursor = db.games.find(scoped_query({"is_public": True, "status": "active"}, ENV), projection).sort("updated_at", -1).limit(50)
+    query = {"is_public": True, "status": "active", **of_implemented_games()}
+    cursor = db.games.find(scoped_query(query, ENV), projection).sort("updated_at", -1).limit(50)
     documents = await cursor.to_list(50)
     cards = []
     for game in documents:
@@ -2673,7 +2747,7 @@ async def admin_spectator_game_state(game_id: str, admin: dict = Depends(require
 async def admin_stats(admin: dict = Depends(require_permission("admin:overview:read"))):
     return {"users": await db.users.count_documents(IN_ENV), "online": len(hub.sockets),
             "active_games": len(games.games), "matches": await db.matches.count_documents(IN_ENV),
-            "queue": len(mm_queue) + sum(len(q) for q in mm_stake_queues.values()), "open_lobbies": await db.rooms.count_documents(scoped_query({"status": "lobby"}, ENV))}
+            "queue": _queued_players(), "open_lobbies": await db.rooms.count_documents(scoped_query({"status": "lobby"}, ENV))}
 
 
 @api_router.get("/")
@@ -2699,7 +2773,7 @@ async def internal_activity(request: Request):
     if not is_direct_loopback(request):
         raise HTTPException(404, "Not Found")
     return {
-        "queued_players": len(mm_queue) + sum(len(q) for q in mm_stake_queues.values()) + mm_forming,
+        "queued_players": _queued_players() + mm_forming,
         "active_games": sum(1 for g in games.games.values() if g.get("status") == "active"),
         "connected_players": sum(1 for sockets in hub.sockets.values() if sockets),
         "draining": drain_seconds_left() > 0,
@@ -2714,12 +2788,13 @@ _drain_tasks = set()  # strong references, so a scheduled re-match is never garb
 async def _rematch_queues():
     """A drain that ended without a restart (lifted by an aborted deploy, or lapsed) held public lobbies
     back: players requeued meanwhile would otherwise wait until someone else joins. Form them now."""
-    for tier in ["free", *mm_stake_queues]:
+    for game_type, tier, queue in list(_all_queues()):
         try:
-            while drain_seconds_left() == 0 and len(_queue_for(tier)) >= 4:
-                await _try_match(tier=tier)  # takes four players off the queue each time
+            game = definition(game_type)
+            while drain_seconds_left() == 0 and game.playable and len(queue) >= game.seats:
+                await _try_match(tier=tier, game_type=game_type)  # takes one table's players each time
         except Exception:
-            logger.exception("Matchmaking after the restart drain failed (tier %s)", tier)
+            logger.exception("Matchmaking after the restart drain failed (%s, tier %s)", game_type, tier)
 
 
 async def _watch_drain():

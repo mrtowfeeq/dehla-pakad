@@ -1,6 +1,7 @@
 """The loopback-only activity endpoint used by deploy.sh before restarting the backend."""
 import asyncio
 import sys
+from unittest.mock import AsyncMock
 from pathlib import Path
 
 import pytest
@@ -91,6 +92,7 @@ def test_drain_expires_by_itself(undrained, monkeypatch):
 
 def test_draining_refuses_queue_joins(undrained, monkeypatch):
     monkeypatch.setattr(server.games, "active_game_for", lambda uid: None)
+    monkeypatch.setattr(server.games, "unsupported_game_for", AsyncMock(return_value=None))
     left = []
 
     async def leave_all_lobbies(uid):
@@ -106,6 +108,7 @@ def test_draining_refuses_queue_joins(undrained, monkeypatch):
 
 def test_drain_switched_on_mid_join_never_lands_in_the_queue(undrained, monkeypatch):
     monkeypatch.setattr(server.games, "active_game_for", lambda uid: None)
+    monkeypatch.setattr(server.games, "unsupported_game_for", AsyncMock(return_value=None))
 
     async def leave_all_lobbies(uid):  # the drain begins while the join is awaiting
         start_drain_now()

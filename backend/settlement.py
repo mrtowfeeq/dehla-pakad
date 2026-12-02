@@ -35,6 +35,7 @@ from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from durable import durable
+from game_types import DEFAULT_GAME_TYPE, definition, game_type_of, implemented_types
 from env_scope import scoped_query
 from medals import match_is_eligible, match_medal_summary
 from progression import history_metrics, late_streaks, match_profile_update
@@ -100,7 +101,8 @@ def build_settlement(game, outcome, now, *, exited_by=None, hold_coins=False):
                         "coin_action": action, "coin_amount": amount})
     finished = outcome in ("winner", "draw_refund")
     return {
-        "version": VERSION, "plan_id": str(uuid.uuid4()), "outcome": outcome, "winner_team": winner_team,
+        "version": VERSION, "plan_id": str(uuid.uuid4()), "game_type": game_type_of(game),
+        "outcome": outcome, "winner_team": winner_team,
         "stake": terms, "players": players, "history": finished, "profiles": finished and not game.get("has_bots"),
         "hold_coins": bool(hold_coins), "status": "pending", "steps": {}, "review": [], "attempts": 0,
         "next_attempt_at": 0.0, "lease_owner": None, "lease_until": 0.0, "last_error": None,
@@ -112,7 +114,8 @@ def history_row(game, env):
     """The match-history row, built only from the stored final game."""
     s, summary, plan = game["state"], game["result_summary"], game["settlement"]
     row = {
-        "id": str(uuid.uuid4()), "env": env or game.get("env"), "game_id": game["id"], "room_code": game["room_code"],
+        "id": str(uuid.uuid4()), "env": env or game.get("env"), "game_type": game_type_of(game),
+        "game_id": game["id"], "room_code": game["room_code"],
         "is_public": game.get("is_public", False), "has_bots": game.get("has_bots", False),
         "players": game["players"], "player_ids": [p["user_id"] for p in game["players"]],
         "scores": summary["scores"], "target": summary["target"], "winner_team": s["winner_team"],
@@ -159,6 +162,12 @@ class Settlements:
     def _collection(self, name):
         return durable(getattr(self.db, name))
 
+    @staticmethod
+    def _settled_here():
+        """Plans this release may carry out: its own games, and older plans without a game type. A plan of
+        a game this release does not implement stays pending, untouched, for the release that does."""
+        return {"settlement.game_type": {"$in": [None, *implemented_types()]}}
+
     # ---------- running plans ----------
     async def settle(self, gid, *, force=True):
         """Try one settlement now and never raise: what is left is retried later. Returns the game, or None
@@ -173,7 +182,8 @@ class Settlements:
 
     async def process(self, gid, *, force=False):
         now = self.games.clock()
-        query = {"id": gid, "settlement.status": "pending", "settlement.lease_until": {"$lte": now}}
+        query = {"id": gid, "settlement.status": "pending", "settlement.lease_until": {"$lte": now},
+                 **self._settled_here()}
         if not force:
             query["settlement.next_attempt_at"] = {"$lte": now}
         owner = str(uuid.uuid4())
@@ -241,13 +251,18 @@ class Settlements:
             raise NeedsReview("older_match_not_proven")
         entry, payout = terms["entry"], terms["payout"]
         valid = all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in (entry, payout)) and terms["ref"]
-        if not valid or 2 * payout > 4 * entry:
+        game_def = definition(game_type_of(plan))
+        if game_def is None or not game_def.implemented:
+            raise NeedsReview("unsupported_game")
+        # The winners together never receive more than every player paid.
+        if not valid or game_def.winners * payout > game_def.seats * entry:
             raise NeedsReview("invalid_stake")
         if plan["outcome"] == "start_refund":
             return await self._refund_start(game["id"], plan, acting)
 
         # Check the whole table before anybody is paid: every entry was taken, and nothing contradicts the plan.
-        if len([p for p in acting if p["coin_action"] == "win"]) not in (0, 2) or len(plan["players"]) != 4:
+        if (len([p for p in acting if p["coin_action"] == "win"]) not in (0, game_def.winners)
+                or len(plan["players"]) != game_def.seats):
             raise NeedsReview("invalid_players")
         problems = set()
         for p in plan["players"]:
@@ -449,7 +464,8 @@ class Settlements:
         if not self.ready:
             return
         cursor = self._collection("games").find(
-            self._scope({"settlement.status": "pending", "settlement.next_attempt_at": {"$lte": self.games.clock()}}),
+            self._scope({"settlement.status": "pending", "settlement.next_attempt_at": {"$lte": self.games.clock()},
+                         **self._settled_here()}),
             {"_id": 0, "id": 1})
         for doc in await cursor.sort("settlement.next_attempt_at", 1).limit(limit).to_list(limit):
             await self.settle(doc["id"], force=False)
@@ -464,6 +480,8 @@ class Settlements:
         has its row is left alone. ``fields``: missing result fields to store with the plan."""
         if not self.ready or game.get("status") != "finished" or game.get("settlement"):
             return False
+        if game_type_of(game) != DEFAULT_GAME_TYPE:
+            return False  # only Dehla Pakad existed before settlement plans
         if await self._collection("matches").find_one(self._scope({"game_id": game["id"]}), {"_id": 0, "game_id": 1}):
             return False
         outcome = "winner" if game["state"].get("winner_team") in (0, 1) else "draw_refund"
@@ -481,7 +499,7 @@ class Settlements:
             evidence = await self.wallet.stake_evidence(p["user_id"], (game["stake"] or {}).get("ref"))
             if not (evidence["entry"] and evidence["complete"]) or evidence["win"] or evidence["refund"]:
                 return False
-        return len(game["players"]) == 4
+        return len(game["players"]) == definition(DEFAULT_GAME_TYPE).seats
 
     # ---------- old receipts ----------
     async def _prune_quietly(self, plan):

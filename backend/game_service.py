@@ -11,6 +11,8 @@ from fastapi import WebSocket
 from pymongo.errors import DuplicateKeyError
 
 from durable import durable
+from game_types import (DEFAULT_GAME_TYPE, game_type_of, implemented_types, of_game, require_playable,
+                        runs_here)
 from engine import Match, GameError, legal_cards, team_of
 import bots
 from settlement import Settlements, build_settlement
@@ -403,6 +405,12 @@ class GameService:
     # ---------- loading ----------
     async def load_active(self):
         async for doc in self._games.find(self._scope({"status": "active"}), {"_id": 0}):
+            if not runs_here(doc):
+                # A game this release cannot play (for example after a rollback): left untouched for the
+                # release that knows it, and never driven by Dehla Pakad's rules.
+                log.error("match %s is of a game this release cannot run (%s) and was not loaded",
+                          doc.get("id"), str(game_type_of(doc))[:40])
+                continue
             try:
                 await self._load(doc)
             except Exception as exc:
@@ -421,7 +429,8 @@ class GameService:
 
     async def settle_older_matches(self):
         """Matches finished by an older version that stopped before storing their history row."""
-        async for doc in self._games.find(self._scope({"status": "finished", "settlement": {"$exists": False}}), {"_id": 0}):
+        query = {"status": "finished", "settlement": {"$exists": False}, **of_game(DEFAULT_GAME_TYPE)}
+        async for doc in self._games.find(self._scope(query), {"_id": 0}):
             try:
                 await self._settle_legacy(doc)
             except Exception as exc:
@@ -457,6 +466,8 @@ class GameService:
     async def create(self, room, stake=None, game_id=None):
         """stake: {"tier", "name", "entry", "payout", "ref"} when every player's entry was already taken for
         ``game_id``. Raising means the game may or may not have been stored (see void_start)."""
+        game_type = game_type_of(room)
+        require_playable(game_type)  # never starts a game this release cannot run or that is switched off
         players = []
         room_bots = room.get("bots") or {}
         for seat, uid in enumerate(room["seats"]):
@@ -468,7 +479,8 @@ class GameService:
         if turn_duration not in TURN_DURATIONS:
             turn_duration = DEFAULT_TURN_DURATION
         is_public = room.get("is_public", False)
-        game = {"id": game_id or str(uuid.uuid4()), "env": self.env or room.get("env"), "room_code": room["code"], "is_public": is_public,
+        game = {"id": game_id or str(uuid.uuid4()), "env": self.env or room.get("env"), "game_type": game_type,
+                "room_code": room["code"], "is_public": is_public,
                 "host_id": room.get("host_id"),
                 "spectators_enabled": bool(is_public or room.get("spectators_enabled")),
                 "players": players, "has_bots": bool(room_bots), "state": match.s, "status": "active",
@@ -487,12 +499,13 @@ class GameService:
                                 {"dealer": room["dealer_seat"], "target": room["target"]})
         return game
 
-    async def void_start(self, game_id, room_code, stake, uids):
+    async def void_start(self, game_id, room_code, stake, uids, game_type=DEFAULT_GAME_TYPE):
         """Decide a stake start that may have failed: the game itself, or a "void" record with the same id
         whose plan returns the entries. The unique id lets only one of them exist, so entries are never
         refunded for a match that is played. Returns the game if it was stored after all, otherwise None.
         Raises when it cannot be decided yet (the caller keeps the room's hold and it is tried again)."""
-        record = {"id": game_id, "env": self.env, "room_code": room_code, "status": "void", "is_public": False,
+        record = {"id": game_id, "env": self.env, "game_type": game_type, "room_code": room_code, "status": "void",
+                  "is_public": False,
                   "has_bots": False, "players": [], "stake": dict(stake), "state": {"phase": "void", "seq": 0},
                   "created_at": now_iso(), "updated_at": now_iso()}
         parties = {**record, "players": [{"user_id": uid} for uid in uids if uid]}
@@ -538,6 +551,8 @@ class GameService:
         game = self.games.get(gid)
         if game is None:
             game = await self._games.find_one(self._scope({"id": gid}), {"_id": 0})
+            if game and not runs_here(game):
+                return None  # a game this release cannot show or play
             if game and game.get("status") == "active":
                 # Read again under the lock: the match may be ending right now, and must not be revived.
                 async with self._locked(gid):
@@ -1487,3 +1502,16 @@ class GameService:
             if any(p["user_id"] == uid for p in g["players"]):
                 return g
         return None
+
+    async def unsupported_game_for(self, uid):
+        """The id of an unfinished match of a game this release cannot run that ``uid`` plays in, or None.
+        Such a match is never loaded (see load_active), so active_game_for cannot see it, yet its players
+        are still busy: they must not join another match or queue until it is finished elsewhere."""
+        doc = await self._games.find_one(self._scope({
+            "status": "active", "players.user_id": uid, "game_type": {"$nin": [None, *implemented_types()]},
+        }), {"_id": 0, "id": 1})
+        return doc["id"] if doc else None
+
+    async def is_busy(self, uid):
+        """In an unfinished match of any game, loaded here or not."""
+        return bool(self.active_game_for(uid) or await self.unsupported_game_for(uid))
