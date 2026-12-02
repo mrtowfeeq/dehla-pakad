@@ -2,7 +2,7 @@
 table information (played cards, tens, trump) — except the one-time partner reveal at Grand Slam."""
 from engine import RANK_VALUE, SUITS, suit, rank, is_ten, team_of, partner, legal_cards, trick_winner
 
-BOT_NAMES = ["Arjun", "Meera", "Kabir", "Isha", "Rohan", "Tara", "Vikram", "Zoya"]
+BOT_NAMES = ["Bod Afsar", "Tasi Dar", "Kifayat", "Kaelwol", "Hilal", "Tara", "Vikram", "Zoya"]
 
 
 def _val(c):
