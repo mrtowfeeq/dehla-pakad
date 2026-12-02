@@ -12,9 +12,8 @@ from pymongo.errors import DuplicateKeyError
 
 from durable import durable
 from game_types import (DEFAULT_GAME_TYPE, game_type_of, implemented_types, of_game, require_playable,
-                        runs_here)
-from engine import Match, GameError, legal_cards, team_of
-import bots
+                        rules_for, runs_here)
+from engine import GameError
 from settlement import Settlements, build_settlement
 try:
     from backend.medals import match_is_eligible, match_medal_summary, private_view, round_breakdown
@@ -310,6 +309,16 @@ class GameService:
     def _scope(self, query):
         return scoped_query(query, self.env)
 
+    @staticmethod
+    def _rules(game):
+        """The rules of the match's game (game_types). Only games this release runs are ever loaded."""
+        return rules_for(game_type_of(game))
+
+    @staticmethod
+    def _public_duration(rules):
+        # Dehla Pakad's is this module's PUBLIC_TURN_DURATION (read at call time); other games set their own.
+        return PUBLIC_TURN_DURATION if rules.game_type == DEFAULT_GAME_TYPE else rules.public_turn_duration()
+
     @property
     def _games(self):
         return durable(self.db.games)
@@ -468,14 +477,16 @@ class GameService:
         ``game_id``. Raising means the game may or may not have been stored (see void_start)."""
         game_type = game_type_of(room)
         require_playable(game_type)  # never starts a game this release cannot run or that is switched off
+        rules = rules_for(game_type)
         players = []
         room_bots = room.get("bots") or {}
         for seat, uid in enumerate(room["seats"]):
             u = room_bots.get(uid) or await self.db.users.find_one(self._scope({"user_id": uid}), {"_id": 0, "username": 1, "display_name": 1, "avatar_color": 1, "avatar_icon": 1})
-            players.append({"user_id": uid, "seat": seat, "team": team_of(seat), "username": u["username"], "display_name": u.get("display_name") or u["username"],
+            players.append({"user_id": uid, "seat": seat, "team": rules.team_of(seat), "username": u["username"], "display_name": u.get("display_name") or u["username"],
                             "avatar_color": u.get("avatar_color"), "avatar_icon": u.get("avatar_icon"), "is_bot": uid in room_bots})
-        match = Match.new(dealer=room["dealer_seat"], target=room["target"])
-        turn_duration = PUBLIC_TURN_DURATION if room.get("is_public") else room.get("turn_duration", DEFAULT_TURN_DURATION)
+        state = rules.new_state(room)
+        turn_duration = (self._public_duration(rules) if room.get("is_public")
+                         else room.get("turn_duration", DEFAULT_TURN_DURATION))
         if turn_duration not in TURN_DURATIONS:
             turn_duration = DEFAULT_TURN_DURATION
         is_public = room.get("is_public", False)
@@ -483,12 +494,14 @@ class GameService:
                 "room_code": room["code"], "is_public": is_public,
                 "host_id": room.get("host_id"),
                 "spectators_enabled": bool(is_public or room.get("spectators_enabled")),
-                "players": players, "has_bots": bool(room_bots), "state": match.s, "status": "active",
+                "players": players, "has_bots": bool(room_bots), "state": state, "status": "active",
                 "turn_duration": turn_duration, "turn_phase": "normal", "turn_grace_deadline": None,
                 "created_at": now_iso(), "updated_at": now_iso()}
         if stake:
             game["stake"] = dict(stake)
         self._assign_turn_deadline(game)
+        if rules.waits_for_deal_at_round_start:
+            self._begin_dealing(game)
         await self._games.insert_one(dict(game))
         game.pop("_id", None)
         self.games[game["id"]] = game
@@ -496,7 +509,7 @@ class GameService:
         self._schedule_turn_timeout(game)
         # The game exists from here on, so nothing below may make its start look failed.
         await self._log_quietly(game["id"], "game_started", None,
-                                {"dealer": room["dealer_seat"], "target": room["target"]})
+                                {"dealer": state["dealer"], "target": state["target"]})
         return game
 
     async def void_start(self, game_id, room_code, stake, uids, game_type=DEFAULT_GAME_TYPE):
@@ -613,7 +626,7 @@ class GameService:
                 "stake": game.get("stake"),
                 "medals_eligible": match_is_eligible(game), "round_medals": private_view(self._round_medals(game), uid),
                 "match_medals": private_view(self._match_medals(game), uid),
-                "players": players, "state": Match(game["state"]).view(seat)}
+                "players": players, "state": self._rules(game).view(game["state"], seat)}
 
     @staticmethod
     def _match_medals(game):
@@ -833,28 +846,14 @@ class GameService:
             elif action == "exit":
                 exit_requested = True
             else:
-                m = Match(game["state"])
-                rounds_before = len(m.s["rounds"])
+                rounds_before = len(game["state"]["rounds"])
                 try:
-                    if action == "select_trump":
-                        m.select_trump(seat, str(msg.get("suit", "")))
+                    public, deal_wait = self._rules(game).apply(game, seat, action, msg)
+                    if deal_wait:
                         self._begin_dealing(game)
-                    elif action == "play":
-                        if game.get("turn_phase") == "dealing":
-                            raise GameError("Cards are still being dealt")
-                        m.play(seat, str(msg.get("card", "")))
-                    elif action == "koth":
-                        m.koth_decide(seat, bool(msg.get("declare")))
-                    elif action == "grand_slam":
-                        m.grand_slam_decide(seat, bool(msg.get("declare")))
-                    elif action == "forfeit":
-                        m.forfeit(seat)
-                    else:
-                        raise GameError("Unknown action")
                 except GameError as e:
                     action_error = str(e)
                 else:
-                    public = {k: msg.get(k) for k in ("suit", "card", "declare") if k in msg}
                     await self._log(gid, action, seat, public)
                     await self._after_change(game, rounds_before)
         if timeout_outcome in TIMEOUT_ACTIONS:
@@ -880,36 +879,8 @@ class GameService:
         self.kick_bots(gid)
         return None
 
-    @staticmethod
-    def _valid_seat(seat):
-        return seat if isinstance(seat, int) and not isinstance(seat, bool) and seat in range(4) else None
-
-    def _decision_seat(self, game, team, preferred):
-        """The seat that owns a team decision's timer: a human who can actually answer the prompt.
-
-        Either teammate may decide; the trick winner is preferred, but a bot seat is skipped when its
-        partner is human because bots only decide for all-bot teams.
-        """
-        if team not in (0, 1) or isinstance(team, bool):
-            return None
-        seats = [team, team + 2]
-        if preferred in seats:
-            seats.sort(key=lambda s: s != preferred)
-        bot_seats = {p.get("seat") for p in game.get("players", ()) if p.get("is_bot")}
-        return next((s for s in seats if s not in bot_seats), seats[0])
-
     def _turn_seat(self, game):
-        state = game.get("state") or {}
-        phase = state.get("phase")
-        if phase not in ("trump_select", "playing", "koth_decision", "gs_decision"):
-            return None
-        if phase == "trump_select":
-            return self._valid_seat(state.get("trump_selector"))
-        if phase == "koth_decision":
-            return self._decision_seat(game, state.get("koth_decision"), self._valid_seat(state.get("turn")))
-        if phase == "gs_decision":
-            return self._decision_seat(game, state.get("gs_eligible"), self._valid_seat(state.get("turn")))
-        return self._valid_seat(state.get("turn"))
+        return self._rules(game).turn_seat(game)
 
     def _turn_key(self, game):
         seat = self._turn_seat(game)
@@ -937,7 +908,7 @@ class GameService:
             duration = DEFAULT_TURN_DURATION
         game["turn_duration"] = duration
         game["turn_id"] = key
-        game["turn_deadline"] = utc_iso(self.clock() + duration)
+        game["turn_deadline"] = utc_iso(self.clock() + self._rules(game).turn_seconds(game, duration))
         game["turn_phase"] = "normal"
         game["turn_grace_deadline"] = None
         game["deal_deadline"] = None
@@ -949,8 +920,10 @@ class GameService:
                 and deadline_timestamp(game.get("deal_deadline")) is not None)
 
     def _human_seats(self, game):
-        seats = {self._valid_seat(p.get("seat")) for p in game.get("players", ()) if not p.get("is_bot")}
-        return seats - {None}
+        valid = range(self._rules(game).seat_count())
+        return {p.get("seat") for p in game.get("players", ())
+                if not p.get("is_bot") and isinstance(p.get("seat"), int) and not isinstance(p.get("seat"), bool)
+                and p.get("seat") in valid}
 
     def _begin_dealing(self, game):
         """Trump was just confirmed: hold the first turn until the deal has been shown.
@@ -1013,7 +986,8 @@ class GameService:
         previous_duration = game.get("turn_duration")
         previous_turn_id = game.get("turn_id")
         previous_timing = (game.get("turn_deadline"), game.get("turn_phase"), game.get("turn_grace_deadline"))
-        fallback_duration = PUBLIC_TURN_DURATION if game.get("is_public") else DEFAULT_TURN_DURATION
+        fallback_duration = (self._public_duration(self._rules(game)) if game.get("is_public")
+                             else DEFAULT_TURN_DURATION)
         duration = game.get("turn_duration", fallback_duration)
         if duration not in TURN_DURATIONS:
             duration = fallback_duration
@@ -1129,7 +1103,8 @@ class GameService:
             return None
         if game.get("turn_phase") == "dealing":
             return "turn_started" if await self._start_first_turn(game, "time_limit") else None
-        if game.get("turn_phase") == "normal":
+        rules = self._rules(game)
+        if game.get("turn_phase") == "normal" and rules.has_grace(game):
             normal_deadline = deadline_timestamp(game.get("turn_deadline"))
             if normal_deadline is None:
                 return None
@@ -1145,63 +1120,33 @@ class GameService:
         seat = self._turn_seat(game)
         if seat is None:
             return None
-        match = Match(game["state"])
-        rounds_before = len(match.s["rounds"])
-        expired_phase = match.s.get("phase")
-        if expired_phase == "playing":
-            try:
-                candidates = legal_cards(match.s["hands"][seat], match.s["trick"])
-                if not candidates:
-                    raise GameError("No legal card is available for the timed-out turn")
-                card = candidates[0]
-                match.play(seat, card)
-            except (GameError, IndexError, KeyError, TypeError) as error:
-                # Do not invent a card or bypass Match.play; use the engine's existing recovery.
-                await self._log(game["id"], "timeout_auto_play_failed", seat,
-                                {"phase": expired_phase, "reason": str(error)[:160]})
-                match = Match(game["state"])
-                rounds_before = len(match.s["rounds"])
-                try:
-                    match.forfeit(seat)
-                except GameError:
-                    return "error"
-                await self._log(game["id"], "timeout_forfeit", seat,
-                                {"phase": expired_phase, "reason": "automatic_card_unavailable"})
-                await self._after_change(game, rounds_before)
-                return "forfeit"
-            await self._log(game["id"], "turn_auto_play", seat,
-                            {"card": card, "turn_id": game.get("turn_id")})
-            await self._after_change(game, rounds_before)
-            return "auto_play"
-
-        # Approved rule: an expired selection or declaration takes the default choice instead of
-        # forfeiting the match. Trump: the selector's strongest suit among their first five cards.
-        # Koth and Grand Slam: decline.
+        rounds_before = len(game["state"]["rounds"])
+        expired_phase = game["state"].get("phase")
+        card_turn = expired_phase == "playing"
+        # The game's default for the expired turn (see its timeout_action), applied like any other action.
         try:
-            if expired_phase == "trump_select":
-                data = {"suit": bots.choose_trump(match.s["hands"][seat])}
-                match.select_trump(seat, data["suit"])
+            action, data = rules.timeout_action(game, seat)
+            _, deal_wait = rules.apply(game, seat, action, data)
+            if deal_wait:
                 self._begin_dealing(game)
-            elif expired_phase == "koth_decision":
-                data = {"declare": False}
-                match.koth_decide(seat, False)
-            elif expired_phase == "gs_decision":
-                data = {"declare": False}
-                match.grand_slam_decide(seat, False)
-            else:
-                raise GameError("No default action for this phase")
         except (GameError, IndexError, KeyError, TypeError, ValueError) as error:
-            await self._log(game["id"], "timeout_default_failed", seat,
+            # Never invent an action or bypass the rules: the engine's own recovery is a forfeit.
+            await self._log(game["id"], "timeout_auto_play_failed" if card_turn else "timeout_default_failed", seat,
                             {"phase": expired_phase, "reason": str(error)[:160]})
-            match = Match(game["state"])
-            rounds_before = len(match.s["rounds"])
+            rounds_before = len(game["state"]["rounds"])
             try:
-                match.forfeit(seat)
+                rules.forfeit(game["state"], seat)
             except GameError:
                 return "error"
-            await self._log(game["id"], "timeout_forfeit", seat, {"phase": expired_phase})
+            await self._log(game["id"], "timeout_forfeit", seat,
+                            {"phase": expired_phase, "reason": "automatic_card_unavailable"} if card_turn
+                            else {"phase": expired_phase})
             await self._after_change(game, rounds_before)
             return "forfeit"
+        if action == "play":
+            await self._log(game["id"], "turn_auto_play", seat, {"card": data["card"], "turn_id": game.get("turn_id")})
+            await self._after_change(game, rounds_before)
+            return "auto_play"
         await self._log(game["id"], "turn_auto_decision", seat,
                         {"phase": expired_phase, **data, "turn_id": game.get("turn_id")})
         await self._after_change(game, rounds_before)
@@ -1212,22 +1157,35 @@ class GameService:
 
         Stake table: the player who exited loses their entry; everyone else gets theirs back. The refunds
         are part of the plan stored with the cancellation, so they cannot be lost."""
+        forfeited = False
         try:
             async with self._locked(gid):
                 game = self.games.get(gid)
                 if not game or game["status"] != "active":
                     return None  # already cancelled/finished: the single broadcast was already sent
                 seat = self.seat_of(game, uid)
-                Match(game["state"]).cancel(seat)
-                await self._commit_end(game, "exit_refund", {
-                    "state": game["state"], "status": "cancelled", "cancelled_by": uid, "updated_at": now_iso(),
-                }, exited_by=uid)
-                # Only now: until it is stored, the match must not be loaded again as an active one.
-                self._retire(game)
-                await self._log_quietly(gid, "exit_match", seat, {})
-                await self.settlements.settle(gid)
+                rules = self._rules(game)
+                if rules.exit_forfeits:
+                    # The exiting player's team forfeits and the other team wins: stored as a finished match
+                    # (its result and settlement plan in one update), like any other match end.
+                    rules.forfeit(game["state"], seat)
+                    await self._persist_completed_game(game)
+                    await self._log_quietly(gid, "exit_match", seat, {"forfeit": True})
+                    forfeited = True
+                else:
+                    rules.cancel(game["state"], seat)
+                    await self._commit_end(game, "exit_refund", {
+                        "state": game["state"], "status": "cancelled", "cancelled_by": uid, "updated_at": now_iso(),
+                    }, exited_by=uid)
+                    # Only now: until it is stored, the match must not be loaded again as an active one.
+                    self._retire(game)
+                    await self._log_quietly(gid, "exit_match", seat, {})
+                    await self.settlements.settle(gid)
         except SaveConflict:
             return None  # it ended another way first; the stored result is being sent to everybody
+        if forfeited:
+            await self.broadcast(game)  # the final result, to players and spectators
+            return None
         if self.on_game_end:
             await self.on_game_end(gid, game["room_code"])
         name = next(p["username"] for p in game["players"] if p["user_id"] == uid)
@@ -1240,20 +1198,7 @@ class GameService:
 
     # ---------- bots ----------
     def _bot_turn(self, game):
-        s = game["state"]
-        bot_seats = {p["seat"] for p in game["players"] if p.get("is_bot")}
-        if not bot_seats or game.get("turn_phase") == "dealing":
-            return None  # kicked again when the first turn starts
-        team_is_bots = lambda t: {t, t + 2} <= bot_seats
-        if s["phase"] == "trump_select" and s["trump_selector"] in bot_seats:
-            return "select_trump", s["trump_selector"]
-        if s["phase"] == "playing" and s["turn"] in bot_seats:
-            return "play", s["turn"]
-        if s["phase"] == "koth_decision" and team_is_bots(s["koth_decision"]):
-            return "koth", s["koth_decision"]
-        if s["phase"] == "gs_decision" and team_is_bots(s["gs_eligible"]):
-            return "grand_slam", s["gs_eligible"]
-        return None
+        return self._rules(game).bot_turn(game)
 
     def kick_bots(self, gid):
         t = self.bot_tasks.get(gid)
@@ -1266,16 +1211,7 @@ class GameService:
             game = self.games.get(gid)
             if not game or not self._bot_turn(game):
                 return
-            s = game["state"]
-            # Pace bots to the table: let clients finish the selector's deal / trick-collection animations
-            # first. The first lead needs no pause for the deal: its turn only starts after it.
-            if s["phase"] == "trump_select":
-                delay = 4.5
-            elif s["phase"] == "playing" and not s["trick"] and s["tricks"]:
-                delay = 1.9
-            else:
-                delay = 0.9
-            await self.sleep(delay)
+            await self.sleep(self._rules(game).bot_delay(game["state"]))
             timeout_outcome = None
             async with self._locked(gid):
                 game = self.games.get(gid)
@@ -1292,23 +1228,13 @@ class GameService:
                     if not turn:
                         return
                     action, seat = turn
-                    m = Match(game["state"])
-                    rounds_before = len(m.s["rounds"])
-                    data = {}
+                    rules = self._rules(game)
+                    rounds_before = len(game["state"]["rounds"])
+                    data = rules.bot_action(game, action, seat)
                     try:
-                        if action == "select_trump":
-                            data["suit"] = bots.choose_trump(m.s["hands"][seat])
-                            m.select_trump(seat, data["suit"])
+                        action, (_, deal_wait) = rules.bot_apply(game, seat, action, data)
+                        if deal_wait:
                             self._begin_dealing(game)
-                        elif action == "play":
-                            data["card"] = bots.choose_card(m.s, seat)
-                            m.play(seat, data["card"])
-                        elif action == "koth":
-                            data["declare"] = bots.decide_koth(m.s, seat)
-                            m.koth_decide(seat, data["declare"])
-                        else:
-                            data["declare"] = bots.decide_grand_slam(m.s, seat)
-                            m.grand_slam_decide(seat, data["declare"])
                     except GameError as e:
                         log.error("bot action failed in %s: %s", gid, e)
                         return
@@ -1324,7 +1250,7 @@ class GameService:
         s = game["state"]
         new_rounds = s["rounds"][rounds_before:]
         counted = {e["round"] for e in game.get("round_effects") or []}
-        for r in ([] if game.get("has_bots") else new_rounds):
+        for r in ([] if game.get("has_bots") or not self._rules(game).counts_round_wins else new_rounds):
             if r["round"] not in counted:
                 winners = [p["user_id"] for p in game["players"] if p["team"] == r["winner_team"]]
                 game.setdefault("round_effects", []).append(
@@ -1478,12 +1404,13 @@ class GameService:
         async with self._locked(gid):
             if game.get("status") != "active":
                 return
-            m = Match(game["state"])
+            state = game["state"]
             # Only the timer for this exact result may start the next round (no duplicate rounds).
-            if m.s["phase"] != "round_over" or game.get("next_round_at") != token:
+            if state["phase"] != "round_over" or game.get("next_round_at") != token:
                 return
-            m.next_round()
-            await self._after_change(game, len(m.s["rounds"]))
+            if self._rules(game).next_round(state):
+                self._begin_dealing(game)
+            await self._after_change(game, len(state["rounds"]))
         await self.broadcast(game)
         self.kick_bots(gid)
 

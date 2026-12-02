@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from engine import Match, team_of  # noqa: E402
 import game_service as game_service_module  # noqa: E402
+import bots as dehla_bots  # noqa: E402
 from game_service import TURN_GRACE_SECONDS, GameService, Hub  # noqa: E402
 from test_match_results import Collection  # noqa: E402
 
@@ -291,7 +292,7 @@ def test_bot_selector_chooses_trump_from_its_five_cards_then_everyone_is_dealt(m
         service, game, _, _ = await new_game(dealer=0)
         game["players"][1]["is_bot"] = True
         seen = []
-        original = game_service_module.bots.choose_trump
+        original = dehla_bots.choose_trump
 
         def choose(hand):
             seen.append((len(hand), [len(h) for h in game["state"]["hands"]]))
@@ -302,7 +303,7 @@ def test_bot_selector_chooses_trump_from_its_five_cards_then_everyone_is_dealt(m
             if game["state"]["phase"] != "trump_select":
                 service.games.pop(game["id"], None)
 
-        monkeypatch.setattr(game_service_module.bots, "choose_trump", choose)
+        monkeypatch.setattr(dehla_bots, "choose_trump", choose)
         monkeypatch.setattr(service, "sleep", stop_after_trump)
         await service._run_bots(game["id"])
         s = game["state"]
@@ -606,7 +607,7 @@ def test_approved_rule_expired_trump_selection_picks_the_strongest_suit_and_neve
         service, game, _, _ = await new_game(now=now)
         first_five = list(game["state"]["hands"][1])
         assert [len(h) for h in game["state"]["hands"]] == [0, 5, 0, 0]
-        expected = game_service_module.bots.choose_trump(first_five)
+        expected = dehla_bots.choose_trump(first_five)
         now[0] += game["turn_duration"] + TURN_GRACE_SECONDS + 1
         # A racing action from the selector after expiry is not applied on top of the default.
         reply = await service.handle("u1", {"game_id": game["id"], "action": "select_trump", "suit": "X"})

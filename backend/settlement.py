@@ -103,7 +103,9 @@ def build_settlement(game, outcome, now, *, exited_by=None, hold_coins=False):
     return {
         "version": VERSION, "plan_id": str(uuid.uuid4()), "game_type": game_type_of(game),
         "outcome": outcome, "winner_team": winner_team,
-        "stake": terms, "players": players, "history": finished, "profiles": finished and not game.get("has_bots"),
+        "stake": terms, "players": players, "history": finished,
+        # Totals, XP, streaks and achievements: Dehla Pakad's only until another game's rewards exist.
+        "profiles": finished and not game.get("has_bots") and game_type_of(game) == DEFAULT_GAME_TYPE,
         "hold_coins": bool(hold_coins), "status": "pending", "steps": {}, "review": [], "attempts": 0,
         "next_attempt_at": 0.0, "lease_owner": None, "lease_until": 0.0, "last_error": None,
         "created_at": iso(now), "completed_at": None, "completed_ts": None,

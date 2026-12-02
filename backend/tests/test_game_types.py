@@ -23,6 +23,8 @@ from medals import match_is_eligible  # noqa: E402
 from progression import history_metrics  # noqa: E402
 
 SIX = ["u0", "u1", "u2", "u3", "u4", "u5"]
+# A game added by a newer release: this release has no rules for it (Bidding now has an engine).
+FUTURE = "future_game"
 
 
 def bidding_room(**extra):
@@ -166,7 +168,7 @@ def test_the_public_spectator_list_shows_only_games_this_release_can_show(env):
     db, _ = env({"viewer": 1000})
     shown = copy.deepcopy(base.make_game(table=None))
     shown.update(id="g-dehla", is_public=True)
-    hidden = {**copy.deepcopy(shown), "id": "g-bidding", "game_type": BIDDING}
+    hidden = {**copy.deepcopy(shown), "id": "g-future", "game_type": FUTURE}
     db.games.docs.extend([shown, hidden])
     cards = run(server.spectator_games(member("viewer")))
     assert [card["game_id"] for card in cards] == ["g-dehla"]
@@ -175,7 +177,7 @@ def test_the_public_spectator_list_shows_only_games_this_release_can_show(env):
 # ---------------- matches this release cannot run ----------------
 def other_game(status="active", **extra):
     game = copy.deepcopy(base.make_game(table=None))
-    game.update(id="g-other", room_code="OTHER1", game_type=BIDDING, status=status, **extra)
+    game.update(id="g-other", room_code="OTHER1", game_type=FUTURE, status=status, **extra)
     return game
 
 
@@ -212,7 +214,7 @@ def test_a_settlement_of_another_game_is_left_for_the_release_that_runs_it():
     async def case():
         db = base.make_db(base.make_game())
         other = other_game(status="finished")
-        other["settlement"] = {**base.build_settlement(other, "winner", base.T0), "game_type": BIDDING}
+        other["settlement"] = {**base.build_settlement(other, "winner", base.T0), "game_type": FUTURE}
         db.games.docs.append(other)
         await base.finish(db)
         service = base.make_service(db, live=False)

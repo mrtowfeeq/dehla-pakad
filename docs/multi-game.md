@@ -4,17 +4,24 @@ The platform runs more than one card game. Accounts, profiles, coins, XP, medals
 notifications, chat, voice, spectating, the admin panel and crash-safe settlement are shared. Each game has
 its own rules, rooms, matchmaking queues, bots, statistics, achievements and leaderboards.
 
-Code: `backend/game_types/__init__.py` (the registry). Rules of the second game: `docs/bidding-rules.md`.
+Code: `backend/game_types/__init__.py` (the registry), `backend/game_types/base.py` (the interface between
+the shared match service and a game's rules), `backend/game_types/dehla_pakad.py` (Dehla Pakad's adapter over
+`engine.py` and `bots.py`) and `backend/game_types/bidding/` (Bidding's engine, bots and adapter). Rules of the
+second game: `docs/bidding-rules.md`.
 
 ## Games
 
 | Game | `game_type` | Seats | Winners | Public target | State in this release |
 |---|---|---:|---:|---:|---|
 | Dehla Pakad | `dehla_pakad` | 4 | 2 | 7 | Playable |
-| Bidding | `bidding` | 6 | 3 | 30 | Registered, **not playable**: its rules are not implemented yet |
+| Bidding | `bidding` | 6 | 3 | 30 | Engine and bots implemented, **closed to players** |
 
-A game is playable only when its rules are implemented **and** it is enabled. Bidding's switch is
-`BIDDING_ENABLED=true`; in this release it has no effect, because Bidding is not implemented.
+A game is playable only when its rules are implemented, it is **open to players** and it is enabled.
+Bidding is not open to players yet (its table, matchmaking and rewards come later), so normal users cannot
+create, join, queue for or start it whatever `BIDDING_ENABLED` says. Only isolated local tests open it.
+A Bidding match is still loaded, played by its timers and bots, and settled, because this release implements
+it. Until its rewards exist, its settlement records the match history only: no Dehla Pakad totals, XP,
+medals or coins.
 
 ## Records
 

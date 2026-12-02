@@ -4,9 +4,10 @@ Every room, game and match-history row carries ``game_type``. A record without o
 registry existed and is Dehla Pakad, so no existing record needs to be rewritten. An unknown type (one added
 by a newer release) is never treated as Dehla Pakad: this release refuses to load, play or settle it.
 
-A game is *playable* only when its rules are implemented in this release and it is enabled. Bidding is
-registered for its seats and identity, but its rules are not implemented yet (docs/bidding-rules.md), so it
-cannot be played whatever ``BIDDING_ENABLED`` says.
+A game is *playable* only when its rules are implemented in this release, it is open to players and it is
+enabled. Bidding's engine and bots exist (docs/bidding-rules.md), but it is not open to players until its
+table, matchmaking and rewards are ready, so normal users cannot play it whatever ``BIDDING_ENABLED`` says.
+Only isolated local tests start Bidding matches.
 """
 
 import os
@@ -33,7 +34,7 @@ class GameDefinition:
     seats: int            # players at the table, in two alternating teams
     winners: int          # players on the winning team
     public_target: int    # match target of public (matchmaking) tables
-    implemented: bool     # its rules, engine and settlement exist in this release
+    implemented: bool     # its rules and engine exist in this release (it is loaded, shown and settled)
     # Where this game's own statistics, win streaks and achievement dates live on the user document. They
     # are never shared: a game only ever reads and writes its own. (Dehla Pakad keeps its original fields;
     # its streaks sit in "progression" next to the shared "progression.xp".)
@@ -41,6 +42,7 @@ class GameDefinition:
     streaks_field: str
     achievements_field: str
     enable_setting: Optional[str] = None  # environment switch; None means always enabled
+    open_to_players: bool = True  # False: rooms, matchmaking and starts refuse it whatever the switch says
 
     @property
     def enabled(self) -> bool:
@@ -50,7 +52,7 @@ class GameDefinition:
 
     @property
     def playable(self) -> bool:
-        return self.implemented and self.enabled
+        return self.implemented and self.open_to_players and self.enabled
 
 
 GAMES = {
@@ -58,7 +60,7 @@ GAMES = {
                                 implemented=True, stats_field="stats", streaks_field="progression",
                                 achievements_field="achievement_unlocks"),
     BIDDING: GameDefinition(id=BIDDING, name="Bidding", seats=6, winners=3, public_target=30,
-                            implemented=False, stats_field="game_stats.bidding.stats",
+                            implemented=True, open_to_players=False, stats_field="game_stats.bidding.stats",
                             streaks_field="game_stats.bidding.progression",
                             achievements_field="game_stats.bidding.achievement_unlocks",
                             enable_setting="BIDDING_ENABLED"),
@@ -99,6 +101,26 @@ def of_game(game_type) -> dict:
     if game_type == DEFAULT_GAME_TYPE:
         return {"game_type": {"$in": [None, DEFAULT_GAME_TYPE]}}
     return {"game_type": game_type}
+
+
+def rules_for(game_type):
+    """The rules (game_types.base.GameRules) of a game this release implements."""
+    if game_type == DEHLA_PAKAD:
+        try:
+            from game_types.dehla_pakad import DehlaPakadRules
+        except ModuleNotFoundError:  # pragma: no cover - imported as the backend package
+            from backend.game_types.dehla_pakad import DehlaPakadRules
+        return _RULES.setdefault(game_type, DehlaPakadRules())
+    if game_type == BIDDING:
+        try:
+            from game_types.bidding.rules import BiddingRules
+        except ModuleNotFoundError:  # pragma: no cover - imported as the backend package
+            from backend.game_types.bidding.rules import BiddingRules
+        return _RULES.setdefault(game_type, BiddingRules())
+    raise UnsupportedGame(f"No rules for game type {str(game_type)[:40]!r}")
+
+
+_RULES = {}
 
 
 def implemented_types() -> list:
