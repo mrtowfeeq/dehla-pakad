@@ -1,6 +1,10 @@
 # Bidding: game rules
 
-**Status:** Approved, version 1.0 (2 December 2026). Not implemented yet.
+**Status:** Approved, version 1.1 (2 December 2026). Not implemented yet.
+
+**Changes in version 1.1:** the match target is a **target lead** (the points a team must be ahead of the
+other team), not a score to reach. See section 6. Round scoring, dealer rotation and every other rule are
+unchanged from version 1.0.
 
 **Sources:** the recovered summary of the original Bidding discussion (28 November 2026) and the rules
 confirmed one by one on 1–2 December 2026. Where the two differ, the later confirmations apply.
@@ -113,11 +117,17 @@ There is **no trump suit at the start** of a round. It can be chosen once, durin
 
 ## 6. Winning the match
 
-- Private rooms: the host chooses the target, **any whole number from 30 to 54**.
-- Public matches: the target is **30**.
-- The first team to **reach or pass the target** wins the match immediately. No further round is played.
-  The other team is then below the target, so the winner is always ahead. Both teams can never reach the
-  target in the same round.
+The match target is a **target lead**: the number of points by which a team must be **ahead** of the
+other team, not a score to reach.
+
+- Both teams keep adding points with the round scoring above. Scores have **no maximum**.
+- **Lead** = the difference between the two teams' scores. When the scores are equal the lead is zero.
+- A team wins the match immediately when its **lead reaches or passes the target lead**. No further round
+  is played. Only the team that wins a round gains points, so only that team's lead can grow.
+- Private rooms: the host chooses the target lead, **any whole number from 30 to 54**.
+- Public matches: the target lead is **30**.
+- With a target lead of 30: 30–12 continues (lead 18), 50–50 continues (lead 0), 72–42 is won by Team A
+  (lead 30) and 45–79 is won by Team B (lead 34).
 
 ## 7. Timers and automatic actions
 
@@ -172,7 +182,7 @@ Bidding queues and matches. Every player pays the entry fee when the match start
 | Royal | 2,500 | 6 |
 | Maharaja | 10,000 | 10 |
 
-### Match won by reaching the target
+### Match won by reaching the target lead
 
 The table keeps **10%** of the six entries and the **three winners share the rest equally**. Losers get
 nothing back.
@@ -216,7 +226,7 @@ only free, private rooms.
 | Match won by forfeit | 150 for each winner |
 | Match lost by forfeit (both the player who exits and their teammates) | 0 |
 
-The points target does not change the XP.
+The target lead does not change the XP.
 
 ### Medals (shared lifetime balance, leagues and overall medal ranking)
 
@@ -289,8 +299,9 @@ and P5 each gain 4 medals; P2, P4 and P6 (including the two who sat out) each lo
 now leads 23 to 20, so the deal passes to P2. Had Team A scored only to 20 (tied) or stayed behind, P1
 would deal again.
 
-**Winning the match.** The target is 30. Team A has 26 and Team B 24. Team A makes a bid of 6: Team A has
-32 and wins immediately.
+**Winning the match.** The target lead is 30. Team A has 66 and Team B 42 (lead 24). Team A makes a bid
+of 6: Team A has 72, leads by 30 and wins immediately. Had Team B made a bid of 6 instead (66 to 48),
+play would continue.
 
 **Forfeit at the Chai Table.** P3 (Team A) exits during the third round. Team B wins the match. P3 receives
 0 coins. P1 and P5 receive 100 each. P2, P4 and P6 receive 133 each. The table keeps 1. Total: 600. P2, P4

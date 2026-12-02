@@ -13,7 +13,11 @@ import { sound } from "@/lib/sound";
 import { useSoundPrefs } from "@/components/SoundSettings";
 import { VoicePanel } from "@/components/voice/VoicePanel";
 import { useLastTrickFlash } from "@/hooks/useLastTrickFlash";
+import { useBiddingTrickProgress } from "@/hooks/useBiddingTrickProgress";
 import { useSpectatorSounds } from "@/hooks/useSpectatorSounds";
+import { useBiddingSpectatorSounds } from "@/hooks/useBiddingSpectatorSounds";
+import { BiddingSpectatorTable } from "@/components/bidding/BiddingSpectatorTable";
+import { BiddingMatchOver } from "@/components/bidding/BiddingParts";
 
 function SpectatorSeat({ player, state, snapshot, serverOffsetMs, horizontal = false }) {
   const active = state.phase === "trump_select"
@@ -46,7 +50,7 @@ function MatchInfo({ snapshot, state, players }) {
       <div className="grid gap-2 sm:grid-cols-3">
         <span>Started <b className="text-white">{snapshot.created_at ? new Date(snapshot.created_at).toLocaleString() : "—"}</b></span>
         <span>Round <b className="text-white">{state.round_no}</b></span>
-        <span>Target <b className="text-white">{state.target}</b></span>
+        <span>{snapshot.game_type === "bidding" ? "Target Lead" : "Target"} <b className="text-white">{state.target}</b></span>
       </div>
       <h2 className="mt-4 font-bold uppercase tracking-wider text-white/55">Completed tricks ({completed.length})</h2>
       {completed.length === 0
@@ -149,7 +153,12 @@ export default function SpectatorView({ adminSpectator = false }) {
   // The update that completes a trick already has an empty current trick (the fourth card is only in
   // last_trick): keep the finished trick on the table exactly as long as the player table does.
   const flash = useLastTrickFlash(snapshot?.state);
-  useSpectatorSounds(snapshot?.game_id === gameId ? snapshot : null, connected);
+  // Bidding only (public state); the hook is called on every render, as hooks must be.
+  const biddingProgress = useBiddingTrickProgress(snapshot?.game_type === "bidding" ? snapshot?.state : null);
+  const watched = snapshot?.game_id === gameId ? snapshot : null;
+  const bidding = watched?.game_type === "bidding";
+  useSpectatorSounds(bidding ? null : watched, connected);
+  useBiddingSpectatorSounds(bidding ? watched : null, connected);
 
   if (error && !snapshot) {
     return (
@@ -182,6 +191,31 @@ export default function SpectatorView({ adminSpectator = false }) {
     sound.update({ muted: wasLocked ? false : !sound.prefs.muted });
   };
 
+  const headerLeft = <Link to={adminSpectator ? "/admin/lobbies" : "/spectate"} className="flex h-9 items-center gap-1.5 rounded-full bg-black/50 px-3 text-xs text-white hover:bg-black/70" data-testid="spectator-list-btn"><Eye size={15} /> {adminSpectator ? "Lobbies" : "Games"}</Link>;
+  const headerRight = (
+    <div className="flex items-center gap-2">
+      {snapshot.status === "active" && <VoicePanel gameId={gameId} eligible={snapshot.status === "active"} />}
+      <button onClick={toggleSound} onPointerDownCapture={rememberLocked} onKeyDownCapture={rememberLocked} className="flex h-9 w-9 items-center justify-center rounded-full bg-black/50 hover:bg-black/70" data-testid="spectator-sound-toggle" aria-label={soundOff ? "Unmute sound" : "Mute sound"}>{soundOff ? <VolumeX size={17} /> : <Volume2 size={17} />}</button>
+    </div>
+  );
+  const statusBar = (
+      <div className="flex shrink-0 flex-wrap items-center justify-center gap-2 px-2 py-1.5 text-[10px] sm:text-xs" data-testid="spectator-status-bar">
+        <span className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 font-bold uppercase tracking-wider ${adminSpectator ? "border-amber-300/30 bg-amber-300/10 text-amber-100" : "border-emerald-300/25 bg-emerald-300/10 text-emerald-200"}`}><span className={`h-1.5 w-1.5 rounded-full ${adminSpectator ? "bg-amber-300" : "bg-emerald-300"}`} /> {adminSpectator ? "ADMIN SPECTATING" : "LIVE"}</span>
+        <span className="rounded-full border border-white/10 bg-black/30 px-2.5 py-1 font-bold uppercase tracking-wider text-white/70">Watching · Read only</span>
+        <span className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-black/30 px-2.5 py-1 text-white/70" data-testid="spectator-count"><Users size={12} /> {snapshot.spectator_count} watching</span>
+        {!muted && !unlocked && <span className="inline-flex items-center gap-1 rounded-full bg-amber-300/10 px-2.5 py-1 font-semibold text-amber-200" data-testid="spectator-sound-hint"><VolumeX size={12} /> Tap anywhere for sound</span>}
+        {!connected && <span className="inline-flex items-center gap-1 rounded-full bg-amber-300/10 px-2 py-1 text-amber-200" data-testid="spectator-disconnected"><WifiOff size={12} /> Reconnecting · last safe state</span>}
+        <button onClick={() => setInfoOpen((open) => !open)} className="inline-flex items-center gap-1 rounded-full bg-white/5 px-2.5 py-1 text-white/75 hover:bg-white/10" data-testid="spectator-info-toggle"><Info size={12} /> Match info</button>
+      </div>
+  );
+  const footer = (
+      <footer className="flex shrink-0 items-center justify-center gap-3 px-2 pb-[max(8px,env(safe-area-inset-bottom))] pt-1 text-[10px] text-white/45">
+        <Link to={adminSpectator ? "/admin/lobbies" : "/spectate"} className="hover:text-white" data-testid="spectator-return-list">{adminSpectator ? "Return to live lobbies" : "Return to games list"}</Link>
+        <span aria-hidden="true">·</span>
+        <Link to="/home" className="hover:text-white" data-testid="spectator-return-home">Home</Link>
+      </footer>
+  );
+
   if (snapshot.status === "cancelled") {
     return (
       <main className="game-shell flex min-h-screen flex-col items-center justify-center gap-4 px-4 text-center text-white" data-testid="spectator-cancelled">
@@ -191,6 +225,23 @@ export default function SpectatorView({ adminSpectator = false }) {
       </main>
     );
   }
+  if (bidding) {
+    const links = <>
+      <Link className="btn-ghost" to={adminSpectator ? "/admin/lobbies" : "/spectate"} data-testid="match-over-list">{adminSpectator ? "Live lobbies" : "Games list"}</Link>
+      <Link className="btn-gold" to="/home" data-testid="match-over-home"><Home size={15} /> Home</Link>
+    </>;
+    return (
+      <>
+        <BiddingSpectatorTable snapshot={snapshot} state={snapshot.state} players={players} flash={flash} serverOffsetMs={serverOffsetMs} progress={biddingProgress}
+          left={headerLeft} right={headerRight} statusBar={statusBar} footer={footer} connected={connected}
+          label={adminSpectator ? "ADMIN" : "SPECTATOR"}
+          info={infoOpen && <div className="z-20 mx-2 shrink-0 sm:mx-4"><MatchInfo snapshot={snapshot} state={snapshot.state} players={players} /></div>} />
+        {(snapshot.status === "finished" || snapshot.state.phase === "match_over") && snapshot.state.winner_team !== null && !biddingProgress.pending && (
+          <div className="fixed inset-0 z-50"><BiddingMatchOver st={snapshot.state} players={players} mySeat={null} spectator spectatorLinks={links} /></div>
+        )}
+      </>
+    );
+  }
   if (snapshot.status === "finished" || state.phase === "match_over") {
     return <MatchOver st={state} players={players} mySeat={null} game={snapshot} spectator />;
   }
@@ -198,20 +249,10 @@ export default function SpectatorView({ adminSpectator = false }) {
   return (
     <div className="game-shell fixed inset-0 flex select-none flex-col overflow-hidden text-white" data-testid="spectator-view">
       <Hud st={state} connected={connected} roomCode={adminSpectator ? "ADMIN" : "SPECTATOR"} gameStatus={snapshot.status} players={players}
-        left={<Link to={adminSpectator ? "/admin/lobbies" : "/spectate"} className="flex h-9 items-center gap-1.5 rounded-full bg-black/50 px-3 text-xs text-white hover:bg-black/70" data-testid="spectator-list-btn"><Eye size={15} /> {adminSpectator ? "Lobbies" : "Games"}</Link>}
-        right={<div className="flex items-center gap-2">
-          {snapshot.status === "active" && <VoicePanel gameId={gameId} eligible={snapshot.status === "active"} />}
-          <button onClick={toggleSound} onPointerDownCapture={rememberLocked} onKeyDownCapture={rememberLocked} className="flex h-9 w-9 items-center justify-center rounded-full bg-black/50 hover:bg-black/70" data-testid="spectator-sound-toggle" aria-label={soundOff ? "Unmute sound" : "Mute sound"}>{soundOff ? <VolumeX size={17} /> : <Volume2 size={17} />}</button>
-        </div>} />
+        left={headerLeft}
+        right={headerRight} />
 
-      <div className="flex shrink-0 flex-wrap items-center justify-center gap-2 px-2 py-1.5 text-[10px] sm:text-xs" data-testid="spectator-status-bar">
-        <span className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 font-bold uppercase tracking-wider ${adminSpectator ? "border-amber-300/30 bg-amber-300/10 text-amber-100" : "border-emerald-300/25 bg-emerald-300/10 text-emerald-200"}`}><span className={`h-1.5 w-1.5 rounded-full ${adminSpectator ? "bg-amber-300" : "bg-emerald-300"}`} /> {adminSpectator ? "ADMIN SPECTATING" : "LIVE"}</span>
-        <span className="rounded-full border border-white/10 bg-black/30 px-2.5 py-1 font-bold uppercase tracking-wider text-white/70">Watching · Read only</span>
-        <span className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-black/30 px-2.5 py-1 text-white/70" data-testid="spectator-count"><Users size={12} /> {snapshot.spectator_count} watching</span>
-        {!muted && !unlocked && <span className="inline-flex items-center gap-1 rounded-full bg-amber-300/10 px-2.5 py-1 font-semibold text-amber-200" data-testid="spectator-sound-hint"><VolumeX size={12} /> Tap anywhere for sound</span>}
-        {!connected && <span className="inline-flex items-center gap-1 rounded-full bg-amber-300/10 px-2 py-1 text-amber-200" data-testid="spectator-disconnected"><WifiOff size={12} /> Reconnecting · last safe state</span>}
-        <button onClick={() => setInfoOpen((open) => !open)} className="inline-flex items-center gap-1 rounded-full bg-white/5 px-2.5 py-1 text-white/75 hover:bg-white/10" data-testid="spectator-info-toggle"><Info size={12} /> Match info</button>
-      </div>
+      {statusBar}
       {infoOpen && <div className="z-20 mx-2 shrink-0 sm:mx-4"><MatchInfo snapshot={snapshot} state={state} players={players} /></div>}
 
       <div className="relative min-h-0 flex-1 px-1 py-1 sm:px-4 sm:py-2" data-testid="spectator-table-area">
@@ -233,11 +274,7 @@ export default function SpectatorView({ adminSpectator = false }) {
           </div>
         </div>
       </div>
-      <footer className="flex shrink-0 items-center justify-center gap-3 px-2 pb-[max(8px,env(safe-area-inset-bottom))] pt-1 text-[10px] text-white/45">
-        <Link to={adminSpectator ? "/admin/lobbies" : "/spectate"} className="hover:text-white" data-testid="spectator-return-list">{adminSpectator ? "Return to live lobbies" : "Return to games list"}</Link>
-        <span aria-hidden="true">·</span>
-        <Link to="/home" className="hover:text-white" data-testid="spectator-return-home">Home</Link>
-      </footer>
+      {footer}
     </div>
   );
 }

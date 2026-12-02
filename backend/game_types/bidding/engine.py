@@ -116,7 +116,7 @@ class Bidding:
     @classmethod
     def new(cls, target, dealer=None, deck=None):
         if not isinstance(target, int) or isinstance(target, bool) or not TARGET_RANGE[0] <= target <= TARGET_RANGE[1]:
-            raise GameError(f"The target must be from {TARGET_RANGE[0]} to {TARGET_RANGE[1]} points")
+            raise GameError(f"The target lead must be from {TARGET_RANGE[0]} to {TARGET_RANGE[1]} points")
         if dealer is None:
             dealer = secrets.randbelow(SEATS)  # the first dealer is chosen at random
         if dealer not in range(SEATS):
@@ -306,7 +306,9 @@ class Bidding:
         s["rounds"].append({"round": s["round_no"], **s["result"]})
         s["turn"] = None
         self._event("round_over", **s["result"])
-        if s["scores"][winner] >= s["target"]:
+        # The target is a lead: a team wins once its score is at least `target` points above the other's.
+        # Only the round's winner gains points, so only its lead can reach the target.
+        if s["scores"][winner] - s["scores"][1 - winner] >= s["target"]:
             s["phase"] = "match_over"
             s["winner_team"] = winner
         else:

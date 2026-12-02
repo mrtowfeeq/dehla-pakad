@@ -85,7 +85,7 @@ test("keeps every game mode, the record and the join-by-code flow", async () => 
   expect(input.value).toBe("ABC123");
   expect(q("join-room-btn").disabled).toBe(false);
   await act(async () => { q("join-room-btn").click(); });
-  expect(global.__app.api.post).toHaveBeenCalledWith("/rooms/ABC123/join");
+  expect(global.__app.api.post).toHaveBeenCalledWith("/rooms/ABC123/join", { game_types: ["dehla_pakad", "bidding"] });
   expect(global.__navigate).toHaveBeenCalledWith("/room/ABC123");
 });
 

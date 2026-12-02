@@ -8,6 +8,7 @@ import { PlayerAvatar } from "@/components/PlayerAvatar";
 import { PlayingCard } from "@/components/PlayingCard";
 import { medalSummary, netChange, signed, victoryName } from "@/components/medals/medalText";
 import { LeagueBadge, ProgressBar, leagueLabel } from "@/components/leagues/League";
+import { SUPPORTED_GAME_TYPES } from "@/lib/games";
 
 const TENS = ["10S", "10H", "10D", "10C"];
 
@@ -168,7 +169,7 @@ export default function Dashboard() {
   const join = async (e) => {
     e?.preventDefault();
     try {
-      const { data } = await api.post(`/rooms/${code.trim().toUpperCase()}/join`);
+      const { data } = await api.post(`/rooms/${code.trim().toUpperCase()}/join`, { game_types: SUPPORTED_GAME_TYPES });
       navigate(`/room/${data.code}`);
     } catch (err) { toast.error(errMsg(err)); }
   };

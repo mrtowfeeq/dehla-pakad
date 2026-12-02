@@ -43,6 +43,10 @@ class GameDefinition:
     achievements_field: str
     enable_setting: Optional[str] = None  # environment switch; None means always enabled
     open_to_players: bool = True  # False: rooms, matchmaking and starts refuse it whatever the switch says
+    # Local development only: when this environment switch is "true" and the server is not the live site, a
+    # game that is not open to players may still be played in private rooms without coins (never in public
+    # matchmaking or at stake tables). It never applies when ENV is "live".
+    dev_rooms_setting: Optional[str] = None
 
     @property
     def enabled(self) -> bool:
@@ -63,7 +67,7 @@ GAMES = {
                             implemented=True, open_to_players=False, stats_field="game_stats.bidding.stats",
                             streaks_field="game_stats.bidding.progression",
                             achievements_field="game_stats.bidding.achievement_unlocks",
-                            enable_setting="BIDDING_ENABLED"),
+                            enable_setting="BIDDING_ENABLED", dev_rooms_setting="BIDDING_DEV_ROOMS"),
 }
 
 
@@ -80,6 +84,34 @@ def definition(game_type) -> Optional[GameDefinition]:
 def is_playable(game_type) -> bool:
     game = definition(game_type)
     return bool(game and game.playable)
+
+
+def _switch_on(name) -> bool:
+    return bool(name) and os.environ.get(name, "").strip().lower() == "true"
+
+
+def dev_private_rooms(game_type, env) -> bool:
+    """True when a game that is not open to players may be played in private, coin-free rooms because the
+    local-development switch is on. Never on the live site (or when the environment is unknown)."""
+    game = definition(game_type)
+    return bool(game and game.implemented and env and env != "live" and _switch_on(game.dev_rooms_setting))
+
+
+def can_start(game_type, *, is_public, stake, env) -> bool:
+    """Whether a room of this kind may be created, joined or started: any room of a playable game, or a
+    private room without a stake of a game opened for local development."""
+    if is_playable(game_type):
+        return True
+    return not is_public and not stake and dev_private_rooms(game_type, env)
+
+
+def require_startable(room, env) -> GameDefinition:
+    """The game of ``room``, or UnsupportedGame when this room may not be played here."""
+    game_type = game_type_of(room)
+    if not can_start(game_type, is_public=bool(room.get("is_public")), stake=room.get("stake_tier"), env=env):
+        game = definition(game_type)
+        raise UnsupportedGame(f"{game.name if game else 'This game'} isn't available yet")
+    return definition(game_type)
 
 
 def require_playable(game_type) -> GameDefinition:

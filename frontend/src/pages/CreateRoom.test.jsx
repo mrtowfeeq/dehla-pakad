@@ -46,3 +46,26 @@ test("private room creation sends the selected shared turn duration", async () =
   expect(global.__createRoomContext.api.post).toHaveBeenCalledWith("/rooms", { target: 7, turn_duration: 45 });
   expect(global.__createRoomNavigate).toHaveBeenCalledWith("/room/ROOM42");
 });
+
+test("a Bidding room is offered only when the server allows it and is created with its own target", async () => {
+  global.__createRoomContext.api.get = jest.fn().mockResolvedValue({ data: [
+    { game_type: "dehla_pakad", private_rooms: true },
+    { game_type: "bidding", private_rooms: true, local_development: true },
+  ] });
+  await act(async () => root.render(<CreateRoom />));
+  const option = container.querySelector('[data-testid="game-option-bidding"]');
+  expect(option.disabled).toBe(false);
+  expect(container.querySelector('[data-testid="game-dev-badge-bidding"]')).not.toBeNull();
+  await act(async () => { option.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+  await act(async () => {
+    container.querySelector('[data-testid="create-room-submit-btn"]').dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await Promise.resolve();
+  });
+  expect(global.__createRoomContext.api.post).toHaveBeenCalledWith("/rooms", { game_type: "bidding", target: 30, turn_duration: 30 });
+});
+
+test("Bidding stays locked when the server does not allow it", async () => {
+  global.__createRoomContext.api.get = jest.fn().mockResolvedValue({ data: [{ game_type: "bidding", private_rooms: false }] });
+  await act(async () => root.render(<CreateRoom />));
+  expect(container.querySelector('[data-testid="game-option-bidding"]').disabled).toBe(true);
+});

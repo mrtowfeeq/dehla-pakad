@@ -17,7 +17,7 @@ import Dashboard from "@/pages/Dashboard";
 import Matchmaking from "@/pages/Matchmaking";
 import CreateRoom from "@/pages/CreateRoom";
 import Lobby from "@/pages/Lobby";
-import GameTable from "@/pages/GameTable";
+import GameRoute from "@/pages/GameRoute";
 import Profile from "@/pages/Profile";
 import Friends from "@/pages/Friends";
 import History from "@/pages/History";
@@ -100,7 +100,7 @@ function App() {
                 <Route path="/rooms/new" element={<Protected><CreateRoom /></Protected>} />
                 <Route path="/join/:code" element={<Protected><JoinRoom /></Protected>} />
                 <Route path="/room/:code" element={<Protected><Lobby /></Protected>} />
-                <Route path="/game/:gameId" element={<Protected bare><GameTable /></Protected>} />
+                <Route path="/game/:gameId" element={<Protected bare><GameRoute /></Protected>} />
                 <Route path="/spectate" element={<Protected><SpectatorGamesList /></Protected>} />
                 <Route path="/spectate/:gameId" element={<Protected bare><SpectatorView /></Protected>} />
                 <Route path="/admin/spectate/:gameId" element={<Protected bare><SpectatorView adminSpectator /></Protected>} />

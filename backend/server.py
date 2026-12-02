@@ -54,10 +54,12 @@ try:
     from backend.wallet import STAKE_TIERS, InsufficientCoins, Wallet, WalletError, tier_view
     from backend.medals import MEDALS_PER_TEN, MEDALS_PER_TRICK, VICTORY_MEDALS, Medals, private_view
     from backend import leagues
-    from backend.game_types import DEFAULT_GAME_TYPE, GAMES, definition, game_type_of, is_playable, of_implemented_games
+    from backend.game_types import (BIDDING, DEFAULT_GAME_TYPE, GAMES, can_start, definition, dev_private_rooms,
+                                    game_type_of, is_playable, of_implemented_games)
 except ModuleNotFoundError:
     from bots import BOT_NAMES
-    from game_types import DEFAULT_GAME_TYPE, GAMES, definition, game_type_of, is_playable, of_implemented_games
+    from game_types import (BIDDING, DEFAULT_GAME_TYPE, GAMES, can_start, definition, dev_private_rooms, game_type_of,
+                            is_playable, of_implemented_games)
     from clerk_auth import (clerk_router, fetch_clerk_session, require_user, revoke_clerk_session,
                             verify_session_token)
     from session_guard import (SESSION_REPLACED_CODE, SESSION_REPLACED_MESSAGE, SessionGuard,
@@ -1060,8 +1062,10 @@ class RoomCreateIn(BaseModel):
 
 class RoomJoinIn(BaseModel):
     # A room of a game other than Dehla Pakad is joined only by a client that names that game, so a client
-    # built for Dehla Pakad alone never sits down at another game's table.
+    # built for Dehla Pakad alone never sits down at another game's table. A client that can show several
+    # games lists them in game_types (an invite code does not say which game its room is for).
     game_type: Optional[GameTypeIn] = None
+    game_types: Optional[List[GameTypeIn]] = Field(None, max_length=8)
 
 
 StakeTierIn = Literal["free", "chai", "city", "royal", "maharaja"]
@@ -1144,10 +1148,30 @@ async def ensure_free(uid):
     _remove_from_queues(uid)
 
 
+# Bidding's match target is the host's choice from 30 to 54 points (docs/bidding-rules.md).
+BIDDING_TARGETS = (30, 54)
+
+
+def _check_target(game_type, target):
+    if game_type == BIDDING and not BIDDING_TARGETS[0] <= target <= BIDDING_TARGETS[1]:
+        raise HTTPException(422, f"The Bidding target lead must be from {BIDDING_TARGETS[0]} to {BIDDING_TARGETS[1]} points")
+
+
+@api_router.get("/games")
+async def list_games(member: dict = Depends(player)):
+    """Which games this player can host in a private room, and which have public matchmaking."""
+    return [{"game_type": game.id, "name": game.name, "seats": game.seats, "public_target": game.public_target,
+             "private_rooms": can_start(game.id, is_public=False, stake=None, env=ENV),
+             "matchmaking": is_playable(game.id), "stakes": is_playable(game.id) and game.id == DEFAULT_GAME_TYPE,
+             "local_development": not is_playable(game.id) and dev_private_rooms(game.id, ENV)}
+            for game in GAMES.values() if game.implemented]
+
+
 @api_router.post("/rooms")
 async def create_room(body: RoomCreateIn, member: dict = Depends(player)):
     uid = member["user_id"]
-    game = _playable_game(body.game_type or DEFAULT_GAME_TYPE)
+    game = _room_game(body.game_type or DEFAULT_GAME_TYPE, is_public=False, stake=None)
+    _check_target(game.id, body.target)
     await ensure_free(uid)
     await leave_all_lobbies(uid)
     room = {"env": ENV, "code": await new_code(), "game_type": game.id, "host_id": uid, "is_public": False,
@@ -1170,6 +1194,17 @@ def _playable_game(game_type):
     return definition(game_type)
 
 
+def _room_game(game_type, *, is_public, stake):
+    """Like _playable_game, but also allows a private coin-free room of a game opened for local development."""
+    if not can_start(game_type, is_public=is_public, stake=stake, env=ENV):
+        return _playable_game(game_type)  # raises 409
+    return definition(game_type)
+
+
+def _room_allowed(room):
+    return _room_game(game_type_of(room), is_public=bool(room.get("is_public")), stake=room.get("stake_tier"))
+
+
 def _all_seats_message(room):
     if len(room["seats"]) == 4:
         return "All four seats must be filled and every player ready"
@@ -1183,11 +1218,12 @@ async def join_room(code: str, body: Optional[RoomJoinIn] = None, member: dict =
     if not room or room.get("is_public"):
         raise HTTPException(404, "No room with that invite code")
     game_type = game_type_of(room)
-    if game_type != DEFAULT_GAME_TYPE and (body is None or body.game_type != game_type):
+    supported = set() if body is None else {body.game_type, *(body.game_types or ())}
+    if game_type != DEFAULT_GAME_TYPE and game_type not in supported:
         raise HTTPException(409, "This room is for another game. Refresh the page to join it.")
     if uid in room["seats"]:
         return await room_view(room)
-    _playable_game(game_type)
+    _room_allowed(room)
     if room["status"] != "lobby":
         raise HTTPException(409, "That game has already started")
     await ensure_free(uid)
@@ -1294,6 +1330,12 @@ async def room_settings(code: str, body: RoomSettingsIn, member: dict = Depends(
     room = await get_member_room(code, member["user_id"])
     _host_only(room, member["user_id"])
     upd = {k: v for k, v in body.model_dump().items() if v is not None}
+    if "target" in upd:
+        _check_target(game_type_of(room), upd["target"])
+    if upd.get("stake_tier") not in (None, "free") and game_type_of(room) != DEFAULT_GAME_TYPE:
+        raise HTTPException(409, "Coin tables are not available for this game yet")
+    if "dealer_seat" in upd and game_type_of(room) == BIDDING:
+        raise HTTPException(409, "Bidding's first dealer is chosen at random when the match starts")
     if upd.get("dealer_seat", 0) >= len(room["seats"]):
         raise HTTPException(422, "There is no such seat at this table")
     unset = {"spectator_invite_hash": ""} if upd.get("spectators_enabled") is False else {}
@@ -1449,9 +1491,9 @@ async def _start_claimed(room):
     if not _all_ready(room):
         await _release_start_claim(room["code"])
         raise HTTPException(409, _all_seats_message(room))
-    if not is_playable(game_type_of(room)):
+    if not can_start(game_type_of(room), is_public=bool(room.get("is_public")), stake=room.get("stake_tier"), env=ENV):
         await _release_start_claim(room["code"])
-        _playable_game(game_type_of(room))
+        _room_allowed(room)
     if room.get("stake_tier"):
         game = await _create_stake_game(room)
     else:
@@ -1585,7 +1627,7 @@ async def start_game(code: str, member: dict = Depends(player)):
     _host_only(room, member["user_id"])
     if not _all_ready(room):
         raise HTTPException(400, _all_seats_message(room))
-    _playable_game(game_type_of(room))
+    _room_allowed(room)
     return await _start(room)
 
 
@@ -1847,7 +1889,7 @@ async def spectator_games(member: dict = Depends(player)):
         "players.user_id": 1, "players.seat": 1, "players.username": 1, "players.display_name": 1,
         "players.avatar_color": 1, "players.avatar_icon": 1, "players.is_bot": 1,
         "state.phase": 1, "state.round_no": 1, "state.turn": 1, "state.scores": 1,
-        "state.target": 1, "state.tricks_won": 1,
+        "state.target": 1, "state.tricks_won": 1, "game_type": 1, "state.bid_turn": 1, "state.bidder": 1,
     }
     query = {"is_public": True, "status": "active", **of_implemented_games()}
     cursor = db.games.find(scoped_query(query, ENV), projection).sort("updated_at", -1).limit(50)

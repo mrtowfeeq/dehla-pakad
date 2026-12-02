@@ -10,7 +10,8 @@ const SIZES = {
   lg: "w-16 h-24 sm:w-20 sm:h-28 md:w-[88px] md:h-[124px] text-base sm:text-lg rounded-xl p-1.5 sm:p-2",
 };
 
-export function PlayingCard({ card, size = "md", className = "", testId, ...rest }) {
+// markTens: Dehla Pakad marks every ten with a gold dot; Bidding has no special tens.
+export function PlayingCard({ card, size = "md", className = "", testId, markTens = true, ...rest }) {
   const s = cardSuit(card), r = cardRank(card);
   const color = isRed(s) ? "text-rose-600" : "text-slate-900";
   const tableIndex = size === "trick" ? "trick-card-index" : "";
@@ -30,7 +31,7 @@ export function PlayingCard({ card, size = "md", className = "", testId, ...rest
       <div className={`leading-none font-bold self-end rotate-180 ${tableIndex}`}>
         <div>{r}</div>
       </div>
-      {r === "10" && size !== "xs" && <span className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-amber-400" />}
+      {markTens && r === "10" && size !== "xs" && <span className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-amber-400" />}
     </div>
   );
 }

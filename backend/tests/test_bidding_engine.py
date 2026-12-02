@@ -299,13 +299,41 @@ def test_the_deal_passes_right_only_while_the_dealers_team_is_ahead(scores, expe
     assert (m.s["dealer"], m.s["round_no"], m.s["bid_turn"], m.s["phase"]) == (expected, 2, right_of(expected), "bidding")
 
 
-def test_the_first_team_to_reach_the_target_wins_the_match():
-    m = playing(bidder=2, contract=6)
-    m.s["scores"] = [26, 24]
+def test_a_team_wins_when_its_lead_reaches_the_target():
+    m = playing(bidder=2, contract=6)  # team A bids 6 and makes it: +6
+    m.s["scores"] = [66, 42]
     m._finish(made=True)
-    assert (m.s["phase"], m.s["winner_team"], m.s["scores"]) == ("match_over", 0, [32, 24])
+    assert (m.s["phase"], m.s["winner_team"], m.s["scores"]) == ("match_over", 0, [72, 42])  # lead 30
     with pytest.raises(GameError):
         m.next_round()
+
+
+def test_team_b_wins_on_its_lead_too():
+    m = playing(bidder=2, contract=6)  # team A fails its 6: team B +12
+    m.s["scores"] = [45, 67]
+    m._finish(made=False)
+    assert (m.s["phase"], m.s["winner_team"], m.s["scores"]) == ("match_over", 1, [45, 79])  # lead 34
+
+
+@pytest.mark.parametrize("before, made, after", [
+    ([24, 12], True, [30, 12]),   # 30 points but a lead of only 18
+    ([44, 50], True, [50, 50]),   # equal scores: no lead
+    ([54, 31], True, [60, 31]),   # lead 29, one short
+])
+def test_a_high_score_without_the_target_lead_does_not_end_the_match(before, made, after):
+    m = playing(bidder=2, contract=6)
+    m.s["scores"] = list(before)
+    m._finish(made=made)
+    assert (m.s["phase"], m.s["winner_team"], m.s["scores"]) == ("round_over", None, after)
+
+
+@pytest.mark.parametrize("before, phase", [([69, 22], "round_over"), ([70, 22], "match_over")])
+def test_a_target_lead_of_54_needs_a_lead_of_54(before, phase):
+    m = playing(bidder=2, contract=6)
+    m.s["target"] = 54
+    m.s["scores"] = list(before)
+    m._finish(made=True)  # +6: leads of 53 and 54
+    assert m.s["phase"] == phase
 
 
 def test_a_forfeit_ends_the_match_for_the_other_team_and_scores_no_unfinished_round():

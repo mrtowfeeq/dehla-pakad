@@ -397,6 +397,15 @@ class VoiceService:
             return await self._remove_member(
                 room_key, uid, expected_ws, notify=notify, message=message, reason=reason)
 
+    def _spectator_place_free(self, room, session):
+        """Bidding keeps a voice place for each of its six players: spectators may use only the places left
+        over. Dehla Pakad keeps its original rule (any free place)."""
+        if (room.get("game_type") or "dehla_pakad") == "dehla_pakad":
+            return True
+        members = session["members"].values() if session else ()
+        spectators = sum(1 for member in members if member.get("role") != "player")
+        return spectators < self.participant_limit - len(room.get("seats") or ())
+
     async def _join(self, uid, ws, msg):
         room_code, game_id = msg.get("room_code"), msg.get("game_id")
         request_id = msg.get("request_id")
@@ -413,7 +422,7 @@ class VoiceService:
             user = await self.load_user(uid)
             room = await self.db.rooms.find_one(
                 scoped_query({"code": room["code"]}, self.env),
-                {"_id": 0, "code": 1, "status": 1, "seats": 1, "game_id": 1,
+                {"_id": 0, "code": 1, "status": 1, "seats": 1, "game_id": 1, "game_type": 1,
                  "is_public": 1, "spectators_enabled": 1},
             )
             if not user or not room:
@@ -476,6 +485,9 @@ class VoiceService:
                                           reason="same_identity_joined_another_room")
             session = self.sessions.get(room_key)
             if session and len(session["members"]) >= self.participant_limit:
+                await self._error(ws, "This voice channel is full", request_id=request_id)
+                return None
+            if context["role"] != "player" and not self._spectator_place_free(room, session):
                 await self._error(ws, "This voice channel is full", request_id=request_id)
                 return None
             if not session:

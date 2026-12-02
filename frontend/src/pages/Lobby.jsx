@@ -11,8 +11,12 @@ import { TargetPicker } from "@/components/TargetPicker";
 import { ChatPanel, PrivateLobbyChatPanel } from "@/components/Chat";
 import { VoicePanel } from "@/components/voice/VoicePanel";
 import { sound } from "@/lib/sound";
+import { BIDDING, BIDDING_TARGETS, gameName, gameTypeOf, rememberGameType } from "@/lib/games";
 
 const POS = ["bottom-0 left-1/2 -translate-x-1/2", "right-0 top-1/2 -translate-y-1/2", "top-0 left-1/2 -translate-x-1/2", "left-0 top-1/2 -translate-y-1/2"];
+// Six seats (Bidding), anti-clockwise from the bottom like the four above: seat + 1 sits to the right.
+const POS6 = ["bottom-0 left-1/2 -translate-x-1/2", "right-0 bottom-[17%]", "right-0 top-[17%]", "top-0 left-1/2 -translate-x-1/2", "left-0 top-[17%]", "left-0 bottom-[17%]"];
+const seatPositions = (n) => (n === 6 ? POS6 : POS);
 const TURN_DURATIONS = [15, 20, 30, 45, 60];
 
 const TEAM_TONE = [
@@ -26,7 +30,7 @@ function SeatSlot({ room, seat, selected, onClick, canEdit, onRemoveBot, isMe, o
   const tone = TEAM_TONE[team];
   const ready = p && room.ready[p.user_id];
   return (
-    <div className={`absolute ${POS[seat]} w-[6.25rem] transition-transform sm:w-36 ${selected ? "z-20 scale-105" : canEdit ? "hover:scale-105" : ""}`}>
+    <div className={`absolute ${seatPositions(room.seats.length)[seat]} w-[6.25rem] transition-transform sm:w-36 ${selected ? "z-20 scale-105" : canEdit ? "hover:scale-105" : ""}`}>
       <button type="button" onClick={onClick} disabled={!canEdit} data-testid={`lobby-seat-${seat}`}
         aria-label={`${canEdit ? "Select" : "View"} ${p?.username || `seat ${seat + 1}`}`}
         className={`absolute inset-0 overflow-hidden rounded-2xl border-2 bg-gradient-to-b from-[#16213a]/95 to-[#0b1222]/95 shadow-[0_14px_30px_-14px_rgba(0,0,0,.95)] backdrop-blur ${selected ? "border-amber-300 shadow-[0_0_0_3px_rgba(251,191,36,.25),0_14px_30px_-14px_rgba(0,0,0,.95)]" : ready ? "border-emerald-400/60" : p ? tone.border : "border-dashed border-white/20"} ${canEdit ? "cursor-pointer" : "cursor-default"}`}>
@@ -89,7 +93,7 @@ function SeatSlot({ room, seat, selected, onClick, canEdit, onRemoveBot, isMe, o
             {ready ? <><Check size={10} strokeWidth={3} aria-hidden="true" />READY</> : "Not ready"}
           </div>
         )}
-        {room.dealer_seat === seat && <div className="pointer-events-none absolute -right-2 -top-2 flex h-7 w-7 items-center justify-center rounded-full border-2 border-amber-100/70 bg-gradient-to-br from-amber-200 to-amber-500 text-[11px] font-black text-slate-950 shadow-[0_4px_10px_-2px_rgba(0,0,0,.8)]" data-testid="dealer-chip" title="Dealer">D</div>}
+        {room.dealer_seat === seat && gameTypeOf(room) !== BIDDING && <div className="pointer-events-none absolute -right-2 -top-2 flex h-7 w-7 items-center justify-center rounded-full border-2 border-amber-100/70 bg-gradient-to-br from-amber-200 to-amber-500 text-[11px] font-black text-slate-950 shadow-[0_4px_10px_-2px_rgba(0,0,0,.8)]" data-testid="dealer-chip" title="Dealer">D</div>}
       </div>
     </div>
   );
@@ -226,7 +230,7 @@ export default function Lobby() {
     if (room?.stake) tableRef.current?.scrollIntoView?.({ behavior: "smooth", block: "center" });
     const t = setInterval(() => {
       n -= 1;
-      if (n <= 0) { clearInterval(t); navigate(`/game/${gid}`); return; }
+      if (n <= 0) { clearInterval(t); rememberGameType(gid, gameTypeOf(room)); navigate(`/game/${gid}`); return; }
       setCountdown(n);
       sound.play("tick");
     }, 800);
@@ -234,7 +238,7 @@ export default function Lobby() {
 
   const load = useCallback(() => api.get(`/rooms/${code}`).then((r) => setRoom(r.data)).catch((e) => { toast.error(errMsg(e)); navigate("/home"); }), [api, code, navigate]);
   useEffect(() => { load(); }, [load]);
-  useEffect(() => { if (room?.status === "playing" && room.game_id && countdown === null) navigate(`/game/${room.game_id}`); }, [room, navigate]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (room?.status === "playing" && room.game_id && countdown === null) { rememberGameType(room.game_id, gameTypeOf(room)); navigate(`/game/${room.game_id}`); } }, [room, navigate]); // eslint-disable-line react-hooks/exhaustive-deps
   useSocketEvent((m) => {
     if (m.type === "room_update" && m.room.code === code && m.room.status !== "playing") setRoom(m.room);
     if (m.type === "game_started" && m.room_code === code) startCountdown(m.game_id);
@@ -278,11 +282,13 @@ export default function Lobby() {
   const toggleReady = () => call(() => api.post(`/rooms/${code}/ready`, { ready: !myReady }));
   const seatedCount = room.seats.filter(Boolean).length;
   const readyCount = room.seats.filter((p) => p && room.ready[p.user_id]).length;
-  const emptyCount = 4 - seatedCount;
+  const seatCount = room.seats.length;
+  const bidding = gameTypeOf(room) === BIDDING;
+  const emptyCount = seatCount - seatedCount;
   const dealerName = room.seats[room.dealer_seat]?.username || `Seat ${room.dealer_seat + 1}`;
   const status = !full ? `Waiting for ${emptyCount} more player${emptyCount === 1 ? "" : "s"}`
     : allReady ? (isHost ? "Everyone is ready — start the game" : room.is_public ? "Everyone is ready — dealing soon" : "Everyone is ready — waiting for the host")
-      : `${readyCount}/4 players ready`;
+      : `${readyCount}/${seatCount} players ready`;
 
   return (
     <div className="space-y-6" data-testid="lobby-page">
@@ -313,6 +319,12 @@ export default function Lobby() {
             <p className="eyebrow !text-amber-200/70">{room.is_public ? "Public match lobby" : "Private room"}</p>
             <h1 className="break-words font-display text-3xl text-amber-50 sm:text-4xl">Table lobby</h1>
             <p className="mt-1 text-xs text-white/55" data-testid="lobby-status">{status}</p>
+            {bidding && (
+              <p className="mt-2 inline-flex flex-wrap items-center gap-1.5 text-[11px]" data-testid="lobby-game">
+                <span className="rounded-full border border-amber-300/40 bg-amber-300/10 px-2.5 py-1 font-bold uppercase tracking-wider text-amber-100">{gameName(BIDDING)} · 3 vs 3</span>
+                <span className="rounded-full border border-sky-300/40 bg-sky-300/10 px-2.5 py-1 font-semibold text-sky-100">Local test · no rewards</span>
+              </p>
+            )}
             {room.stake && (
               <p className="mt-2 inline-flex max-w-full items-center gap-2 rounded-2xl border border-amber-300/40 bg-amber-300/10 px-2.5 py-1.5 text-xs text-amber-100" data-testid="lobby-stake">
                 <CoinIcon size={16} className="shrink-0" />
@@ -336,7 +348,7 @@ export default function Lobby() {
           )}
         </div>
         <div className="relative mt-5 grid grid-cols-3 gap-2 sm:max-w-md">
-          {[["Seated", `${seatedCount}/4`, "text-sky-200"], ["Ready", `${readyCount}/4`, "text-emerald-300"], ["Target", room.target, "text-amber-200"]].map(([label, value, tone]) => (
+          {[["Seated", `${seatedCount}/${seatCount}`, "text-sky-200"], ["Ready", `${readyCount}/${seatCount}`, "text-emerald-300"], [bidding ? "Target Lead" : "Target", room.target, "text-amber-200"]].map(([label, value, tone]) => (
             <div key={label} className="rounded-2xl border border-white/10 bg-black/30 px-2 py-2 text-center">
               <div className={`font-mono text-xl font-bold leading-none ${tone}`}>{value}</div>
               <div className="mt-1 text-[10px] uppercase tracking-wider text-white/50">{label}</div>
@@ -348,18 +360,20 @@ export default function Lobby() {
       <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_360px]">
         <div className="min-w-0 space-y-4">
           <div className="relative rounded-3xl border border-white/10 bg-gradient-to-b from-white/[0.04] to-transparent p-3 pb-16 sm:p-6 sm:pb-6">
-            {isHost && <p className="mb-2 flex items-start gap-2 rounded-xl border border-amber-300/20 bg-amber-300/[0.06] px-3 py-2 text-xs text-amber-100/80"><ArrowLeftRight size={14} className="mt-0.5 shrink-0 text-amber-300" aria-hidden="true" />Tap two seats to swap them. Seats 1 & 3 are Team A, seats 2 & 4 are Team B — partners sit opposite.</p>}
-            <div ref={tableRef} className="relative mx-auto aspect-[4/5] w-full max-w-[480px] sm:aspect-square">
+            {isHost && <p className="mb-2 flex items-start gap-2 rounded-xl border border-amber-300/20 bg-amber-300/[0.06] px-3 py-2 text-xs text-amber-100/80"><ArrowLeftRight size={14} className="mt-0.5 shrink-0 text-amber-300" aria-hidden="true" />{bidding
+              ? "Tap two seats to swap them. Seats 1, 3 & 5 are Team A, seats 2, 4 & 6 are Team B — teammates alternate around the table."
+              : "Tap two seats to swap them. Seats 1 & 3 are Team A, seats 2 & 4 are Team B — partners sit opposite."}</p>}
+            <div ref={tableRef} className={`relative mx-auto w-full ${bidding ? "aspect-[4/5] max-w-[520px] sm:aspect-[6/5]" : "aspect-[4/5] max-w-[480px] sm:aspect-square"}`}>
               <div className="absolute inset-[17%] rounded-full bg-gradient-to-br from-[#6b3f1d] via-[#4a2a12] to-[#2a170a] p-2.5 shadow-[0_30px_60px_-20px_rgba(0,0,0,.95),inset_0_2px_0_rgba(255,255,255,.12)]">
                 <div className="felt grain flex h-full w-full items-center justify-center rounded-full border-2 border-amber-500/30 shadow-[inset_0_10px_30px_rgba(0,0,0,.55)]">
                   <div className="text-center">
-                    <div className="text-[9px] uppercase tracking-[0.2em] text-amber-100/60">First to</div>
+                    <div className="text-[9px] uppercase tracking-[0.2em] text-amber-100/60">{bidding ? "Target Lead" : "First to"}</div>
                     <div className="font-display text-4xl font-bold leading-none text-amber-300 drop-shadow-[0_2px_6px_rgba(0,0,0,.6)]" data-testid="lobby-target">{room.target}</div>
-                    <div className="text-[10px] uppercase tracking-widest text-amber-100/70">points to win</div>
+                    <div className="text-[10px] uppercase tracking-widest text-amber-100/70">{bidding ? "points ahead to win" : "points to win"}</div>
                   </div>
                 </div>
               </div>
-              {[0, 1, 2, 3].map((s) => <SeatSlot key={s} room={room} seat={s} selected={sel === s} canEdit={isHost} onClick={() => clickSeat(s)}
+              {room.seats.map((_, s) => <SeatSlot key={s} room={room} seat={s} selected={sel === s} canEdit={isHost} onClick={() => clickSeat(s)}
                 onRemoveBot={(id) => call(() => api.delete(`/rooms/${code}/bots/${id}`))}
                 isMe={room.seats[s]?.user_id === me.user_id} onToggleReady={toggleReady} />)}
               {countdown !== null && room.stake && (
@@ -377,7 +391,7 @@ export default function Lobby() {
               <div key={team} className={`rounded-2xl border bg-gradient-to-br to-transparent p-3 ${team === 0 ? "border-sky-300/25 from-sky-400/10" : "border-amber-300/25 from-amber-400/10"}`}>
                 <div className={`text-[10px] font-bold uppercase tracking-widest ${TEAM_TONE[team].text}`}>{TEAM_NAME[team]}</div>
                 <div className="mt-1.5 space-y-1">
-                  {[team, team + 2].map((s) => (
+                  {room.seats.map((_, s) => s).filter((s) => s % 2 === team).map((s) => (
                     <div key={s} className="flex items-center justify-between gap-2 text-xs">
                       <span className="truncate text-white/80">{room.seats[s]?.display_name || room.seats[s]?.username || <span className="italic text-white/35">Open seat</span>}</span>
                       <span className="shrink-0 text-white/35">Seat {s + 1}</span>
@@ -395,10 +409,13 @@ export default function Lobby() {
               {isHost ? (
                 <>
                   <div>
-                    <div className="mb-2 text-sm font-semibold text-white/85">Match target</div>
-                    <TargetPicker value={room.target} onChange={(t) => call(() => api.patch(`/rooms/${code}/settings`, { target: t }))} />
+                    <div className="mb-2 text-sm font-semibold text-white/85">{bidding ? "Target Lead" : "Match target"}</div>
+                    {bidding
+                      ? <TargetPicker key="bidding" value={room.target} onChange={(t) => call(() => api.patch(`/rooms/${code}/settings`, { target: t }))}
+                        presets={BIDDING_TARGETS.presets} min={BIDDING_TARGETS.min} max={BIDDING_TARGETS.max} />
+                      : <TargetPicker value={room.target} onChange={(t) => call(() => api.patch(`/rooms/${code}/settings`, { target: t }))} />}
                   </div>
-                  {!room.is_public && (
+                  {!room.is_public && !bidding && (
                     <div data-testid="lobby-stake-setting">
                       <div className="mb-2 flex items-center justify-between text-sm font-semibold text-white/85">
                         <span>Coin stake</span>
@@ -424,13 +441,13 @@ export default function Lobby() {
                     </div>
                   )}
                   <div>
-                    <label htmlFor="lobby-turn-duration" className="mb-2 block text-sm font-semibold text-white/85">Turn duration</label>
+                    <label htmlFor="lobby-turn-duration" className="mb-2 block text-sm font-semibold text-white/85">{bidding ? "Card timer" : "Turn duration"}</label>
                     <select id="lobby-turn-duration" data-testid="lobby-turn-duration" value={room.turn_duration || 30}
                       onChange={(event) => call(() => api.patch(`/rooms/${code}/settings`, { turn_duration: Number(event.target.value) }))}
                       className="w-full rounded-xl border border-white/10 bg-black/30 px-3 py-2.5 text-sm text-white outline-none focus:border-amber-300/60 focus:ring-2 focus:ring-amber-300/25">
                       {TURN_DURATIONS.map((seconds) => <option key={seconds} value={seconds}>{seconds} seconds</option>)}
                     </select>
-                    <p className="mt-1 text-xs text-white/45">Shared by all players when the match starts.</p>
+                    <p className="mt-1 text-xs text-white/45">{bidding ? "Each card, plus 5 extra seconds. Bids and trump choice: 15 seconds." : "Shared by all players when the match starts."}</p>
                   </div>
                   {!room.is_public && <label className="flex cursor-pointer items-start justify-between gap-3 rounded-xl border border-white/10 bg-black/20 p-3" data-testid="lobby-spectator-setting">
                     <span className="min-w-0">
@@ -441,10 +458,12 @@ export default function Lobby() {
                       onChange={(event) => call(() => api.patch(`/rooms/${code}/settings`, { spectators_enabled: event.target.checked }))}
                       className="mt-1 h-4 w-4 accent-amber-500" />
                   </label>}
-                  <div>
+                  {bidding ? (
+                    <p className="rounded-xl border border-white/10 bg-black/20 px-3 py-2 text-xs text-white/60" data-testid="bidding-dealer-note">The first dealer is chosen at random when the match starts.</p>
+                  ) : <div>
                     <div className="mb-2 text-sm font-semibold text-white/85">Dealer</div>
-                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-2">
-                      {[0, 1, 2, 3].map((s) => (
+                    <div className={`grid gap-2 ${bidding ? "grid-cols-2 sm:grid-cols-3 lg:grid-cols-2" : "grid-cols-2 sm:grid-cols-4 lg:grid-cols-2"}`}>
+                      {room.seats.map((_, s) => (
                         <button key={s} data-testid={`dealer-option-${s}`} onClick={() => call(() => api.patch(`/rooms/${code}/settings`, { dealer_seat: s }))}
                           className={`flex items-center gap-1.5 truncate rounded-xl border px-2 py-2 text-xs font-bold transition-colors ${room.dealer_seat === s ? "border-amber-300 bg-amber-300/15 text-amber-100" : "border-white/10 bg-black/20 text-white/70 hover:border-white/25"}`}>
                           <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] ${room.dealer_seat === s ? "bg-amber-300 text-slate-950" : "bg-white/10 text-white/50"}`}>{room.dealer_seat === s ? "D" : s + 1}</span>
@@ -452,7 +471,7 @@ export default function Lobby() {
                         </button>
                       ))}
                     </div>
-                  </div>
+                  </div>}
                   <button className="btn-ghost w-full" onClick={shuffleTeams} data-testid="shuffle-teams-btn"><Shuffle size={16} /> Random teams</button>
                   {!full && !room.stake && (
                     <div className="grid grid-cols-2 gap-2">
@@ -463,17 +482,19 @@ export default function Lobby() {
                       </button>
                     </div>
                   )}
-                  {room.seats.some((p) => p?.is_bot) && <p className="rounded-xl border border-white/10 bg-black/20 px-3 py-2 text-xs text-white/55" data-testid="bots-practice-note">Games with bots are practice — they don't count toward stats or the leaderboard.</p>}
+                  {bidding
+                    ? <p className="rounded-xl border border-sky-300/25 bg-sky-300/10 px-3 py-2 text-xs text-sky-100" data-testid="bidding-practice-note">Bidding is in local testing: no coins, XP, medals or statistics.</p>
+                    : room.seats.some((p) => p?.is_bot) && <p className="rounded-xl border border-white/10 bg-black/20 px-3 py-2 text-xs text-white/55" data-testid="bots-practice-note">Games with bots are practice — they don't count toward stats or the leaderboard.</p>}
                 </>
               ) : (
                 <div className="space-y-2">
-                  <InfoRow icon={Crown} label="Dealer">{dealerName}</InfoRow>
-                  <InfoRow icon={Target} label="Target">{room.target} points</InfoRow>
-                  <InfoRow icon={Timer} label="Turn duration" testid="lobby-turn-duration-readonly">{room.turn_duration || 30} seconds</InfoRow>
-                  <InfoRow icon={Coins} label="Coin stake" testid="lobby-stake-readonly">{room.stake ? `${room.stake.name} · ${formatCoins(room.stake.entry)}` : "Free table"}</InfoRow>
+                  <InfoRow icon={Crown} label="Dealer">{bidding ? "Chosen at random" : dealerName}</InfoRow>
+                  <InfoRow icon={Target} label={bidding ? "Target Lead" : "Target"}>{room.target} points{bidding ? " ahead" : ""}</InfoRow>
+                  <InfoRow icon={Timer} label={bidding ? "Card timer" : "Turn duration"} testid="lobby-turn-duration-readonly">{room.turn_duration || 30} seconds</InfoRow>
+                  <InfoRow icon={Coins} label="Coin stake" testid="lobby-stake-readonly">{room.stake ? `${room.stake.name} · ${formatCoins(room.stake.entry)}` : bidding ? "Free · no rewards" : "Free table"}</InfoRow>
                   {room.is_public && <p className="text-right text-[10px] text-white/40">Turn duration is fixed for public matches.</p>}
                   {!room.is_public && <div data-testid="lobby-spectator-status"><InfoRow icon={Eye} label="Private spectators">{room.spectators_enabled ? "By invitation" : "Disabled"}</InfoRow></div>}
-                  <p className="pt-1 text-xs text-white/50">{room.is_public ? "The game starts automatically when all four are ready. Players not ready within 60 seconds are removed." : "The host starts the game when everyone is ready."}</p>
+                  <p className="pt-1 text-xs text-white/50">{room.is_public ? `The game starts automatically when all ${seatCount === 4 ? "four" : seatCount} are ready. Players not ready within 60 seconds are removed.` : "The host starts the game when everyone is ready."}</p>
                 </div>
               )}
             </div>
@@ -482,9 +503,9 @@ export default function Lobby() {
           <Panel testid="lobby-actions" className={myReady ? "border-emerald-400/30" : ""}>
             <div className="mb-3 flex items-center justify-between text-xs">
               <span className="font-semibold text-white/70">Players ready</span>
-              <span className="font-mono text-emerald-300">{readyCount}/4</span>
+              <span className="font-mono text-emerald-300">{readyCount}/{seatCount}</span>
             </div>
-            <div className="mb-4 grid grid-cols-4 gap-1.5" aria-hidden="true">
+            <div className="mb-4 grid gap-1.5" style={{ gridTemplateColumns: `repeat(${seatCount}, minmax(0, 1fr))` }} aria-hidden="true">
               {room.seats.map((p, i) => <span key={i} className={`h-1.5 rounded-full ${p && room.ready[p.user_id] ? "bg-emerald-400" : p ? "bg-white/25" : "bg-white/10"}`} />)}
             </div>
             <div className="space-y-3">

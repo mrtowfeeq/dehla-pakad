@@ -23,6 +23,24 @@ A Bidding match is still loaded, played by its timers and bots, and settled, bec
 it. Until its rewards exist, its settlement records the match history only: no Dehla Pakad totals, XP,
 medals or coins.
 
+### Local development switch (Bidding private rooms)
+
+`BIDDING_DEV_ROOMS=true` lets Bidding be played in **private rooms without coins** on a development server,
+so its table can be tried locally before it opens to players. It never applies on the live site
+(`ENV == "live"`, a `pk_live_` Clerk key) and never opens public matchmaking, coin tables or rewards.
+Leave it unset in production. `GET /api/games` tells the client which games a player may host
+(`private_rooms`), and whether that is only the local switch (`local_development`).
+
+- Bidding rooms have six seats in two alternating teams (seats 1, 3, 5 and 2, 4, 6), a target lead (points ahead) from 30 to
+  54 points and the host's card timer; bidding and trump choice always have 15 seconds. The first dealer
+  is chosen at random (the host does not choose it).
+- A client joining by invite code lists the games it can show (`game_types`); a client without Bidding is
+  asked to refresh.
+- Spectators of a Bidding match receive only public facts: bids, contract, Hath Band, trump, the cards
+  played, card counts and scores. A hand is never sent to a spectator.
+- Voice keeps a place for each of Bidding's six players: spectators may use only the places left over
+  (`VOICE_MAX_PARTICIPANTS`, at most 8). Dehla Pakad keeps its original rule.
+
 ## Records
 
 - Rooms, games, match-history rows and settlement plans store `game_type`.

@@ -220,6 +220,96 @@ body {
     max-height: min(calc((100cqh - 2 * var(--rail-clear)) / 3), calc((100cqw - 2 * var(--rail-clear) - 32px) / 3 * 1.4));
     max-width: min(calc((100cqh - 2 * var(--rail-clear)) / 3 / 1.4), calc((100cqw - 2 * var(--rail-clear) - 32px) / 3));
 }
+/* Bidding seat ring. The players sit around the oval, never on it: the board box leaves room above it for
+   the top seat and beside it for the side seats (panel width + gap + the bid chip), and each seat is placed
+   just outside the rail: top centre, then high and low on each side (the viewer sits in the row below).
+   Phones get slim panels, short screens a short top panel, landscape phones short row panels. */
+/* The room kept around the oval: above it for the top seat, beside it for the side seats, below it a gap. */
+.bidding-ring { container-type: size; --ring-top: 96px; --ring-side: 78px; --ring-bottom: 4px; --seat-half: 44px; --oval-min: 0.72; }
+.bidding-ring.bidding-ring-top-row { --ring-top: 64px; }
+@media (min-width: 640px) {
+    .bidding-ring { --ring-top: 102px; --ring-side: 116px; --ring-bottom: 6px; --seat-half: 50px; --oval-min: 1.2; }
+    .bidding-ring.bidding-ring-top-row { --ring-top: 66px; }
+}
+.bidding-ring.bidding-ring-landscape { --ring-top: 62px; --ring-side: 146px; --ring-bottom: 2px; --seat-half: 28px; }
+/* The oval keeps its shape on every screen: its width is held between 0.72 (phones; 1.2 on wider screens)
+   and 2.1 times its height. When the room is narrower or flatter than that, the oval
+   shrinks to fit, centred, and the seats follow it. */
+.bidding-ring-board {
+    --ring-w: calc(100cqw - 2 * var(--ring-side));
+    --ring-h: calc(100cqh - var(--ring-top) - var(--ring-bottom));
+    --oval-h: min(var(--ring-h), calc(var(--ring-w) / var(--oval-min)));
+    --oval-w: min(var(--ring-w), calc(var(--oval-h) * 2.1));
+    position: absolute;
+    left: 50%;
+    top: calc(var(--ring-top) + (var(--ring-h) - var(--oval-h)) / 2);
+    width: var(--oval-w);
+    height: var(--oval-h);
+    transform: translateX(-50%);
+}
+/* The centre panels (bid, trump choice) stay inside the oval: never over the top seat or your seat. */
+.bidding-ring-overlay { padding: 4px; align-items: safe center; }
+.bidding-ring-overlay > * { max-height: 100%; overflow-y: auto; }
+.bidding-ring-seat { position: absolute; z-index: 20; }
+.bidding-ring-seat[data-ring-rel="3"] { left: 50%; top: -8px; transform: translate(-50%, -100%); }
+/* Side seats: low ones at 74% of the oval's height, but never below its bottom edge (your seat is there);
+   high ones at 26%, but always a full seat above the low ones (moving up beside the top seat if the oval
+   is short), so the two never overlap. --seat-half is half a side panel's height. */
+.bidding-ring-board {
+    --seat-low: min(max(74%, calc(50% + var(--seat-half))), calc(100% + var(--ring-bottom) - var(--seat-half)));
+    --seat-high: max(min(26%, calc(var(--seat-low) - 2 * var(--seat-half) - 4px)),
+        calc(var(--seat-half) + 2px - var(--ring-top) - (var(--ring-h) - var(--oval-h)) / 2));
+}
+.bidding-ring-seat[data-ring-rel="2"] { left: calc(100% + 6px); top: var(--seat-high); transform: translateY(-50%); }
+.bidding-ring-seat[data-ring-rel="1"] { left: calc(100% + 6px); top: var(--seat-low); transform: translateY(-50%); }
+.bidding-ring-seat[data-ring-rel="4"] { right: calc(100% + 6px); top: var(--seat-high); transform: translateY(-50%); }
+.bidding-ring-seat[data-ring-rel="5"] { right: calc(100% + 6px); top: var(--seat-low); transform: translateY(-50%); }
+/* Bidding: six trick frames in three columns (26%, 50%, 74%), each pointing at its player, inside the
+   oval rail. Same frame sizes as above, but each frame is capped to the room one of six cards has. */
+.bidding-board { container-type: size; }
+.bidding-board .bidding-trick-area :is(.trick-card-size, .trick-card-slot) {
+    max-height: min(26cqh, calc(22cqw * 1.4));
+    max-width: min(calc(26cqh / 1.4), 22cqw);
+}
+/* The suit led sits in the gap between the top and bottom frames (at least 28% of the oval's height)
+   and between the side columns, so it scales with the oval rather than the screen. */
+.bidding-board .bidding-suit-symbol { font-size: clamp(1.1rem, min(17cqh, 16cqw), 3rem); }
+/* Bidding scoreboard: each team's trick bar fills smoothly when its trick is collected; the winning team's
+   bar and count glow briefly in the team's colour (--trick-glow), a little more when it reaches its target. */
+.trick-progress-fill { transition: width 650ms cubic-bezier(.22, .8, .24, 1); }
+@keyframes trick-bar-pulse {
+    0% { box-shadow: 0 0 0 0 transparent; filter: brightness(1); }
+    35% { box-shadow: 0 0 6px 1px var(--trick-glow); filter: brightness(1.35); }
+    100% { box-shadow: 0 0 0 0 transparent; filter: brightness(1); }
+}
+@keyframes trick-bar-complete {
+    0% { box-shadow: 0 0 0 0 transparent; filter: brightness(1); }
+    30% { box-shadow: 0 0 10px 2px var(--trick-glow); filter: brightness(1.6); }
+    60% { box-shadow: 0 0 6px 1px var(--trick-glow); filter: brightness(1.25); }
+    100% { box-shadow: 0 0 3px 0 var(--trick-glow); filter: brightness(1.1); }
+}
+@keyframes trick-count-pulse {
+    0%, 100% { text-shadow: none; }
+    35% { text-shadow: 0 0 8px var(--trick-glow); }
+}
+@keyframes trick-count-complete {
+    0%, 100% { text-shadow: none; transform: scale(1); }
+    30% { text-shadow: 0 0 10px var(--trick-glow), 0 0 2px var(--trick-glow); transform: scale(1.08); }
+}
+.trick-progress-pulse { animation: trick-bar-pulse 1100ms ease-out; }
+.trick-progress-complete { animation: trick-bar-complete 1600ms ease-out forwards; }
+.trick-count-pulse { animation: trick-count-pulse 1100ms ease-out; }
+.trick-count-complete { display: inline-block; animation: trick-count-complete 1600ms ease-out; }
+@media (prefers-reduced-motion: reduce) {
+    .trick-progress-fill { transition: none; }
+    .trick-progress-pulse, .trick-progress-complete, .trick-count-pulse, .trick-count-complete { animation: none; }
+}
+/* A name too long for its box even when shortened glides slowly side to side (see FitName). */
+@keyframes name-glide { 0%, 18% { transform: translateX(0); } 82%, 100% { transform: translateX(var(--name-shift, 0)); } }
+.name-glide { animation: name-glide 4.5s ease-in-out infinite alternate; }
+.name-glide-box { -webkit-mask-image: linear-gradient(90deg, transparent, #000 4px, #000 calc(100% - 4px), transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 4px, #000 calc(100% - 4px), transparent); }
+@media (prefers-reduced-motion: reduce) { .name-glide { animation: none; } }
 @media (prefers-reduced-motion: reduce) {
     .rise, .turn-pulse, .thinking-dot, .announce-shine, .shake { animation: none !important; }
     .seat-panel, .playing-card-face, .game-hand-dock { transition-duration: 0.01ms !important; }

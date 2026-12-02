@@ -11,7 +11,7 @@ from fastapi import WebSocket
 from pymongo.errors import DuplicateKeyError
 
 from durable import durable
-from game_types import (DEFAULT_GAME_TYPE, game_type_of, implemented_types, of_game, require_playable,
+from game_types import (DEFAULT_GAME_TYPE, game_type_of, implemented_types, of_game, require_startable,
                         rules_for, runs_here)
 from engine import GameError
 from settlement import Settlements, build_settlement
@@ -476,7 +476,9 @@ class GameService:
         """stake: {"tier", "name", "entry", "payout", "ref"} when every player's entry was already taken for
         ``game_id``. Raising means the game may or may not have been stored (see void_start)."""
         game_type = game_type_of(room)
-        require_playable(game_type)  # never starts a game this release cannot run or that is switched off
+        # Never starts a game this release cannot run, that is switched off, or (a game opened only for local
+        # development) at a public or stake table.
+        require_startable(room, self.env or room.get("env"))
         rules = rules_for(game_type)
         players = []
         room_bots = room.get("bots") or {}
@@ -613,7 +615,8 @@ class GameService:
         result_summary = game.get("result_summary")
         if game.get("status") == "finished" and not result_summary:
             result_summary = match_result_summary(game)
-        return {"type": "game_state", "game_id": game["id"], "room_code": game["room_code"], "status": game["status"],
+        return {"type": "game_state", "game_id": game["id"], "game_type": game_type_of(game),
+                "room_code": game["room_code"], "status": game["status"],
                 "is_public": game.get("is_public", False), "has_bots": game.get("has_bots", False),
                 "spectators_enabled": bool(game.get("is_public") or game.get("spectators_enabled")),
                 "can_manage_spectators": bool(not game.get("is_public") and game.get("host_id") == uid),

@@ -447,7 +447,7 @@ function viewportWidth() {
 // padding on each side keeps the measured hand width clear of them, so they can never overlap.
 // Portrait phones with 7+ cards get two fanned rows (e.g. 7 + 6, see computeTwoRowHandLayout); everything
 // else keeps the single row.
-export function FanHand({ cards, legal, myTurn, onPlay, pending, onInvalid, sideStart = null, sideEnd = null, sideReserve = 0 }) {
+export function FanHand({ cards, legal, myTurn, onPlay, pending, onInvalid, sideStart = null, sideEnd = null, sideReserve = 0, markTens = true }) {
   const box = useRef(null);
   const [w, setW] = useState(null);
   const [vh, setVh] = useState(viewportHeight);
@@ -518,7 +518,7 @@ export function FanHand({ cards, legal, myTurn, onPlay, pending, onInvalid, side
                 exit={{ y: -90, opacity: 0, transition: { duration: 0.2 } }}
                 whileHover={playable ? { y: cardPose(at.L, at.j, "hover").y } : {}}
                 transition={{ type: "spring", stiffness: 260, damping: 24 }}>
-                <PlayingCard card={c} size="fluid" style={{ fontSize: at.L.fontSize }}
+                <PlayingCard card={c} size="fluid" markTens={markTens} style={{ fontSize: at.L.fontSize }}
                   className={`${isSel ? "ring-[3px] ring-amber-300 shadow-[0_0_22px_rgba(251,191,36,.6)]" : playable ? "ring-2 ring-amber-300/70" : ""} ${myTurn && !legalSet.has(c) ? "brightness-[.55]" : ""}`} />
               </motion.button>
             );

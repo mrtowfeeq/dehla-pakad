@@ -63,8 +63,19 @@ _SUITS = {"S", "H", "D", "C"}
 _RANKS = {"A", "K", "Q", "J", "10", "9", "8", "7", "6", "5", "4", "3", "2"}
 
 
+MAX_SEATS = 6  # Dehla Pakad has 4 seats, Bidding 6
+
+
 def _seat(value):
-    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 4 else None
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < MAX_SEATS else None
+
+
+def _int(value, low=0, high=999):
+    return value if isinstance(value, int) and not isinstance(value, bool) and low <= value <= high else None
+
+
+def _is_bidding(game):
+    return (game or {}).get("game_type") == "bidding"
 
 
 def _card(value):
@@ -163,9 +174,12 @@ def public_game_card(game, spectator_count=0):
         players.append({key: player.get(key) for key in (
             "username", "display_name", "avatar_color", "avatar_icon", "is_bot", "online"
         ) if player.get(key) is not None} | {"seat": seat, "team": seat % 2})
-    turn = _seat(state.get("turn"))
+    turn = _seat(state.get("bid_turn") if _is_bidding(game) and state.get("phase") == "bidding"
+                 else state.get("bidder") if _is_bidding(game) and state.get("phase") == "trump_choice"
+                 else state.get("turn"))
     return {
         "game_id": game.get("id"),
+        "game_type": "bidding" if _is_bidding(game) else "dehla_pakad",
         "status": game.get("status"),
         "started_at": game.get("created_at"),
         "round_no": state.get("round_no"),
@@ -206,7 +220,7 @@ def spectator_projection(game, spectator_count, server_time, online_by_user=None
             "is_bot": bool(player.get("is_bot")),
             "online": bool(player.get("is_bot") or online_by_user.get(player.get("user_id"), False)),
         })
-    safe_state = {
+    safe_state = _bidding_state(state, trick, last_trick, tricks) if _is_bidding(game) else {
         "phase": state.get("phase"),
         "round_no": state.get("round_no"),
         "dealer": _seat(state.get("dealer")),
@@ -237,6 +251,7 @@ def spectator_projection(game, spectator_count, server_time, online_by_user=None
     return {
         "type": "spectator_state",
         "game_id": game.get("id"),
+        "game_type": "bidding" if _is_bidding(game) else "dehla_pakad",
         "status": game.get("status"),
         "is_public": bool(game.get("is_public")),
         "created_at": game.get("created_at"),
@@ -250,4 +265,86 @@ def spectator_projection(game, spectator_count, server_time, online_by_user=None
         "spectator_count": max(0, int(spectator_count)),
         "players": players,
         "state": safe_state,
+    }
+
+
+_BIDDING_PHASES = {"bidding", "trump_choice", "playing", "round_over", "match_over"}
+
+
+def _bidding_bids(value):
+    if not isinstance(value, list):
+        return []
+    result = []
+    for row in value[:64]:
+        if isinstance(row, dict) and _seat(row.get("seat")) is not None:
+            bid = row.get("bid")
+            result.append({"seat": row["seat"], "bid": bid if bid in (6, 7, 8) else None})
+    return result
+
+
+def _bidding_result(value):
+    if not isinstance(value, dict):
+        return None
+    result = {}
+    if value.get("winner_team") in (0, 1):
+        result["winner_team"] = value["winner_team"]
+    if value.get("type") in ("normal", "hath_band"):
+        result["type"] = value["type"]
+    if isinstance(value.get("made"), bool):
+        result["made"] = value["made"]
+    for key in ("points", "bid"):
+        number = _int(value.get(key), 0, 99)
+        if number is not None:
+            result[key] = number
+    for key in ("bidder", "dealer", "next_dealer"):
+        seat = _seat(value.get(key))
+        if seat is not None:
+            result[key] = seat
+    if value.get("trump") in _SUITS:
+        result["trump"] = value["trump"]
+    tricks = value.get("tricks_won")
+    if isinstance(tricks, list) and len(tricks) == 2 and all(_int(t, 0, 8) is not None for t in tricks):
+        result["tricks_won"] = list(tricks)
+    if "round" in value and _int(value.get("round"), 1, 9999) is not None:
+        result["round"] = value["round"]
+    return result or None
+
+
+def _bidding_state(state, trick, last_trick, tricks):
+    """Bidding's public facts only: never a hand, the deck or what a seat may legally play."""
+    counts = state.get("hands")
+    hand_counts = [len(h) if isinstance(h, list) else 0 for h in counts[:MAX_SEATS]] if isinstance(counts, list) else []
+    active = [seat for seat in (state.get("active_seats") or []) if _seat(seat) is not None] if isinstance(
+        state.get("active_seats"), list) else []
+    phase = state.get("phase") if state.get("phase") in _BIDDING_PHASES else None
+    return {
+        "game_type": "bidding",
+        "phase": phase,
+        "round_no": _int(state.get("round_no"), 0, 9999),
+        "dealer": _seat(state.get("dealer")),
+        "target": _int(state.get("target"), 1, 99),
+        "scores": [_int(x, 0, 999) or 0 for x in list(state.get("scores", ()))[:2]],
+        "hand_counts": hand_counts,
+        "bids": _bidding_bids(state.get("bids")),
+        "bid_turn": _seat(state.get("bid_turn")),
+        "high_bid": _int(state.get("high_bid"), 5, 8),
+        "high_bidder": _seat(state.get("high_bidder")),
+        "bidder": _seat(state.get("bidder")),
+        "contract": _int(state.get("contract"), 5, 8),
+        "hath_band": bool(state.get("hath_band")),
+        "active_seats": active,
+        "trump": state.get("trump") if state.get("trump") in _SUITS else None,
+        "trump_caller": _seat(state.get("trump_caller")),
+        "turn": _seat(state.get("turn")),
+        "trick": trick,
+        "last_trick": last_trick,
+        "tricks": tricks,
+        "tricks_played": len(tricks),
+        "tricks_won": [_int(x, 0, 8) or 0 for x in list(state.get("tricks_won", ()))[:2]],
+        "result": _bidding_result(state.get("result")),
+        "rounds": [r for r in (_bidding_result(row) for row in (state.get("rounds") or [])[:200]) if r],
+        "winner_team": state.get("winner_team") if state.get("winner_team") in (0, 1) else None,
+        "forfeited_by": _seat(state.get("forfeited_by")),
+        "current_suit": trick[0][1][-1] if trick else None,
+        "seq": state.get("seq") if isinstance(state.get("seq"), int) else None,
     }
