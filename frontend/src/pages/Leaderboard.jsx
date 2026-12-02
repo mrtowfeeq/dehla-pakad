@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { Crown, Flame, Medal, Star, Trophy } from "lucide-react";
+import { Crown, Flame, Gavel, Medal, Star, Trophy } from "lucide-react";
 import { useApp } from "@/context/AppContext";
 import { PlayerAvatar } from "@/components/PlayerAvatar";
 import { LeagueBadge, LEAGUE_NAME, LEAGUE_ORDER, leagueLabel } from "@/components/leagues/League";
@@ -12,11 +12,18 @@ const PODIUM = {
   3: { label: "Third", ring: "from-orange-200 via-orange-400 to-orange-800", plinth: "min-h-[100px] from-orange-400/25 to-orange-800/10 border-orange-300/40", text: "text-orange-200", glow: "shadow-[0_0_30px_-12px_rgba(251,146,60,.6)]" },
 };
 
-// Two boards: match wins (the default) and lifetime medals. Every row carries both numbers.
+// The boards: Dehla Pakad wins (the default), Bidding wins (only where the server offers Bidding) and the
+// overall lifetime medals of both games. Every row carries its wins and medals.
 const BOARDS = {
   wins: { label: "Wins", Icon: Trophy, blurb: "Top 50 players by wins from completed competitive matches." },
+  bidding: { label: "Bidding", Icon: Gavel, blurb: "Top 50 Bidding players by wins from completed competitive matches; fewer matches ranks higher on equal wins." },
   medals: { label: "Medals", Icon: Medal, blurb: "Every player ranked by lifetime medals, which set their league: Bronze, Silver, Gold, Platinum, Diamond, Master and Legend, each with levels I to V." },
 };
+const BIDDING_LABELS = { wins: "Dehla Pakad", medals: "Overall medals" };
+const BIDDING_MEDAL_BLURB = "Every player ranked by lifetime medals from both games (ties: wins in both games), which set their league: Bronze to Legend, each with levels I to V.";
+
+// A Bidding board row in the shape of a Dehla Pakad row (its own wins and matches).
+const biddingRow = (r) => ({ ...r, stats: { ...r.stats, wins: r.bidding?.wins ?? 0, games_played: r.bidding?.games_played ?? 0 } });
 
 const medalsOf = (r) => Number(r.medals) || 0;
 const fmt = (n) => Number(n || 0).toLocaleString("en-IN");
@@ -48,7 +55,7 @@ function PodiumSpot({ r, me, board }) {
         {board === "medals" ? (
           <>
             <span className="mt-1 inline-flex items-center gap-1 font-mono text-sm font-bold text-white"><Medal size={12} className="text-orange-300" aria-hidden="true" />{fmt(medalsOf(r))} <span className="text-[10px] font-normal text-white/50">medals</span></span>
-            <span className="font-mono text-[11px] text-white/55">{r.stats.wins} wins · {r.win_rate}%</span>
+            <span className="font-mono text-[11px] text-white/55">{r.all_wins ?? r.stats.wins} wins · {r.win_rate}%</span>
           </>
         ) : (
           <>
@@ -93,10 +100,10 @@ function RankRow({ r, me, board }) {
         <div className="flex justify-between text-[10px] text-white/50"><span>{r.stats.games_played} games</span><span className="font-mono text-white/80">{r.win_rate}%</span></div>
         <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-white/10"><div className="h-full rounded-full bg-gradient-to-r from-emerald-300 to-emerald-500" style={{ width: `${Math.min(100, r.win_rate)}%` }} /></div>
       </div>
-      <div className="hidden shrink-0 gap-3 md:flex">
+      {board === "wins" && <div className="hidden shrink-0 gap-3 md:flex">
         <span className="inline-flex items-center gap-1 text-xs text-amber-200" title="Koth wins"><Crown size={12} aria-hidden="true" />{r.stats.koth_wins}</span>
         <span className="inline-flex items-center gap-1 text-xs text-rose-200" title="13 Mann wins"><Flame size={12} aria-hidden="true" />{r.stats.grand_slam_wins}</span>
-      </div>
+      </div>}
     </div>
   );
 }
@@ -171,7 +178,7 @@ function MedalBoard({ api, meId }) {
                     </Link>
                     <div className="w-16 shrink-0 text-right">
                       <div className="font-mono text-base font-bold text-orange-200" data-testid={`leaderboard-medals-${r.rank}`}>{Number(r.medals || 0).toLocaleString("en-IN")}</div>
-                      <div className="text-[10px] text-white/45">{r.stats?.wins ?? 0} wins</div>
+                      <div className="text-[10px] text-white/45">{r.all_wins ?? r.stats?.wins ?? 0} wins</div>
                     </div>
                   </li>
                 );
@@ -191,23 +198,40 @@ function MedalBoard({ api, meId }) {
 export default function Leaderboard() {
   const { api, me } = useApp();
   // ?board=medals (from the dashboard and the header) opens the medal board.
-  const [board, setBoard] = useState(() => (new URLSearchParams(window.location.search).get("board") === "medals" ? "medals" : "wins"));
+  const [board, setBoard] = useState(() => {
+    const asked = new URLSearchParams(window.location.search).get("board");
+    return asked === "medals" || asked === "bidding" ? asked : "wins";
+  });
+  // Bidding's board only where the server offers Bidding to this player (a local development server today).
+  const [biddingShown, setBiddingShown] = useState(false);
+  useEffect(() => {
+    let live = true;
+    Promise.resolve().then(() => api.get("/games")).then((r) => {
+      const g = Array.isArray(r?.data) ? r.data.find((x) => x.game_type === "bidding") : null;
+      if (live) setBiddingShown(!!(g && (g.private_rooms || g.matchmaking)));
+    }).catch(() => {});
+    return () => { live = false; };
+  }, [api]);
+  const shownBoard = board === "bidding" && !biddingShown ? "wins" : board;
   const [rows, setRows] = useState(null);
   useEffect(() => {
-    if (board !== "wins") return undefined;
+    if (shownBoard === "medals") return undefined;
     let live = true;
     setRows(null);
-    api.get("/leaderboard").then((r) => live && setRows(r.data)).catch(() => live && setRows([]));
+    const req = shownBoard === "bidding" ? api.get("/leaderboard", { params: { by: "bidding" } }) : api.get("/leaderboard");
+    Promise.resolve(req).then((r) => live && setRows(shownBoard === "bidding" ? (r?.data || []).map(biddingRow) : r?.data))
+      .catch(() => live && setRows([]));
     return () => { live = false; };
-  }, [api, board]);
-  const list = rows || [];
+  }, [api, shownBoard]);
+  const list = Array.isArray(rows) ? rows : [];
   const podium = list.filter((r) => r.rank <= 3);
   const rest = list.filter((r) => r.rank > 3);
   const mine = list.find((r) => r.user_id === me.user_id);
   // Podium order: 2nd, 1st, 3rd.
   const ordered = [2, 1, 3].map((rank) => podium.find((r) => r.rank === rank)).filter(Boolean);
-  const info = BOARDS[board];
-  const wins = board === "wins";
+  const info = shownBoard === "medals" && biddingShown ? { ...BOARDS.medals, blurb: BIDDING_MEDAL_BLURB } : BOARDS[shownBoard];
+  const wins = shownBoard !== "medals";
+  const tabs = Object.entries(BOARDS).filter(([id]) => id !== "bidding" || biddingShown);
 
   return (
     <div className="space-y-6" data-testid="leaderboard-page">
@@ -229,17 +253,17 @@ export default function Leaderboard() {
         </div>
 
         <div className="relative mt-5 inline-flex rounded-full border border-white/10 bg-black/30 p-1" role="tablist" aria-label="Rank players by">
-          {Object.entries(BOARDS).map(([id, b]) => (
-            <button key={id} type="button" role="tab" aria-selected={board === id} onClick={() => setBoard(id)} data-testid={`leaderboard-tab-${id}`}
-              className={`inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-bold transition-colors ${board === id ? "bg-gradient-to-r from-amber-200 to-amber-400 text-slate-950 shadow" : "text-white/65 hover:text-white"}`}>
-              <b.Icon size={13} aria-hidden="true" />{b.label}
+          {tabs.map(([id, b]) => (
+            <button key={id} type="button" role="tab" aria-selected={shownBoard === id} onClick={() => setBoard(id)} data-testid={`leaderboard-tab-${id}`}
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold transition-colors sm:px-4 ${shownBoard === id ? "bg-gradient-to-r from-amber-200 to-amber-400 text-slate-950 shadow" : "text-white/65 hover:text-white"}`}>
+              <b.Icon size={13} aria-hidden="true" />{(biddingShown && BIDDING_LABELS[id]) || b.label}
             </button>
           ))}
         </div>
 
         {wins && ordered.length > 0 && (
           <div className="relative mx-auto mt-8 flex max-w-xl items-end gap-2 sm:gap-4" data-testid="leaderboard-podium">
-            {ordered.map((r) => <PodiumSpot key={r.user_id} r={r} me={me.user_id} board="wins" />)}
+            {ordered.map((r) => <PodiumSpot key={r.user_id} r={r} me={me.user_id} board={shownBoard} />)}
           </div>
         )}
       </section>
@@ -256,10 +280,10 @@ export default function Leaderboard() {
             <section aria-label="Ranks 4 and below">
               <div className="mb-2 flex items-center justify-between px-1 text-[10px] uppercase tracking-wider text-white/45">
                 <span>Player</span>
-                <span className="hidden sm:inline">Wins · Medals · Win rate · Koth · 13 Mann</span>
+                <span className="hidden sm:inline">{shownBoard === "bidding" ? "Wins · Medals · Win rate" : "Wins · Medals · Win rate · Koth · 13 Mann"}</span>
                 <span className="sm:hidden">Wins · Medals</span>
               </div>
-              <div className="space-y-2">{rest.map((r) => <RankRow key={r.user_id} r={r} me={me.user_id} board="wins" />)}</div>
+              <div className="space-y-2">{rest.map((r) => <RankRow key={r.user_id} r={r} me={me.user_id} board={shownBoard} />)}</div>
             </section>
           )}
     </div>

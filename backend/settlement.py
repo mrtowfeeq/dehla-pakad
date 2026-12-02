@@ -38,8 +38,8 @@ from durable import durable
 from game_types import DEFAULT_GAME_TYPE, definition, game_type_of, implemented_types
 from env_scope import scoped_query
 from medals import match_is_eligible, match_medal_summary
-from progression import history_metrics, late_streaks, match_profile_update
-from wallet import tier_view
+from progression import bidding_profile_update, history_metrics, late_streaks, match_profile_update
+from wallet import forfeit_amounts, tier_view
 
 log = logging.getLogger("dehla.settlement")
 
@@ -69,43 +69,98 @@ def iso(timestamp):
     return datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
 
 
-def stake_terms(stake):
+def stake_terms(stake, game_type=None):
     """The stake's saved amounts. Only stakes saved without them (older versions) use the current table."""
     if not stake:
         return None
-    table = tier_view(stake.get("tier")) or {}
+    table = tier_view(stake.get("tier"), game_type) or {}
     return {"tier": stake.get("tier"), "ref": stake.get("ref"),
             "entry": stake.get("entry", table.get("entry")), "payout": stake.get("payout", table.get("payout"))}
+
+
+def competitive(game):
+    """A match whose results count: every seat taken by a person and no bot anywhere. A Bidding match with any
+    bot is a practice match: no coins, XP, medals, stats, streaks, achievements or rankings."""
+    gdef = definition(game_type_of(game))
+    players = game.get("players") or []
+    return bool(gdef and not game.get("has_bots") and len(players) == gdef.seats
+                and not any(p.get("is_bot") for p in players))
+
+
+def forfeiting_team(game):
+    """The team that forfeited a finished match (the team of seat ``state.forfeited_by``), or None."""
+    state = game.get("state") or {}
+    seat = state.get("forfeited_by")
+    if seat is None or state.get("winner_team") not in (0, 1):
+        return None
+    return next((p.get("team") for p in game.get("players") or [] if p.get("seat") == seat), None)
+
+
+def forfeit_shares(game, outcome):
+    """True when this finished match was forfeited and its game settles a forfeit per player."""
+    gdef = definition(game_type_of(game))
+    return bool(outcome == "winner" and gdef and gdef.forfeit_shares_entry and forfeiting_team(game) is not None)
+
+
+def coin_summary(game_type, terms, players, outcome):
+    """What the plan does with the coins, written out: players, entry, pot, what is paid and what the table
+    keeps. Checked again before anything is paid (``Settlements._coins``)."""
+    if not terms:
+        return None
+    seats = (definition(game_type) or definition(DEFAULT_GAME_TYPE)).seats
+    entry = terms.get("entry")
+    pot = seats * entry if isinstance(entry, int) and not isinstance(entry, bool) else None
+    paid = sum(p["coin_amount"] for p in players if p["coin_action"])
+    # A start that was given up returns exactly what was taken, so the table keeps nothing.
+    return {"participants": seats, "entry": entry, "pot": pot, "paid_out": paid,
+            "table_keeps": None if pot is None or outcome == "start_refund" else pot - paid}
 
 
 def build_settlement(game, outcome, now, *, exited_by=None, hold_coins=False):
     """The immutable plan stored together with the final state.
 
     outcome: "winner" or "draw_refund" (finished), "exit_refund" (a player exited) or "start_refund" (the
-    match never started). hold_coins: coins need a person's decision (older matches without proof)."""
-    terms = stake_terms(game.get("stake"))
+    match never started). hold_coins: coins need a person's decision (older matches without proof).
+
+    A forfeited Bidding match (outcome "winner" with ``state.forfeited_by``) is paid per player: the exiting
+    player nothing, their teammates their entry, each winner their entry plus an equal share of the exiting
+    player's, rounded down, with no table fee (docs/bidding-rules.md, section 10)."""
+    game_type = game_type_of(game)
+    terms = stake_terms(game.get("stake"), game_type)
     winner_team = (game.get("state") or {}).get("winner_team") if outcome == "winner" else None
+    shared = forfeit_shares(game, outcome)
+    exiting_seat = (game.get("state") or {}).get("forfeited_by") if shared else None
     players = []
     for p in game.get("players") or []:
         human = not p.get("is_bot")
-        action = None
+        action, amount = None, 0
         if terms and human:
-            if outcome == "winner":
-                action = "win" if p.get("team") == winner_team else None  # losers paid when the match started
-            elif outcome == "exit_refund":
-                action = "refund" if p["user_id"] != exited_by else None
+            if shared:
+                win, refund, _ = forfeit_amounts(terms["entry"], game_type)
+                if p.get("team") == winner_team:
+                    action, amount = "win", win
+                elif p.get("seat") != exiting_seat:
+                    action, amount = "refund", refund
             else:
-                action = "refund"
-        amount = terms["payout" if action == "win" else "entry"] if action else 0
+                if outcome == "winner":
+                    action = "win" if p.get("team") == winner_team else None  # losers paid when the match started
+                elif outcome == "exit_refund":
+                    action = "refund" if p["user_id"] != exited_by else None
+                else:
+                    action = "refund"
+                amount = terms["payout" if action == "win" else "entry"] if action else 0
         players.append({"user_id": p["user_id"], "team": p.get("team"), "is_human": human,
                         "coin_action": action, "coin_amount": amount})
     finished = outcome in ("winner", "draw_refund")
     return {
-        "version": VERSION, "plan_id": str(uuid.uuid4()), "game_type": game_type_of(game),
-        "outcome": outcome, "winner_team": winner_team,
-        "stake": terms, "players": players, "history": finished,
-        # Totals, XP, streaks and achievements: Dehla Pakad's only until another game's rewards exist.
-        "profiles": finished and not game.get("has_bots") and game_type_of(game) == DEFAULT_GAME_TYPE,
+        "version": VERSION, "plan_id": str(uuid.uuid4()), "game_type": game_type,
+        "outcome": outcome, "winner_team": winner_team, "forfeit": shared,
+        "stake": terms, "coins": coin_summary(game_type, terms, players, outcome),
+        "players": players, "history": finished,
+        # Totals, XP, streaks and achievements: only matches without bots whose seats are all taken by people.
+        "profiles": finished and competitive(game),
+        # A Bidding match with a bot: shown in history as a practice match.
+        "practice": game_type != DEFAULT_GAME_TYPE and bool(game.get("has_bots")),
         "hold_coins": bool(hold_coins), "status": "pending", "steps": {}, "review": [], "attempts": 0,
         "next_attempt_at": 0.0, "lease_owner": None, "lease_until": 0.0, "last_error": None,
         "created_at": iso(now), "completed_at": None, "completed_ts": None,
@@ -133,6 +188,15 @@ def history_row(game, env):
     }
     if game.get("stake"):
         row["stake"] = game["stake"]
+    if row["game_type"] != DEFAULT_GAME_TYPE:
+        # Another game's row says how it counts: competitive (all seats people) or a practice match (a bot),
+        # and, at a coin table, what each player received.
+        row["competitive"] = bool(plan["profiles"])
+        row["practice"] = bool(plan.get("practice"))
+        row["forfeit"] = bool(plan.get("forfeit"))
+        if plan.get("coins"):
+            row["coins"] = {**plan["coins"], "players": {
+                p["user_id"]: p["coin_amount"] if p["coin_action"] else 0 for p in plan["players"] if p["is_human"]}}
     return row
 
 
@@ -266,6 +330,8 @@ class Settlements:
         if (len([p for p in acting if p["coin_action"] == "win"]) not in (0, game_def.winners)
                 or len(plan["players"]) != game_def.seats):
             raise NeedsReview("invalid_players")
+        if not self._amounts_consistent(plan, game_def, entry, payout):
+            raise NeedsReview("invalid_amounts")
         problems = set()
         for p in plan["players"]:
             evidence = await self.wallet.stake_evidence(p["user_id"], terms["ref"], game["id"])
@@ -279,6 +345,28 @@ class Settlements:
             await self._pay(game["id"], terms, p, problems)
         if problems:
             raise NeedsReview(*problems)
+
+    @staticmethod
+    def _amounts_consistent(plan, game_def, entry, payout):
+        """Every planned amount is the one its outcome allows, and together they never exceed the pot."""
+        acting = [p for p in plan["players"] if p["coin_action"]]
+        if any(not isinstance(p["coin_amount"], int) or isinstance(p["coin_amount"], bool) or p["coin_amount"] < 0
+               for p in acting):
+            return False
+        paid = sum(p["coin_amount"] for p in acting)
+        if paid > game_def.seats * entry:
+            return False  # never more than the six (or four) entries
+        if plan.get("forfeit"):
+            if not game_def.forfeit_shares_entry or plan["outcome"] != "winner":
+                return False
+            win, refund, _ = forfeit_amounts(entry, plan["game_type"])
+            wins = [p for p in acting if p["coin_action"] == "win"]
+            refunds = [p for p in acting if p["coin_action"] == "refund"]
+            unpaid = [p for p in plan["players"] if not p["coin_action"]]
+            return (len(wins) == game_def.winners and all(p["coin_amount"] == win for p in wins)
+                    and len(refunds) == game_def.winners - 1 and all(p["coin_amount"] == refund for p in refunds)
+                    and len(unpaid) == 1 and all(p["team"] != plan["winner_team"] for p in refunds + unpaid))
+        return all(p["coin_amount"] == (payout if p["coin_action"] == "win" else entry) for p in acting)
 
     async def _pay(self, gid, terms, p, problems):
         result = await self.wallet.settle(p["user_id"], p["coin_action"], p["coin_amount"], terms["ref"], gid)
@@ -355,17 +443,22 @@ class Settlements:
         if not plan["profiles"]:
             return
         # Only for the first attempts: an earlier match that cannot be settled must not hold up later ones for
-        # good. (late_streaks then puts it in its place, but a best streak is never lowered.)
+        # good. (late_streaks then puts it in its place, but a best streak is never lowered.) Streaks are kept
+        # per game, so only an earlier match of the same game waits.
+        game_type = game_type_of(plan)
+        same_game = ({"settlement.game_type": {"$in": [None, DEFAULT_GAME_TYPE]}} if game_type == DEFAULT_GAME_TYPE
+                     else {"settlement.game_type": game_type})
         if plan["attempts"] <= len(RETRY_SECONDS) and await self._collection("games").find_one(self._scope({
-                "settlement.status": "pending", "settlement.profiles": True,
+                "settlement.status": "pending", "settlement.profiles": True, **same_game,
                 "finished_at": {"$lt": game["finished_at"]},
                 "players.user_id": {"$in": [p["user_id"] for p in plan["players"]]}}), {"_id": 0, "id": 1}):
             raise EarlierMatchPending
+        update_profile = self._profile if game_type == DEFAULT_GAME_TYPE else self._bidding_profile
         missing = False
         for p in plan["players"]:
             if not p["is_human"]:
                 continue
-            missing = not await self._profile(game, p) or missing
+            missing = not await update_profile(game, p) or missing
             await self._collection("matches").update_one(
                 self._scope({"game_id": game["id"]}), {"$pull": {"profile_pending": p["user_id"]}})
         if missing:
@@ -404,6 +497,43 @@ class Settlements:
             result = await users.update_one(self._scope(guard), {
                 "$inc": {**increments, "profile_rev": 1},
                 "$set": {**done, "progression": update["progression"], "achievement_unlocks": update["achievement_unlocks"]}})
+            if result.matched_count:
+                if update["level_after"] > update["level_before"]:
+                    await self.games.hub.send(uid, {"type": "level_up", "level": update["level_after"]})
+                return True
+            # The profile changed meanwhile: read it again.
+        raise RuntimeError("profile kept changing")
+
+    async def _bidding_profile(self, game, p):
+        """Add a competitive Bidding match to one player, in one update: the shared XP, and Bidding's own
+        statistics, streaks and achievements. False when the player does not exist."""
+        gid, uid, env = game["id"], p["user_id"], self.games.env
+        receipt, users = f"settlement_receipts.{gid}", self._collection("users")
+        finished_at = game["result_summary"]["finished_at"]
+        for _ in range(CAS_ATTEMPTS):
+            user = await users.find_one(self._scope({"user_id": uid}), {
+                "_id": 0, "stats": 1, "progression.xp": 1, "game_stats.bidding": 1, "profile_rev": 1,
+                "settlement_receipts": 1})
+            if user is None:
+                return False
+            receipts = user.get("settlement_receipts") or {}
+            if (receipts.get(gid) or {}).get("profile"):
+                return True
+            own = ((user.get("game_stats") or {}).get("bidding") or {}).get("progression") or {}
+            late = None
+            last = (str(own.get("last_completed_match_at") or ""), str(own.get("last_completed_match_id") or ""))
+            if (str(finished_at or ""), gid) < last:
+                late = await late_streaks(self.db, uid, gid, receipts, env=env, game_type=game_type_of(game))
+            update = bidding_profile_update(
+                user, game_id=gid, team=p["team"], winner_team=game["state"]["winner_team"],
+                forfeit=bool(game["settlement"].get("forfeit") or forfeiting_team(game) is not None),
+                finished_at=finished_at, late=late)
+            guard = {"user_id": uid, f"{receipt}.profile": {"$exists": False}, "profile_rev": user.get("profile_rev")}
+            result = await users.update_one(self._scope(guard), {
+                "$inc": {"profile_rev": 1},
+                "$set": {"progression.xp": update["xp"], "game_stats.bidding": update["game_stats"],
+                         f"{receipt}.profile": True, f"{receipt}.xp": update["xp_gained"],
+                         f"{receipt}.at": self.games.clock()}})
             if result.matched_count:
                 if update["level_after"] > update["level_before"]:
                     await self.games.hub.send(uid, {"type": "level_up", "level": update["level_after"]})

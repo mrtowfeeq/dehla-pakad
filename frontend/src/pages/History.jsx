@@ -5,6 +5,8 @@ import { useApp } from "@/context/AppContext";
 import { TEAM_NAME, VICTORY_LABEL } from "@/lib/api";
 import { PlayerAvatar } from "@/components/PlayerAvatar";
 import { medalSummary, netChange, signed } from "@/components/medals/medalText";
+import { CoinIcon, formatCoins } from "@/components/coins/Coins";
+import { BIDDING, gameName, gameTypeOf } from "@/lib/games";
 
 const TYPE_STYLE = {
   normal: { Icon: Sparkles, chip: "border-emerald-300/30 bg-emerald-300/10 text-emerald-200" },
@@ -12,14 +14,17 @@ const TYPE_STYLE = {
   grand_slam: { Icon: Flame, chip: "border-rose-300/40 bg-rose-300/15 text-rose-200" },
 };
 
-function TypeChip({ type, points }) {
+function TypeChip({ type, points, label = null }) {
   const { Icon, chip } = TYPE_STYLE[type] || TYPE_STYLE.normal;
   return (
     <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${chip}`}>
-      <Icon size={11} aria-hidden="true" />{VICTORY_LABEL[type] || type}{points ? ` +${points}` : ""}
+      <Icon size={11} aria-hidden="true" />{label || VICTORY_LABEL[type] || type}{points ? ` +${points}` : ""}
     </span>
   );
 }
+
+// A Bidding round's label: its contract (or Hath Band) and whether it was made.
+const biddingRoundLabel = (r) => `${r.type === "hath_band" ? "Hath Band" : `Bid ${r.bid}`}${r.made === false ? " failed" : ""}`;
 
 export function formatDuration(seconds) {
   if (!Number.isFinite(seconds) || seconds <= 0) return null;
@@ -68,6 +73,10 @@ export function MatchRow({ m, meId }) {
   const medalTotal = (uid) => Number(medals?.totals?.[uid]) || 0;
   const roundMedals = (round, uid) => medals?.rounds?.find((x) => x.round === round)?.players?.find((p) => p.user_id === uid);
   const roundType = (round) => medals?.rounds?.find((x) => x.round === round)?.type;
+  const bidding = gameTypeOf(m) === BIDDING;
+  const practice = bidding ? !!(m.practice ?? m.has_bots) : m.has_bots;
+  // Coins at a Bidding coin table: what you received less your entry.
+  const myCoins = bidding && m.coins && mine && m.coins.players?.[mine.user_id] !== undefined ? (m.coins.players[mine.user_id] || 0) - (m.coins.entry || 0) : null;
   return (
     <div className={`overflow-hidden rounded-2xl border bg-gradient-to-r to-transparent transition-colors hover:border-white/25 ${o.border} ${o.tint}`} data-testid={`match-row-${m.id}`} data-outcome={key}>
       <button className="flex w-full items-stretch text-left" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
@@ -92,18 +101,27 @@ export function MatchRow({ m, meId }) {
 
           <div className="min-w-[160px] flex-1">
             <div className="flex flex-wrap items-center gap-1.5">
+              {bidding && <span className="rounded-full border border-amber-300/40 bg-amber-300/10 px-2 py-0.5 text-[11px] font-bold text-amber-100" data-testid="match-game">{gameName(BIDDING)}</span>}
               {forfeit ? <span className="inline-flex items-center gap-1 rounded-full border border-rose-300/30 bg-rose-300/10 px-2 py-0.5 text-[11px] font-semibold text-rose-200"><Flag size={11} aria-hidden="true" />Forfeit</span>
-                : finalRound ? <TypeChip type={finalRound.type} points={finalRound.points} /> : null}
+                : finalRound ? <TypeChip type={bidding ? "normal" : finalRound.type} points={finalRound.points} label={bidding ? biddingRoundLabel(finalRound) : null} /> : null}
+              {myCoins !== null && (
+                <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${myCoins < 0 ? "border-rose-300/35 bg-rose-300/10 text-rose-200" : "border-emerald-300/35 bg-emerald-300/10 text-emerald-200"}`}
+                  data-testid="match-coins" title="Coins received less your entry">
+                  <CoinIcon size={11} />{myCoins > 0 ? "+" : myCoins < 0 ? "−" : ""}{formatCoins(Math.abs(myCoins))}
+                </span>
+              )}
               {medals && mine && (
                 <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${medalTotal(mine.user_id) < 0 ? "border-rose-300/35 bg-rose-300/10 text-rose-200" : "border-orange-300/35 bg-orange-300/10 text-orange-200"}`}
                   data-testid="match-medals" title="Your net medal change in this match">
                   <Medal size={11} aria-hidden="true" />{signed(medalTotal(mine.user_id))} medal{Math.abs(medalTotal(mine.user_id)) === 1 ? "" : "s"}
                 </span>
               )}
-              {m.has_bots && <span className="inline-flex items-center gap-1 rounded-full border border-white/15 px-2 py-0.5 text-[11px] text-white/65"><Bot size={11} aria-hidden="true" />Practice</span>}
+              {practice && <span className="inline-flex items-center gap-1 rounded-full border border-white/15 px-2 py-0.5 text-[11px] text-white/65" data-testid="match-practice"><Bot size={11} aria-hidden="true" />Practice</span>}
             </div>
             <div className="mt-1 text-xs text-muted-foreground" data-testid="match-meta">
-              {m.is_public ? "Public" : "Private"} · to {m.target} · {rounds.length} round{rounds.length === 1 ? "" : "s"}{forfeit ? " · Forfeit" : ""}{m.has_bots ? " · Practice vs bots" : ""}
+              {bidding
+                ? <>{m.is_public ? "Public" : "Private"} · lead {m.target}{m.stake?.name ? ` · ${m.stake.name}` : ""} · {rounds.length} round{rounds.length === 1 ? "" : "s"}{forfeit ? " · Forfeit" : ""}{practice ? " · Practice, no rewards" : ""}</>
+                : <>{m.is_public ? "Public" : "Private"} · to {m.target} · {rounds.length} round{rounds.length === 1 ? "" : "s"}{forfeit ? " · Forfeit" : ""}{m.has_bots ? " · Practice vs bots" : ""}</>}
             </div>
           </div>
 
@@ -147,7 +165,7 @@ export function MatchRow({ m, meId }) {
                     <span className="font-mono text-white/45">R{r.round}</span>
                     <span className={`h-2 w-2 rounded-full ${r.winner_team === 0 ? "bg-sky-300" : "bg-amber-300"}`} aria-hidden="true" />
                     <span className="font-semibold">{TEAM_NAME[r.winner_team]}</span>
-                    <TypeChip type={r.type} points={r.points} />
+                    <TypeChip type={bidding ? "normal" : r.type} points={r.points} label={bidding ? biddingRoundLabel(r) : null} />
                   </span>
                   <span className="inline-flex items-center gap-3">
                     {mineRound && (
@@ -160,7 +178,7 @@ export function MatchRow({ m, meId }) {
                   </span>
                   {mineRound && (
                     <span className="basis-full text-[11px] text-white/50" data-testid={`round-medals-detail-${r.round}`}>
-                      {mineRound.won === false ? "Your team lost: " : "You earned: "}{medalSummary(mineRound, roundType(r.round) || r.type)}
+                      {bidding ? `${mineRound.won === false ? "Your team lost the round" : "Your team won the round"} (bid ${r.bid})` : <>{mineRound.won === false ? "Your team lost: " : "You earned: "}{medalSummary(mineRound, roundType(r.round) || r.type)}</>}
                       {" "}→ <b className="font-mono text-white/80">{signed(netChange(mineRound))}</b>
                       {mineRound.balance_after !== null && mineRound.balance_after !== undefined && <> · balance <b className="font-mono text-orange-200/90">{Number(mineRound.balance_after).toLocaleString("en-IN")}</b></>}
                     </span>
@@ -185,9 +203,13 @@ export default function History() {
   const { api, me } = useApp();
   const [matches, setMatches] = useState(null);
   const [filter, setFilter] = useState("all");
+  const [game, setGame] = useState("all");
   useEffect(() => { api.get("/matches").then((r) => setMatches(r.data)).catch(() => setMatches([])); }, [api]);
 
-  const shown = useMemo(() => (matches || []).filter((m) => filter === "all" || (filter === "practice" ? m.has_bots : !m.has_bots)), [matches, filter]);
+  const hasBidding = useMemo(() => (matches || []).some((m) => gameTypeOf(m) === BIDDING), [matches]);
+  const shown = useMemo(() => (matches || [])
+    .filter((m) => game === "all" || gameTypeOf(m) === game)
+    .filter((m) => filter === "all" || (filter === "practice" ? m.has_bots : !m.has_bots)), [matches, filter, game]);
   const summary = useMemo(() => {
     const decided = shown.filter((m) => m.winner_team === 0 || m.winner_team === 1);
     const won = decided.filter((m) => outcomeFor(m, me.user_id).key === "won").length;
@@ -222,6 +244,16 @@ export default function History() {
             ))}
           </div>
         </div>
+        {hasBidding && (
+          <div className="relative mt-5 mr-2 inline-flex rounded-xl border border-white/10 bg-black/30 p-1" role="tablist" aria-label="Filter by game" data-testid="history-game-filter">
+            {[["all", "All games"], ["dehla_pakad", gameName("dehla_pakad")], [BIDDING, gameName(BIDDING)]].map(([value, label]) => (
+              <button key={value} role="tab" aria-selected={game === value} onClick={() => setGame(value)} data-testid={`history-game-${value}`}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${game === value ? "bg-amber-300 text-slate-950" : "text-white/65 hover:text-white"}`}>
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
         <div className="relative mt-5 inline-flex rounded-xl border border-white/10 bg-black/30 p-1" role="tablist" aria-label="Filter matches">
           {FILTERS.map(([value, label]) => (
             <button key={value} role="tab" aria-selected={filter === value} onClick={() => setFilter(value)} data-testid={`history-filter-${value}`}

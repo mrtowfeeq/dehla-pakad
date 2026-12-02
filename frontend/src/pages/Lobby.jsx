@@ -30,7 +30,7 @@ function SeatSlot({ room, seat, selected, onClick, canEdit, onRemoveBot, isMe, o
   const tone = TEAM_TONE[team];
   const ready = p && room.ready[p.user_id];
   return (
-    <div className={`absolute ${seatPositions(room.seats.length)[seat]} w-[6.25rem] transition-transform sm:w-36 ${selected ? "z-20 scale-105" : canEdit ? "hover:scale-105" : ""}`}>
+    <div className={`absolute ${seatPositions(room.seats.length)[seat]} ${room.seats.length === 6 ? "w-[5.25rem]" : "w-[6.25rem]"} transition-transform sm:w-36 ${selected ? "z-20 scale-105" : canEdit ? "hover:scale-105" : ""}`}>
       <button type="button" onClick={onClick} disabled={!canEdit} data-testid={`lobby-seat-${seat}`}
         aria-label={`${canEdit ? "Select" : "View"} ${p?.username || `seat ${seat + 1}`}`}
         className={`absolute inset-0 overflow-hidden rounded-2xl border-2 bg-gradient-to-b from-[#16213a]/95 to-[#0b1222]/95 shadow-[0_14px_30px_-14px_rgba(0,0,0,.95)] backdrop-blur ${selected ? "border-amber-300 shadow-[0_0_0_3px_rgba(251,191,36,.25),0_14px_30px_-14px_rgba(0,0,0,.95)]" : ready ? "border-emerald-400/60" : p ? tone.border : "border-dashed border-white/20"} ${canEdit ? "cursor-pointer" : "cursor-default"}`}>
@@ -249,10 +249,22 @@ export default function Lobby() {
   // Stake tables the host can pick for a private room (with level locks), from the wallet.
   const [tiers, setTiers] = useState([]);
   const hostsPrivate = !!room && !room.is_public && room.host_id === me.user_id;
+  const roomGame = room ? gameTypeOf(room) : null;
+  // Another game's coin tables are offered only where the server opens them (GET /games: stakes).
+  const [gameStakes, setGameStakes] = useState(false);
   useEffect(() => {
     if (!hostsPrivate) return;
-    api.get("/wallet").then((r) => setTiers(Array.isArray(r.data?.tiers) ? r.data.tiers : [])).catch(() => {});
-  }, [api, hostsPrivate]);
+    if (roomGame !== BIDDING) {
+      api.get("/wallet").then((r) => setTiers(Array.isArray(r.data?.tiers) ? r.data.tiers : [])).catch(() => {});
+      return;
+    }
+    Promise.resolve().then(() => api.get("/games")).then((r) => {
+      const open = !!(Array.isArray(r?.data) && r.data.find((g) => g.game_type === BIDDING)?.stakes);
+      setGameStakes(open);
+      if (open) return api.get("/wallet", { params: { game_type: BIDDING } }).then((w) => setTiers(Array.isArray(w.data?.tiers) ? w.data.tiers : []));
+      return null;
+    }).catch(() => {});
+  }, [api, hostsPrivate, roomGame]);
 
   if (!room) return <div className="text-muted-foreground" data-testid="lobby-loading">Loading lobby…</div>;
   const isHost = !room.is_public && room.host_id === me.user_id;
@@ -284,6 +296,7 @@ export default function Lobby() {
   const readyCount = room.seats.filter((p) => p && room.ready[p.user_id]).length;
   const seatCount = room.seats.length;
   const bidding = gameTypeOf(room) === BIDDING;
+  const hasBots = room.seats.some((p) => p?.is_bot);
   const emptyCount = seatCount - seatedCount;
   const dealerName = room.seats[room.dealer_seat]?.username || `Seat ${room.dealer_seat + 1}`;
   const status = !full ? `Waiting for ${emptyCount} more player${emptyCount === 1 ? "" : "s"}`
@@ -322,7 +335,9 @@ export default function Lobby() {
             {bidding && (
               <p className="mt-2 inline-flex flex-wrap items-center gap-1.5 text-[11px]" data-testid="lobby-game">
                 <span className="rounded-full border border-amber-300/40 bg-amber-300/10 px-2.5 py-1 font-bold uppercase tracking-wider text-amber-100">{gameName(BIDDING)} · 3 vs 3</span>
-                <span className="rounded-full border border-sky-300/40 bg-sky-300/10 px-2.5 py-1 font-semibold text-sky-100">Local test · no rewards</span>
+                <span className="rounded-full border border-sky-300/40 bg-sky-300/10 px-2.5 py-1 font-semibold text-sky-100" data-testid="lobby-game-mode">
+                  {hasBots ? "Practice · no rewards" : "Local test · rewards count"}
+                </span>
               </p>
             )}
             {room.stake && (
@@ -330,7 +345,7 @@ export default function Lobby() {
                 <CoinIcon size={16} className="shrink-0" />
                 <span className="min-w-0 leading-snug">
                   <span className="font-semibold">{room.stake.name}</span>
-                  <span className="text-amber-100/75"> · {formatCoins(room.stake.entry)} entry · winners get {formatCoins(room.stake.payout)} each</span>
+                  <span className="text-amber-100/75"> · {formatCoins(room.stake.entry)} entry · {bidding ? "the three winners" : "winners"} get {formatCoins(room.stake.payout)} each</span>
                 </span>
               </p>
             )}
@@ -363,13 +378,13 @@ export default function Lobby() {
             {isHost && <p className="mb-2 flex items-start gap-2 rounded-xl border border-amber-300/20 bg-amber-300/[0.06] px-3 py-2 text-xs text-amber-100/80"><ArrowLeftRight size={14} className="mt-0.5 shrink-0 text-amber-300" aria-hidden="true" />{bidding
               ? "Tap two seats to swap them. Seats 1, 3 & 5 are Team A, seats 2, 4 & 6 are Team B — teammates alternate around the table."
               : "Tap two seats to swap them. Seats 1 & 3 are Team A, seats 2 & 4 are Team B — partners sit opposite."}</p>}
-            <div ref={tableRef} className={`relative mx-auto w-full ${bidding ? "aspect-[4/5] max-w-[520px] sm:aspect-[6/5]" : "aspect-[4/5] max-w-[480px] sm:aspect-square"}`}>
+            <div ref={tableRef} className={`relative mx-auto w-full ${bidding ? "aspect-[3/4] min-h-[460px] max-w-[520px] sm:aspect-[6/5] sm:min-h-0" : "aspect-[4/5] max-w-[480px] sm:aspect-square"}`}>
               <div className="absolute inset-[17%] rounded-full bg-gradient-to-br from-[#6b3f1d] via-[#4a2a12] to-[#2a170a] p-2.5 shadow-[0_30px_60px_-20px_rgba(0,0,0,.95),inset_0_2px_0_rgba(255,255,255,.12)]">
                 <div className="felt grain flex h-full w-full items-center justify-center rounded-full border-2 border-amber-500/30 shadow-[inset_0_10px_30px_rgba(0,0,0,.55)]">
                   <div className="text-center">
                     <div className="text-[9px] uppercase tracking-[0.2em] text-amber-100/60">{bidding ? "Target Lead" : "First to"}</div>
                     <div className="font-display text-4xl font-bold leading-none text-amber-300 drop-shadow-[0_2px_6px_rgba(0,0,0,.6)]" data-testid="lobby-target">{room.target}</div>
-                    <div className="text-[10px] uppercase tracking-widest text-amber-100/70">{bidding ? "points ahead to win" : "points to win"}</div>
+                    <div className={`uppercase text-amber-100/70 ${bidding ? "mx-auto max-w-[5.5rem] text-[9px] leading-tight tracking-wider sm:max-w-none sm:text-[10px] sm:tracking-widest" : "text-[10px] tracking-widest"}`}>{bidding ? "points ahead to win" : "points to win"}</div>
                   </div>
                 </div>
               </div>
@@ -415,7 +430,7 @@ export default function Lobby() {
                         presets={BIDDING_TARGETS.presets} min={BIDDING_TARGETS.min} max={BIDDING_TARGETS.max} />
                       : <TargetPicker value={room.target} onChange={(t) => call(() => api.patch(`/rooms/${code}/settings`, { target: t }))} />}
                   </div>
-                  {!room.is_public && !bidding && (
+                  {!room.is_public && (!bidding || gameStakes) && (
                     <div data-testid="lobby-stake-setting">
                       <div className="mb-2 flex items-center justify-between text-sm font-semibold text-white/85">
                         <span>Coin stake</span>
@@ -438,6 +453,11 @@ export default function Lobby() {
                         })}
                       </div>
                       {room.seats.some((p) => p?.is_bot) && <p className="mt-1 text-[10px] text-white/45">Remove the bots to play for coins.</p>}
+                      {bidding && room.stake?.forfeit && (
+                        <p className="mt-1 text-[10px] text-white/55" data-testid="lobby-forfeit-terms">
+                          If a player leaves: they lose their entry, their teammates get theirs back and each winner gets {formatCoins(room.stake.forfeit.winner)}.
+                        </p>
+                      )}
                     </div>
                   )}
                   <div>
@@ -483,7 +503,10 @@ export default function Lobby() {
                     </div>
                   )}
                   {bidding
-                    ? <p className="rounded-xl border border-sky-300/25 bg-sky-300/10 px-3 py-2 text-xs text-sky-100" data-testid="bidding-practice-note">Bidding is in local testing: no coins, XP, medals or statistics.</p>
+                    ? <p className="rounded-xl border border-sky-300/25 bg-sky-300/10 px-3 py-2 text-xs text-sky-100" data-testid="bidding-practice-note">
+                      {hasBots ? "Practice match: with a bot at the table there are no coins, XP, medals or statistics."
+                        : "Bidding is in local testing. Six players and no bots: wins, XP and medals count."}
+                    </p>
                     : room.seats.some((p) => p?.is_bot) && <p className="rounded-xl border border-white/10 bg-black/20 px-3 py-2 text-xs text-white/55" data-testid="bots-practice-note">Games with bots are practice — they don't count toward stats or the leaderboard.</p>}
                 </>
               ) : (
@@ -491,7 +514,7 @@ export default function Lobby() {
                   <InfoRow icon={Crown} label="Dealer">{bidding ? "Chosen at random" : dealerName}</InfoRow>
                   <InfoRow icon={Target} label={bidding ? "Target Lead" : "Target"}>{room.target} points{bidding ? " ahead" : ""}</InfoRow>
                   <InfoRow icon={Timer} label={bidding ? "Card timer" : "Turn duration"} testid="lobby-turn-duration-readonly">{room.turn_duration || 30} seconds</InfoRow>
-                  <InfoRow icon={Coins} label="Coin stake" testid="lobby-stake-readonly">{room.stake ? `${room.stake.name} · ${formatCoins(room.stake.entry)}` : bidding ? "Free · no rewards" : "Free table"}</InfoRow>
+                  <InfoRow icon={Coins} label="Coin stake" testid="lobby-stake-readonly">{room.stake ? `${room.stake.name} · ${formatCoins(room.stake.entry)}` : "Free table"}</InfoRow>
                   {room.is_public && <p className="text-right text-[10px] text-white/40">Turn duration is fixed for public matches.</p>}
                   {!room.is_public && <div data-testid="lobby-spectator-status"><InfoRow icon={Eye} label="Private spectators">{room.spectators_enabled ? "By invitation" : "Disabled"}</InfoRow></div>}
                   <p className="pt-1 text-xs text-white/50">{room.is_public ? `The game starts automatically when all ${seatCount === 4 ? "four" : seatCount} are ready. Players not ready within 60 seconds are removed.` : "The host starts the game when everyone is ready."}</p>

@@ -162,3 +162,35 @@ test("duration and day labels", () => {
   expect(dayLabel(new Date(2026, 10, 25, 23).toISOString(), now)).toBe("Yesterday");
   expect(dayLabel("not a date", now)).toBe("Earlier");
 });
+
+test("a Bidding match is labelled with its game, contract, coins and practice status, and can be filtered", async () => {
+  const six = [0, 1, 2, 3, 4, 5].map((seat) => ({ seat, team: seat % 2, user_id: seat ? `u${seat}` : "me", username: `p${seat}` }));
+  const bidding = {
+    id: "b1", game_type: "bidding", players: six, winner_team: 0, scores: [42, 12], target: 30, is_public: false, has_bots: false,
+    competitive: true, practice: false, forfeit: false, stake: { name: "City Table", entry: 500 },
+    coins: { participants: 6, entry: 500, pot: 3000, paid_out: 2700, table_keeps: 300, players: { me: 900 } },
+    finished_at: today, duration_seconds: 600, forfeited_by: null,
+    rounds: [{ round: 1, winner_team: 0, type: "normal", points: 7, bid: 7, made: true }],
+  };
+  const practice = { ...bidding, id: "b2", has_bots: true, practice: true, competitive: false, coins: undefined, stake: undefined };
+  await render([bidding, practice, ...matches]);
+  const row = tid("match-row-b1");
+  expect(row.querySelector('[data-testid="match-game"]').textContent).toBe("Bidding");
+  expect(row.textContent).toContain("Bid 7 +7");
+  expect(row.querySelector('[data-testid="match-coins"]').textContent).toContain("+400");
+  expect(row.querySelector('[data-testid="match-practice"]')).toBeNull();
+  expect(row.querySelector('[data-testid="match-meta"]').textContent).toBe("Private · lead 30 · City Table · 1 round");
+  const other = tid("match-row-b2");
+  expect(other.querySelector('[data-testid="match-practice"]')).not.toBeNull();
+  expect(other.querySelector('[data-testid="match-meta"]').textContent).toContain("Practice, no rewards");
+  // Dehla Pakad rows are unchanged.
+  expect(tid("match-row-m2").querySelector('[data-testid="match-meta"]').textContent).toBe("Public · to 7 · 0 rounds · Forfeit");
+  await act(async () => { tid("history-game-bidding").dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+  expect(tid("match-row-m1")).toBeNull();
+  expect(tid("match-row-b1")).not.toBeNull();
+});
+
+test("the game filter is only offered when there are Bidding matches", async () => {
+  await render();
+  expect(tid("history-game-filter")).toBeNull();
+});

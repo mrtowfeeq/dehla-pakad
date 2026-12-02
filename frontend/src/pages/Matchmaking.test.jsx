@@ -108,3 +108,32 @@ test("leaving the queue returns to the idle table", async () => {
   expect(q("join-queue-btn")).not.toBeNull();
   expect(filledSeats()).toBe(0);
 });
+
+test("Bidding's queue is offered only where the server opens it, with its own coin tables and six seats", async () => {
+  setup({ joinResult: { queued: true, position: 1, waiting: 2, tier: "city", game_type: "bidding", stake: { name: "City Table", entry: 500, payout: 900 } } });
+  const dpTiers = [{ id: "chai", name: "Chai Table", entry: 100, payout: 180, min_level: 1, unlocked: true, affordable: true }];
+  const biddingTiers = [{ id: "city", name: "City Table", entry: 500, payout: 900, min_level: 3, unlocked: true, affordable: true, forfeit: { winner: 666, teammate: 500, exiting: 0, table: 2 } }];
+  const statusGet = global.__app.api.get;
+  global.__app.api.get = jest.fn((url, opts) => {
+    if (url === "/games") return Promise.resolve({ data: [{ game_type: "dehla_pakad", matchmaking: true }, { game_type: "bidding", matchmaking: true }] });
+    if (url === "/wallet") return Promise.resolve({ data: { tiers: opts?.params?.game_type === "bidding" ? biddingTiers : dpTiers } });
+    return statusGet(url);
+  });
+  await render();
+  await act(async () => { await Promise.resolve(); });
+  expect(q("matchmaking-game-picker")).not.toBeNull();
+  await act(async () => { q("matchmaking-game-bidding").click(); });
+  await act(async () => { await Promise.resolve(); });
+  expect(q("table-option-chai")).toBeNull();
+  await act(async () => { q("table-option-city").click(); });
+  expect(q("bidding-table-terms").textContent).toContain("each winner gets 666");
+  await act(async () => { q("join-queue-btn").click(); });
+  expect(global.__app.api.post).toHaveBeenCalledWith("/matchmaking/join", { tier: "city", game_type: "bidding" });
+  expect(q("queue-status").textContent).toContain("2/6 players in queue");
+});
+
+test("without Bidding matchmaking (production) only Dehla Pakad is offered", async () => {
+  setup();
+  await render();
+  expect(q("matchmaking-game-picker")).toBeNull();
+});

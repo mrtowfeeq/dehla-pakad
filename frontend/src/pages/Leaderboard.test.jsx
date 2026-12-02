@@ -142,3 +142,27 @@ test("a link with ?board=medals opens the medal board", async () => {
     window.history.pushState({}, "", "/");
   }
 });
+test("the Bidding board is offered only where the server offers Bidding, and ranks by Bidding's own wins", async () => {
+  // No Bidding on this server (production): only the Dehla Pakad and medal boards.
+  await render([row(1, "alice", 9, 10)]);
+  expect(tid("leaderboard-tab-bidding")).toBeNull();
+  expect(tid("leaderboard-tab-wins").textContent).toBe("Wins");
+  act(() => root.unmount());
+  root = createRoot(container);
+  const games = [{ game_type: "dehla_pakad", private_rooms: true, matchmaking: true }, { game_type: "bidding", private_rooms: true, matchmaking: false, local_development: true }];
+  const bidRow = (rank, name, wins, games_played) => ({ ...row(rank, name, 99, 99), bidding: { wins, games_played, losses: games_played - wins }, win_rate: Math.round((100 * wins) / games_played) });
+  const get = jest.fn((url, opts) => Promise.resolve({ data: url === "/games" ? games
+    : opts?.params?.by === "bidding" ? [bidRow(1, "alice", 4, 5), bidRow(2, "bob", 4, 6), bidRow(3, "carol", 2, 2), bidRow(4, "dave", 1, 3)] : [row(1, "alice", 9, 10)] }));
+  global.__app = { me: { user_id: "id-dave" }, api: { get } };
+  await act(async () => { root.render(<Leaderboard />); });
+  await act(async () => { await Promise.resolve(); });
+  expect(tid("leaderboard-tab-wins").textContent).toBe("Dehla Pakad");
+  expect(tid("leaderboard-tab-medals").textContent).toBe("Overall medals");
+  await act(async () => { tid("leaderboard-tab-bidding").dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+  await act(async () => { await Promise.resolve(); });
+  expect(get).toHaveBeenCalledWith("/leaderboard", { params: { by: "bidding" } });
+  expect(tid("leaderboard-row-1").textContent).toContain("4 wins");
+  expect(tid("leaderboard-row-1").textContent).toContain("5 games");
+  expect(tid("leaderboard-row-4").textContent).toContain("You");
+  expect(tid("leaderboard-row-4").textContent).not.toContain("99");
+});

@@ -14,14 +14,27 @@ second game: `docs/bidding-rules.md`.
 | Game | `game_type` | Seats | Winners | Public target | State in this release |
 |---|---|---:|---:|---:|---|
 | Dehla Pakad | `dehla_pakad` | 4 | 2 | 7 | Playable |
-| Bidding | `bidding` | 6 | 3 | 30 | Engine and bots implemented, **closed to players** |
+| Bidding | `bidding` | 6 | 3 | 30 | Implemented with its rewards, **closed to players** |
 
 A game is playable only when its rules are implemented, it is **open to players** and it is enabled.
-Bidding is not open to players yet (its table, matchmaking and rewards come later), so normal users cannot
-create, join, queue for or start it whatever `BIDDING_ENABLED` says. Only isolated local tests open it.
-A Bidding match is still loaded, played by its timers and bots, and settled, because this release implements
-it. Until its rewards exist, its settlement records the match history only: no Dehla Pakad totals, XP,
-medals or coins.
+Bidding is not open to players yet, so normal users cannot create, join, queue for or start it whatever
+`BIDDING_ENABLED` says. Only the local development switches below open it. A Bidding match is still loaded,
+played by its timers and bots, and settled, because this release implements it.
+
+### Bidding rewards (docs/bidding-rules.md, sections 10 and 11)
+
+- **Shared:** account, profile, coins, XP and level, lifetime medals, league and the overall medal ranking.
+- **Bidding's own** (`users.game_stats.bidding`): matches, wins, losses, win rate, current and best win
+  streak, achievements and the Bidding leaderboard. Dehla Pakad's `stats`, streaks and achievements are never
+  changed by Bidding. XP from older Dehla Pakad matches that was never stored is kept: it is stored first.
+- **Coin tables:** the same four tables, six entries per table, 10% table fee, three equal winner shares.
+  A forfeit pays per player (see `docs/settlement.md`). Levels and balances are checked on the server.
+- **Medals:** per completed round, from the winning bid (5: 1, 6: 2, 7: 3, 8: 4), for all three players of
+  each team; never below zero. A round unfinished at a forfeit changes nothing.
+- **Practice:** a match with any bot gives no coins, XP, medals, statistics, streaks, achievements or
+  rankings; its history row says `practice: true`. Bots can only join free private rooms.
+- **Rankings:** `GET /leaderboard?by=wins` (Dehla Pakad, unchanged), `by=bidding` (most Bidding wins, then
+  fewer Bidding matches) and `by=medals` (lifetime medals, then wins in both games, then the account).
 
 ### Local development switch (Bidding private rooms)
 
@@ -30,6 +43,10 @@ so its table can be tried locally before it opens to players. It never applies o
 (`ENV == "live"`, a `pk_live_` Clerk key) and never opens public matchmaking, coin tables or rewards.
 Leave it unset in production. `GET /api/games` tells the client which games a player may host
 (`private_rooms`), and whether that is only the local switch (`local_development`).
+
+`BIDDING_DEV_COMPETITIVE=true` also opens Bidding's **coin tables and matchmaking** (free and stake queues) on a
+development server, so its rewards can be tried locally. Like the other switch it never applies on the live
+site or when the environment is unknown. Leave it unset in production.
 
 - Bidding rooms have six seats in two alternating teams (seats 1, 3, 5 and 2, 4, 6), a target lead (points ahead) from 30 to
   54 points and the host's card timer; bidding and trump choice always have 15 seconds. The first dealer

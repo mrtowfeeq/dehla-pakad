@@ -199,3 +199,27 @@ test("public profile provides safe friend action and responsive statistics layou
   expect(container.querySelector('[data-testid="profile-header"]').textContent).toContain("Offline");
   expect(container.textContent).not.toContain("@clerk");
 });
+
+test("Bidding's own record and achievements show once the player has a competitive Bidding match", async () => {
+  await renderProfile();
+  expect(container.querySelector('[data-testid="profile-bidding"]')).toBeNull();
+  act(() => root.unmount());
+  root = createRoot(container);
+  const bidding = {
+    stats: { games_played: 4, wins: 3, losses: 1, forfeit_wins: 1, forfeit_losses: 0, win_rate: 75 },
+    current_win_streak: 2, best_win_streak: 3,
+    achievements: [{ id: "first_victory", name: "First Victory", description: "Win your first match.", icon: "trophy", target: 1, progress: 1, unlocked: true, unlocked_at: "2026-12-01T00:00:00+00:00" }],
+  };
+  await renderProfile({ ...sampleProfile, game_stats: { bidding } });
+  const $ = (id) => container.querySelector(`[data-testid="${id}"]`);
+  expect($("profile-bidding-matches").textContent).toBe("4");
+  expect($("profile-bidding-wins").textContent).toBe("3");
+  expect($("profile-bidding-losses").textContent).toBe("1");
+  expect($("profile-bidding-win-rate").textContent).toBe("75%");
+  expect($("profile-bidding-streak").textContent).toBe("2");
+  expect($("profile-bidding-best-streak").textContent).toBe("3");
+  expect($("bidding-achievement-first_victory").dataset.unlocked).toBe("true");
+  // Dehla Pakad's statistics are unchanged and labelled as Dehla Pakad's.
+  expect($("profile-stat-wins").textContent).toBe("12");
+  expect($("profile-statistics").textContent).toContain("Dehla Pakad");
+});

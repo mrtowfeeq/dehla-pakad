@@ -5,9 +5,10 @@ import { Loader2, Swords, Users, Shuffle, Trophy, Timer, UserPlus, LayoutGrid, C
 import { useApp } from "@/context/AppContext";
 import { errMsg } from "@/lib/api";
 import { CoinIcon, formatCoins } from "@/components/coins/Coins";
+import { BIDDING, DEHLA_PAKAD, GAME_META } from "@/lib/games";
 
 // Free table plus the coin stake tables (from GET /wallet: entry, payout, level lock, affordability).
-function TablePicker({ tiers, selected, onSelect }) {
+function TablePicker({ tiers, selected, onSelect, gameType }) {
   const options = [{ id: "free", name: "Free table", free: true, unlocked: true, affordable: true }, ...tiers];
   return (
     <div className="mx-auto mt-6 grid max-w-2xl grid-cols-2 gap-2 text-left sm:grid-cols-5" role="radiogroup" aria-label="Choose a table" data-testid="table-picker">
@@ -32,9 +33,40 @@ function TablePicker({ tiers, selected, onSelect }) {
           </button>
         );
       })}
+      {gameType === BIDDING && (() => {
+        const t = tiers.find((x) => x.id === selected);
+        return (
+          <p className="col-span-full mt-1 text-center text-[11px] text-white/55" data-testid="bidding-table-terms">
+            {t ? <>All six players pay {formatCoins(t.entry)}. The three winners get {formatCoins(t.payout)} each after the table fee.
+              {t.forfeit && <> If a player leaves, they lose their entry, their teammates get theirs back and each winner gets {formatCoins(t.forfeit.winner)}.</>}</>
+              : "Free table: wins, XP and medals still count."}
+          </p>
+        );
+      })()}
     </div>
   );
 }
+
+// Choose the game to queue for; only shown when the server opens matchmaking for more than one game.
+function GamePicker({ value, onChange }) {
+  return (
+    <div className="mx-auto mt-5 inline-flex rounded-full border border-white/15 bg-black/30 p-1" role="radiogroup" aria-label="Game" data-testid="matchmaking-game-picker">
+      {[DEHLA_PAKAD, BIDDING].map((type) => (
+        <button key={type} type="button" role="radio" aria-checked={value === type} onClick={() => onChange(type)} data-testid={`matchmaking-game-${type}`}
+          className={`rounded-full px-4 py-1.5 text-xs font-bold transition-colors ${value === type ? "bg-amber-300 text-slate-950" : "text-white/70 hover:text-white"}`}>
+          {GAME_META[type].name}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+const BIDDING_CHIPS = [
+  { label: "6 players", Icon: Users },
+  { label: "Random teams of 3", Icon: Shuffle },
+  { label: "Lead by 30", Icon: Trophy },
+  { label: "Local test", Icon: Timer },
+];
 
 const RULE_CHIPS = [
   { label: "4 players", Icon: Users },
@@ -108,9 +140,20 @@ export default function Matchmaking() {
   const queuedRef = useRef(false);
   const [tiers, setTiers] = useState([]);
   const [selected, setSelected] = useState(() => new URLSearchParams(window.location.search).get("tier") || "free");
+  const [gameType, setGameType] = useState(() => (new URLSearchParams(window.location.search).get("game") === BIDDING ? BIDDING : DEHLA_PAKAD));
+  // Whether Bidding has matchmaking here (only a local development server opens it).
+  const [biddingOpen, setBiddingOpen] = useState(false);
   useEffect(() => {
-    api.get("/wallet").then((r) => setTiers(Array.isArray(r.data?.tiers) ? r.data.tiers : [])).catch(() => {});
+    Promise.resolve().then(() => api.get("/games"))
+      .then((r) => setBiddingOpen(!!(Array.isArray(r?.data) && r.data.find((g) => g.game_type === BIDDING)?.matchmaking)))
+      .catch(() => {});
   }, [api]);
+  const game = biddingOpen ? gameType : DEHLA_PAKAD;
+  useEffect(() => {
+    const req = game === DEHLA_PAKAD ? api.get("/wallet") : api.get("/wallet", { params: { game_type: game } });
+    Promise.resolve(req).then((r) => setTiers(Array.isArray(r?.data?.tiers) ? r.data.tiers : [])).catch(() => {});
+  }, [api, game]);
+  const pickGame = (type) => { setGameType(type); setSelected("free"); };
 
   const apply = (d) => {
     queuedRef.current = d.queued;
@@ -138,7 +181,9 @@ export default function Matchmaking() {
 
   const join = async () => {
     try {
-      const res = selected === "free" ? await api.post("/matchmaking/join") : await api.post("/matchmaking/join", { tier: selected });
+      const res = game === DEHLA_PAKAD
+        ? (selected === "free" ? await api.post("/matchmaking/join") : await api.post("/matchmaking/join", { tier: selected }))
+        : await api.post("/matchmaking/join", { tier: selected, game_type: game });
       apply(res.data);
     } catch (e) { toast.error(errMsg(e)); }
   };
@@ -149,7 +194,9 @@ export default function Matchmaking() {
     apply({ queued: false, waiting: Math.max(0, status.waiting - 1) });
   };
 
-  const found = Math.min(4, Math.max(status.queued ? 1 : 0, status.waiting || 0));
+  const queuedGame = status.queued ? (status.game_type || DEHLA_PAKAD) : game;
+  const seatTotal = GAME_META[queuedGame]?.seats || 4;
+  const found = Math.min(seatTotal, Math.max(status.queued ? 1 : 0, status.waiting || 0));
   const elapsed = searchingSince ? Math.max(0, Math.floor((now - searchingSince) / 1000)) : 0;
   const othersWaiting = Math.max(0, status.waiting || 0);
 
@@ -164,29 +211,31 @@ export default function Matchmaking() {
             We seat four players, split them into random teams with partners opposite each other, and start once everyone is ready.
           </p>
           <div className="mt-4 flex flex-wrap justify-center gap-2" data-testid="matchmaking-rules">
-            {RULE_CHIPS.map(({ label, Icon }) => (
+            {(queuedGame === BIDDING ? BIDDING_CHIPS : RULE_CHIPS).map(({ label, Icon }) => (
               <span key={label} className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/30 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-white/80">
                 <Icon size={12} className="text-amber-300" aria-hidden="true" />{label}
               </span>
             ))}
           </div>
 
-          {!status.queued && <TablePicker tiers={tiers} selected={selected} onSelect={setSelected} />}
+          {!status.queued && biddingOpen && <GamePicker value={game} onChange={pickGame} />}
 
-          <QueueTable queued={status.queued} found={found} />
+          {!status.queued && <TablePicker tiers={tiers} selected={selected} onSelect={setSelected} gameType={game} />}
+
+          {queuedGame === BIDDING ? <div className="mt-10" aria-hidden="true" /> : <QueueTable queued={status.queued} found={found} />}
 
           {status.queued ? (
             <div className="mx-auto mt-12 max-w-sm rounded-2xl border border-amber-300/30 bg-black/35 p-4 shadow-[inset_0_1px_0_rgba(255,255,255,.06)]" data-testid="queue-panel">
               <div className="flex items-center justify-center gap-2 font-semibold text-amber-200" data-testid="queue-status" aria-live="polite">
-                <Loader2 className="animate-spin" size={18} aria-hidden="true" /> Searching… {found}/4 players in queue
+                <Loader2 className="animate-spin" size={18} aria-hidden="true" /> Searching… {found}/{seatTotal} players in queue
               </div>
               {queuedStake && (
                 <div className="mt-2 flex items-center justify-center gap-1.5 text-xs text-white/70" data-testid="queue-stake">
                   {queuedStake.name} · <CoinIcon size={12} /> {formatCoins(queuedStake.entry)} entry · win {formatCoins(queuedStake.payout)}
                 </div>
               )}
-              <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-white/10" role="progressbar" aria-label="Players found" aria-valuemin={0} aria-valuemax={4} aria-valuenow={found}>
-                <div className="h-full rounded-full bg-gradient-to-r from-amber-300 to-amber-500 transition-[width] duration-500" style={{ width: `${(found / 4) * 100}%` }} />
+              <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-white/10" role="progressbar" aria-label="Players found" aria-valuemin={0} aria-valuemax={seatTotal} aria-valuenow={found}>
+                <div className="h-full rounded-full bg-gradient-to-r from-amber-300 to-amber-500 transition-[width] duration-500" style={{ width: `${(found / seatTotal) * 100}%` }} />
               </div>
               <div className="mt-3 grid grid-cols-2 gap-2 text-left">
                 <div className="rounded-xl bg-white/5 px-3 py-2">

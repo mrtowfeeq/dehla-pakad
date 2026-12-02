@@ -28,6 +28,7 @@ import { useApp, useSocketEvent } from "@/context/AppContext";
 import { errMsg } from "@/lib/api";
 import { isGameSnapshot, mergeGameSnapshot } from "@/lib/gameSnapshot";
 import { sound } from "@/lib/sound";
+import { formatCoins } from "@/components/coins/Coins";
 
 export const OPTIMISTIC_TIMEOUT_MS = 6000;
 
@@ -40,9 +41,17 @@ export function biddingTrick(st, optimistic, flash) {
   return { mine, cards, winner };
 }
 
+// What leaving costs (docs/bidding-rules.md, section 10), from the server's forfeit terms for this table.
+export function exitTerms(g) {
+  if (g?.practice) return "This is a practice match: no coins, XP or statistics are lost.";
+  const t = g?.forfeit_terms;
+  if (!t) return "You and your teammates take a loss and no XP; each opponent gets the win and 150 XP.";
+  return `You lose your ${formatCoins(t.entry)}-coin entry and get no XP. Your teammates get their entry back; each opponent gets ${formatCoins(t.winner)}.`;
+}
+
 export default function BiddingTable() {
   const { gameId } = useParams();
-  const { api, send, connected } = useApp();
+  const { api, send, connected, me } = useApp();
   const navigate = useNavigate();
   const [g, setG] = useState(null);
   const [pending, setPending] = useState(false);
@@ -300,7 +309,8 @@ export default function BiddingTable() {
         <Announcement a={fx.announce} />
         {/* The result waits for the last trick's cards and progress bar, so its animation is seen first. */}
         {st.phase === "round_over" && !progress.pending && <BiddingRoundResult key={st.round_no} st={st} players={g.players} mySeat={my} nextRoundAt={g.next_round_at} serverOffsetMs={serverOffsetMs.current} />}
-        {st.phase === "match_over" && !progress.pending && <BiddingMatchOver st={st} players={g.players} mySeat={my} />}
+        {st.phase === "match_over" && !progress.pending && <BiddingMatchOver st={st} players={g.players} mySeat={my}
+          rewards={g.my_rewards} practice={!!g.practice} medals={g.match_medals?.eligible ? (g.match_medals.totals?.[me?.user_id] ?? 0) : null} />}
 
         <Sheet open={soundOpen} onOpenChange={(o) => { setSoundOpen(o); sound.play(o ? "menu_open" : "menu_close"); }}>
           <SheetContent side="left" className="w-[92vw] sm:max-w-sm" data-testid="sound-settings-drawer">
@@ -322,6 +332,7 @@ export default function BiddingTable() {
             <AlertDialogHeader>
               <AlertDialogTitle>Exit match?</AlertDialogTitle>
               <AlertDialogDescription data-testid="exit-match-dialog-text">Leaving ends the match for everyone: your team forfeits and the other team wins.</AlertDialogDescription>
+              <p className="text-sm text-rose-200" data-testid="exit-match-forfeit-terms">{exitTerms(g)}</p>
             </AlertDialogHeader>
             <AlertDialogFooter>
               <AlertDialogCancel data-testid="exit-match-cancel-btn">Cancel</AlertDialogCancel>

@@ -12,6 +12,10 @@ MATCH_XP = 100
 WIN_BONUS_XP = 50
 XP_PER_LEVEL = 500
 
+# Bidding (docs/bidding-rules.md, section 11): XP is shared with Dehla Pakad; the target lead never changes it.
+BIDDING_XP = {"won": 150, "lost": 100, "forfeit_won": 150, "forfeit_lost": 0}
+BIDDING_STATS = ("games_played", "wins", "losses", "forfeit_wins", "forfeit_losses")
+
 ACHIEVEMENTS = (
     {"id": "first_victory", "name": "First Victory", "description": "Win your first match.", "icon": "trophy", "metric": "wins", "target": 1},
     {"id": "getting_started", "name": "Getting Started", "description": "Complete 10 competitive matches.", "icon": "sparkles", "metric": "games_played", "target": 10},
@@ -146,12 +150,15 @@ async def ensure_streak_history(db, user_id, user, exclude_game_id=None, env=Non
                                    {"_id": 0}) or user
 
 
-async def late_streaks(db, user_id, game_id, receipts, env=None):
+async def late_streaks(db, user_id, game_id, receipts, env=None, game_type=DEFAULT_GAME_TYPE):
     """(current, best) win streak when ``game_id`` is added after a match that finished later.
 
-    Counts the player's history in the order the matches finished: this match and those already added to
-    their totals (``receipts`` are the player's settlement receipts)."""
-    query = {"player_ids": user_id, "has_bots": {"$ne": True}, **of_game(DEFAULT_GAME_TYPE)}
+    Counts the player's history of one game in the order the matches finished: this match and those already
+    added to their totals (``receipts`` are the player's settlement receipts). Another game's matches only
+    count when they were competitive (``competitive``: older Bidding rows from local testing are not)."""
+    query = {"player_ids": user_id, "has_bots": {"$ne": True}, **of_game(game_type)}
+    if game_type != DEFAULT_GAME_TYPE:
+        query["competitive"] = True
     if env is not None:
         query["env"] = env
     rows = []
@@ -169,6 +176,71 @@ async def late_streaks(db, user_id, game_id, receipts, env=None):
         current = current + 1 if won else 0
         best = max(best, current)
     return current, best
+
+
+def shared_xp(user):
+    """The player's XP shared by every game: the stored value, or the value derived from Dehla Pakad's
+    counters for players who have none stored yet (kept, never lost, when another game adds XP)."""
+    xp = (user.get("progression") or {}).get("xp")
+    if not isinstance(xp, int) or isinstance(xp, bool) or xp < 0:
+        xp = xp_for_stats(user.get("stats") or {})
+    return xp
+
+
+def bidding_xp(won, forfeit):
+    return BIDDING_XP[("forfeit_" if forfeit else "") + ("won" if won else "lost")]
+
+
+def bidding_view(user):
+    """A player's Bidding statistics, streaks and achievements (never Dehla Pakad's)."""
+    own = ((user.get("game_stats") or {}).get("bidding") or {})
+    stats = {key: max(0, int((own.get("stats") or {}).get(key) or 0)) for key in BIDDING_STATS}
+    streaks = own.get("progression") or {}
+    progression = {"current_win_streak": max(0, int(streaks.get("current_win_streak") or 0)),
+                   "best_win_streak": max(0, int(streaks.get("best_win_streak") or 0))}
+    played = stats["games_played"]
+    return {"stats": {**stats, "win_rate": round(100 * stats["wins"] / played) if played else 0},
+            **progression, "achievements": achievement_cards(stats, progression, own.get("achievement_unlocks"))}
+
+
+def bidding_profile_update(user, *, game_id, team, winner_team, forfeit, finished_at, late=None):
+    """One user-document update for a completed competitive Bidding match: the shared XP and Bidding's own
+    statistics, streaks and achievements. Dehla Pakad's never change.
+
+    forfeit: the match was won by forfeit (a win for each winner, a loss for all three of the other team,
+    whose streaks end). late: (current, best) from ``late_streaks`` when a later match was already added."""
+    own = deepcopy((user.get("game_stats") or {}).get("bidding") or {})
+    stats = {key: max(0, int((own.get("stats") or {}).get(key) or 0)) for key in BIDDING_STATS}
+    streaks = own.get("progression") or {}
+    unlocks = deepcopy(own.get("achievement_unlocks") or {})
+    old_stats = dict(stats)
+    old_best = max(0, int(streaks.get("best_win_streak") or 0))
+    old_streak = max(0, int(streaks.get("current_win_streak") or 0))
+    won = winner_team in (0, 1) and team == winner_team
+    stats["games_played"] += 1
+    stats["wins" if won else "losses"] += 1
+    if forfeit:
+        stats["forfeit_wins" if won else "forfeit_losses"] += 1
+    streak = old_streak + 1 if won else 0
+    best = max(old_best, streak)
+    if late is not None:
+        streak, best = late[0], max(old_best, late[1])
+    progression = {**streaks, "current_win_streak": streak, "best_win_streak": best}
+    if late is None:
+        progression.update(last_completed_match_id=game_id, last_completed_match_at=finished_at)
+    before = {"best_win_streak": old_best, "current_win_streak": old_streak}
+    after = {"best_win_streak": best, "current_win_streak": streak}
+    for achievement in ACHIEVEMENTS:
+        if (achievement_value(achievement, old_stats, before) < achievement["target"]
+                <= achievement_value(achievement, stats, after) and achievement["id"] not in unlocks):
+            unlocks[achievement["id"]] = finished_at
+    old_xp = shared_xp(user)
+    gained = bidding_xp(won, forfeit)
+    return {
+        "game_stats": {**own, "stats": stats, "progression": progression, "achievement_unlocks": unlocks},
+        "xp": old_xp + gained, "xp_gained": gained, "won": won,
+        "level_before": level_for_xp(old_xp)["level"], "level_after": level_for_xp(old_xp + gained)["level"],
+    }
 
 
 def match_profile_update(user, *, game_id, team, winner_team, tricks_won, duration_seconds, finished_at, late=None):

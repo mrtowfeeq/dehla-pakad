@@ -32,7 +32,17 @@ required indexes and the recovery worker).
 Outcomes are `winner`, `draw_refund`, `exit_refund` (everybody except the player who exited) and
 `start_refund` (a stake table that never started).
 
-Review reasons: `entry_not_proven`, `conflicting_outcome`, `invalid_stake`, `invalid_players`,
+Every plan names its game (`game_type`; a plan without one is Dehla Pakad) and writes out its coins in
+`coins`: the number of players, the entry, the pot, what is paid out and what the table keeps. A Bidding forfeit
+(`forfeit: true`, outcome `winner`) pays each player their own amount: the player who exits nothing, their two
+teammates their entry back (`refund`), each of the three winners their entry plus an equal share of the
+exiting player's entry, rounded down (`win`); there is no table fee. Before anybody is paid, every planned amount
+is checked against what its outcome allows and the total against the pot; a plan that does not add up is held
+for review (`invalid_amounts`). A Bidding match with a bot is a practice match (`practice: true`): no coins, XP,
+medals, statistics or rankings. Bidding's totals are kept apart from Dehla Pakad's (`game_stats.bidding`); XP,
+medals, leagues and coins are shared. Plans stored before these fields existed settle exactly as before.
+
+Review reasons: `entry_not_proven`, `conflicting_outcome`, `invalid_stake`, `invalid_players`, `invalid_amounts`,
 `account_missing`, `medals_not_applied`, `history_mismatch`, `ledger_missing`, `ledger_mismatch` and
 `older_match_not_proven`. Deciding and repairing a reviewed match needs a person and separate approval; there
 is no automatic repair.

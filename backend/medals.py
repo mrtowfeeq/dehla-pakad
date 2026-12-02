@@ -49,17 +49,22 @@ try:
     from backend.durable import durable
     from backend.env_scope import scoped_query
     from backend import leagues
-    from backend.game_types import DEFAULT_GAME_TYPE, game_type_of
+    from backend.game_types import BIDDING, DEFAULT_GAME_TYPE, game_type_of
 except ModuleNotFoundError:  # pragma: no cover - run from the backend folder
     from durable import durable
     from env_scope import scoped_query
     import leagues
-    from game_types import DEFAULT_GAME_TYPE, game_type_of
+    from game_types import BIDDING, DEFAULT_GAME_TYPE, game_type_of
 
 MEDALS_PER_TRICK = 1
 MEDALS_PER_TEN = 3
 # Fixed bonus for each winner and penalty for each loser, by the engine's victory type.
 VICTORY_MEDALS = {"normal": 1, "koth": 4, "grand_slam": 13}
+# Bidding (docs/bidding-rules.md, section 11): by the round's winning bid, for each player of the team that
+# wins the round and taken from each player of the team that loses it (Hath Band: all three, also the two
+# sitting out). Not from tricks, points or the match target.
+BIDDING_ROUND_MEDALS = {5: 1, 6: 2, 7: 3, 8: 4}
+SEATS = {DEFAULT_GAME_TYPE: 4, BIDDING: 6}
 KEY_HISTORY = 500
 CAS_ATTEMPTS = 20
 
@@ -73,10 +78,33 @@ def _now_iso(clock):
 
 
 def match_is_eligible(game):
-    """Human-only matches only: one bot anywhere makes the whole match ineligible."""
+    """Human-only matches only: one bot anywhere makes the whole match ineligible (for Bidding a practice
+    match). Every seat must be taken by a person."""
     players = game.get("players") or []
-    return (game_type_of(game) == DEFAULT_GAME_TYPE and not game.get("has_bots") and len(players) == 4
+    seats = SEATS.get(game_type_of(game))
+    return (seats is not None and not game.get("has_bots") and len(players) == seats
             and not any(p.get("is_bot") for p in players))
+
+
+def bidding_round_breakdown(game, round_result):
+    """Bidding: the medal changes of one completed round, from its winning bid only."""
+    winner_team = round_result.get("winner_team")
+    stake = BIDDING_ROUND_MEDALS.get(round_result.get("bid"))
+    if winner_team not in (0, 1) or stake is None:
+        return None
+    players = []
+    for p in sorted(game["players"], key=lambda x: x["seat"]):
+        won = p["team"] == winner_team
+        requested = stake if won else -stake
+        players.append({
+            "user_id": p["user_id"], "seat": p["seat"], "team": p["team"], "won": won,
+            "tricks": 0, "tens": 0, "trick_medals": 0, "ten_medals": 0,
+            "bonus": stake if won else 0, "penalty": 0 if won else stake, "requested": requested,
+            "medals": requested, "change": None, "balance_after": None,
+        })
+    return {"round": round_result.get("round"), "winner_team": winner_team, "type": round_result.get("type"),
+            "reason": "made" if round_result.get("made") else "failed", "bid": round_result.get("bid"),
+            "victory_medals": stake, "players": players}
 
 
 def round_breakdown(game, round_result, tricks):
@@ -89,6 +117,8 @@ def round_breakdown(game, round_result, tricks):
     """
     if not match_is_eligible(game):
         return None
+    if game_type_of(game) == BIDDING:
+        return bidding_round_breakdown(game, round_result)
     winner_team = round_result.get("winner_team")
     if winner_team not in (0, 1):
         return None

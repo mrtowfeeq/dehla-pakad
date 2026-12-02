@@ -38,14 +38,14 @@ function StatCard({ label, value, detail, icon: Icon, tone = "bg-amber-300/15 te
   );
 }
 
-function AchievementCard({ achievement }) {
+function AchievementCard({ achievement, testId }) {
   const Icon = ACHIEVEMENT_ICONS[achievement.icon] || Star;
   const percent = achievement.target ? (100 * achievement.progress) / achievement.target : 0;
   return (
     <article className={`relative min-w-0 overflow-hidden rounded-2xl border p-4 ${achievement.unlocked
       ? "border-amber-300/40 bg-gradient-to-br from-amber-300/[0.14] via-amber-900/10 to-transparent shadow-[0_0_28px_-14px_rgba(251,191,36,.6)]"
       : "border-white/10 bg-white/[0.02]"}`}
-      data-testid={`achievement-${achievement.id}`} data-unlocked={achievement.unlocked ? "true" : "false"}>
+      data-testid={testId || `achievement-${achievement.id}`} data-unlocked={achievement.unlocked ? "true" : "false"}>
       <div className="flex items-start gap-3">
         <div className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-full ring-2 ${achievement.unlocked
           ? "bg-gradient-to-br from-amber-100 via-amber-300 to-amber-600 text-slate-950 ring-amber-100/40 shadow-[inset_0_2px_0_rgba(255,255,255,.5),0_6px_16px_-6px_rgba(0,0,0,.9)]"
@@ -75,6 +75,50 @@ function AchievementCard({ achievement }) {
 // League, level and medals. Everyone sees the public part (league, level, medal total); your own profile
 // adds progress bars, your highest league and your promotion / demotion history from the private
 // GET /progression.
+// Bidding's own record (GET /profile game_stats.bidding): shown once the player has a competitive Bidding match.
+function BiddingRecord({ bidding }) {
+  const st = bidding.stats || {};
+  const cells = [
+    ["Matches", st.games_played, Gamepad2, "bg-sky-400/15 text-sky-200", "matches"],
+    ["Wins", st.wins, Trophy, "bg-emerald-400/15 text-emerald-200", "wins"],
+    ["Losses", st.losses, Shield, "bg-rose-400/15 text-rose-200", "losses"],
+    ["Win rate", `${st.win_rate ?? 0}%`, Award, "bg-amber-300/15 text-amber-200", "win-rate"],
+    ["Current streak", bidding.current_win_streak ?? 0, Flame, "bg-orange-400/15 text-orange-200", "streak"],
+    ["Best streak", bidding.best_win_streak ?? 0, Crown, "bg-amber-300/15 text-amber-200", "best-streak"],
+  ];
+  const achievements = bidding.achievements || [];
+  return (
+    <section data-testid="profile-bidding">
+      <div className="mb-3 flex items-end justify-between gap-3">
+        <div><p className="eyebrow">Bidding</p><h2 className="mt-1 font-display text-2xl">Bidding record</h2></div>
+        <span className="text-right text-[10px] text-white/35">Practice matches excluded · XP, medals and league are shared</span>
+      </div>
+      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 sm:gap-3 lg:grid-cols-6">
+        {cells.map(([label, value, Icon, tone, id]) => (
+          <article key={id} className="min-w-0 rounded-2xl border border-white/10 bg-gradient-to-b from-white/[0.06] to-white/[0.01] p-3 sm:p-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-bold uppercase tracking-[0.14em] text-white/50">{label}</span>
+              <span className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${tone}`} aria-hidden="true"><Icon size={14} /></span>
+            </div>
+            <div className="mt-2 font-mono text-2xl font-bold tabular-nums text-white" data-testid={`profile-bidding-${id}`}>{value ?? 0}</div>
+          </article>
+        ))}
+      </div>
+      {achievements.length > 0 && (
+        <div className="mt-4" data-testid="profile-bidding-achievements">
+          <div className="mb-2 flex items-center justify-between text-xs text-white/55">
+            <span className="font-semibold text-white/75">Bidding achievements</span>
+            <span>{achievements.filter((a) => a.unlocked).length}/{achievements.length} unlocked</span>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {achievements.map((a) => <AchievementCard key={a.id} achievement={a} testId={`bidding-achievement-${a.id}`} />)}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
 function LeaguePanel({ profile, api }) {
   const [own, setOwn] = useState(null);
   useEffect(() => {
@@ -234,6 +278,7 @@ export default function Profile() {
   const stats = profile.stats || {};
   const progression = profile.progression || {};
   const metrics = profile.profile_stats || {};
+  const hasBidding = (profile.game_stats?.bidding?.stats?.games_played || 0) > 0;
   const games = Number(stats.games_played) || 0;
   const wins = Number(stats.wins) || 0;
   const losses = Number(stats.losses) || 0;
@@ -304,7 +349,7 @@ export default function Profile() {
 
       <section data-testid="profile-statistics">
         <div className="mb-3 flex items-end justify-between gap-3">
-          <div><p className="eyebrow">Competitive record</p><h2 className="mt-1 font-display text-2xl">Career statistics</h2></div>
+          <div><p className="eyebrow">{hasBidding ? "Dehla Pakad" : "Competitive record"}</p><h2 className="mt-1 font-display text-2xl">Career statistics</h2></div>
           <span className="text-right text-[10px] text-white/35">Bot practice matches excluded</span>
         </div>
         <div className="mb-3 rounded-2xl border border-white/10 bg-white/[0.03] p-4" data-testid="profile-record-bar">
@@ -360,6 +405,8 @@ export default function Profile() {
           {profile.achievements.map((achievement) => <AchievementCard key={achievement.id} achievement={achievement} />)}
         </div> : <p className="panel p-5 text-sm text-muted-foreground">Achievements will appear as you complete competitive matches.</p>}
       </section>
+
+      {hasBidding && <BiddingRecord bidding={profile.game_stats.bidding} />}
 
       <section data-testid="profile-recent-matches">
         <div className="mb-3 flex items-end justify-between gap-3">

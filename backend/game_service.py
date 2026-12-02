@@ -14,7 +14,9 @@ from durable import durable
 from game_types import (DEFAULT_GAME_TYPE, game_type_of, implemented_types, of_game, require_startable,
                         rules_for, runs_here)
 from engine import GameError
+from progression import bidding_xp
 from settlement import Settlements, build_settlement
+from wallet import forfeit_amounts
 try:
     from backend.medals import match_is_eligible, match_medal_summary, private_view, round_breakdown
 except ModuleNotFoundError:
@@ -482,6 +484,9 @@ class GameService:
         rules = rules_for(game_type)
         players = []
         room_bots = room.get("bots") or {}
+        if room_bots and game_type != DEFAULT_GAME_TYPE and (stake or room.get("stake_tier") or room.get("is_public")):
+            # Bots play only free private rooms (practice matches): never a coin table or public matchmaking.
+            raise GameError("Bots can only join free private rooms")
         for seat, uid in enumerate(room["seats"]):
             u = room_bots.get(uid) or await self.db.users.find_one(self._scope({"user_id": uid}), {"_id": 0, "username": 1, "display_name": 1, "avatar_color": 1, "avatar_icon": 1})
             players.append({"user_id": uid, "seat": seat, "team": rules.team_of(seat), "username": u["username"], "display_name": u.get("display_name") or u["username"],
@@ -615,7 +620,10 @@ class GameService:
         result_summary = game.get("result_summary")
         if game.get("status") == "finished" and not result_summary:
             result_summary = match_result_summary(game)
-        return {"type": "game_state", "game_id": game["id"], "game_type": game_type_of(game),
+        extra = {} if game_type_of(game) == DEFAULT_GAME_TYPE else {
+            "practice": bool(game.get("has_bots")), "my_rewards": self._my_rewards(game, uid),
+            "forfeit_terms": self._forfeit_terms(game)}
+        return {**extra, "type": "game_state", "game_id": game["id"], "game_type": game_type_of(game),
                 "room_code": game["room_code"], "status": game["status"],
                 "is_public": game.get("is_public", False), "has_bots": game.get("has_bots", False),
                 "spectators_enabled": bool(game.get("is_public") or game.get("spectators_enabled")),
@@ -630,6 +638,33 @@ class GameService:
                 "medals_eligible": match_is_eligible(game), "round_medals": private_view(self._round_medals(game), uid),
                 "match_medals": private_view(self._match_medals(game), uid),
                 "players": players, "state": self._rules(game).view(game["state"], seat)}
+
+    @staticmethod
+    def _forfeit_terms(game):
+        """What an exit would pay at this coin table (shown before a player leaves), or None at a free table."""
+        entry = (game.get("stake") or {}).get("entry")
+        if not isinstance(entry, int) or entry <= 0:
+            return None
+        winner, teammate, table = forfeit_amounts(entry, game_type_of(game))
+        return {"entry": entry, "winner": winner, "teammate": teammate, "exiting": 0, "table": table}
+
+    @staticmethod
+    def _my_rewards(game, uid):
+        """Another game's match result for one player, from its stored settlement plan: their coins and XP
+        (the medals are in match_medals). None until the match has a final result."""
+        plan = game.get("settlement")
+        if not plan or plan.get("outcome") not in ("winner", "draw_refund"):
+            return None
+        mine = next((p for p in plan.get("players") or [] if p.get("user_id") == uid), None)
+        if mine is None:
+            return None
+        won = plan.get("winner_team") in (0, 1) and mine.get("team") == plan["winner_team"]
+        stake = plan.get("stake") or {}
+        return {"won": won, "forfeit": bool(plan.get("forfeit")), "practice": bool(plan.get("practice")),
+                "competitive": bool(plan.get("profiles")), "settled": plan.get("status") == "complete",
+                "coins": mine.get("coin_amount") if mine.get("coin_action") else 0,
+                "entry": stake.get("entry"), "table": stake.get("name"),
+                "xp": bidding_xp(won, bool(plan.get("forfeit"))) if plan.get("profiles") else 0}
 
     @staticmethod
     def _match_medals(game):

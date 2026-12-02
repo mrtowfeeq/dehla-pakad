@@ -31,7 +31,7 @@ function GameCard({ type, selected, available, devOnly, onSelect }) {
       <div className="mt-4 flex flex-wrap gap-2 text-[11px] font-semibold">
         <span className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-black/25 px-2.5 py-1 text-white/75"><Users size={12} aria-hidden="true" /> {meta.seats} players</span>
         <span className="rounded-full border border-white/10 bg-black/25 px-2.5 py-1 text-white/75">{meta.seats / 2} vs {meta.seats / 2}</span>
-        {devOnly && <span className="rounded-full border border-sky-300/40 bg-sky-300/10 px-2.5 py-1 text-sky-200" data-testid={`game-dev-badge-${type}`}>Local test · no rewards</span>}
+        {devOnly && <span className="rounded-full border border-sky-300/40 bg-sky-300/10 px-2.5 py-1 text-sky-200" data-testid={`game-dev-badge-${type}`}>Local test</span>}
         {!available && <span className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-black/25 px-2.5 py-1 text-white/55"><LockKeyhole size={11} aria-hidden="true" /> Coming soon</span>}
       </div>
     </button>
@@ -88,7 +88,7 @@ export default function CreateRoom() {
       </div>
       {bidding && (
         <p className="mt-4 rounded-2xl border border-sky-300/30 bg-sky-300/10 px-4 py-3 text-sm text-sky-100" data-testid="bidding-practice-note">
-          Bidding is in local testing: private tables only, no coins, XP, medals or statistics.
+          Bidding is in local testing. With six players and no bots, wins, XP and medals count{info(BIDDING)?.stakes ? "; choose a coin table in the lobby" : ""}. Any bot makes it a practice match with no rewards.
         </p>
       )}
       <div className="mt-10 max-w-lg">

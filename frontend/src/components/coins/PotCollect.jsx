@@ -14,17 +14,18 @@ export const POT_TIMING = {
   flight: 600,
 };
 const landingAt = (seat) => POT_TIMING.firstLaunch + seat * POT_TIMING.seatGap + POT_TIMING.flight;
-export const POT_FULL_AT = landingAt(3) + (POT_TIMING.coinsPerSeat - 1) * POT_TIMING.coinGap + 80;
+const fullAt = (seats) => landingAt(seats - 1) + (POT_TIMING.coinsPerSeat - 1) * POT_TIMING.coinGap + 80;
+export const POT_FULL_AT = fullAt(4);
 
 // Centre of each seat card relative to the table box, measured from the lobby's seat buttons.
-function useSeatPoints(boxRef) {
+function useSeatPoints(boxRef, count) {
   const [points, setPoints] = useState(null);
   useLayoutEffect(() => {
     const box = boxRef.current;
     if (!box) return;
     const b = box.getBoundingClientRect();
     const centre = { x: b.width / 2, y: b.height / 2 };
-    const seats = [0, 1, 2, 3].map((s) => {
+    const seats = Array.from({ length: count }, (_, s) => {
       const el = box.querySelector(`[data-testid="lobby-seat-${s}"]`);
       if (!el) return centre;
       const r = el.getBoundingClientRect();
@@ -32,7 +33,7 @@ function useSeatPoints(boxRef) {
       return { x: r.left - b.left + r.width / 2, y: r.top - b.top + Math.min(r.height * 0.42, 52) };
     });
     setPoints({ centre, seats });
-  }, [boxRef]);
+  }, [boxRef, count]);
   return points;
 }
 
@@ -75,7 +76,7 @@ function SeatDebit({ at, entry, delay }) {
 // Coins leave every seated player and land in a pot in the middle of the lobby table; the pot counts up
 // to the full table pot, then shows what each winner takes.
 export function PotCollect({ boxRef, seats, entry, payout }) {
-  const points = useSeatPoints(boxRef);
+  const points = useSeatPoints(boxRef, seats.length);
   const reduced = prefersReducedMotion();
   const paying = seats.map((p, i) => (p ? i : null)).filter((i) => i !== null);
   const total = entry * paying.length;
@@ -91,7 +92,7 @@ export function PotCollect({ boxRef, seats, entry, payout }) {
       }
       timers.push(setTimeout(() => setLanded((v) => Math.max(v, n + 1)), landingAt(n) + 20));
     });
-    sound.chime("pot_full", { delay: POT_FULL_AT });
+    sound.chime("pot_full", { delay: fullAt(Math.max(1, paying.length)) });
     return () => timers.forEach(clearTimeout);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 

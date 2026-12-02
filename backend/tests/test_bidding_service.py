@@ -232,12 +232,17 @@ def test_an_exit_makes_the_players_team_forfeit_and_is_settled_without_dehla_pak
         assert stored["status"] == "finished" and stored["state"]["winner_team"] == 0
         assert stored["state"]["forfeited_by"] == 3 and stored["state"]["scores"] == [0, 0]
         plan = stored["settlement"]
-        assert (plan["game_type"], plan["outcome"], plan["profiles"], plan["status"]) == (
-            BIDDING, "winner", False, "complete")
+        assert (plan["game_type"], plan["outcome"], plan["profiles"], plan["forfeit"], plan["status"]) == (
+            BIDDING, "winner", True, True, "complete")
         assert [row["game_type"] for row in db.matches.docs] == [BIDDING]
-        for doc in db.users.docs:  # no Dehla Pakad totals, XP or medals; no coins at a free table
+        for doc in db.users.docs:
+            # Dehla Pakad's totals never change; no coins at a free table; the unfinished round changes no
+            # medals. The forfeit is a win (150 XP) for each winner and a loss (0 XP) for the other team.
             assert doc["stats"] == user(doc["user_id"])["stats"] and doc["coins"] == 1000 and doc["medals"] == 50
-            assert "xp" not in doc["progression"] and "game_stats" not in doc
+            won = SIX.index(doc["user_id"]) % 2 == 0
+            bidding = doc["game_stats"]["bidding"]
+            assert doc["progression"]["xp"] == (150 if won else 0)
+            assert (bidding["stats"]["wins"], bidding["stats"]["losses"]) == ((1, 0) if won else (0, 1))
         assert game["id"] not in service.games and db.rooms.docs[0]["status"] == "finished"
 
     run(case())

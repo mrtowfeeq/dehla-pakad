@@ -25,9 +25,11 @@ from pymongo.errors import DuplicateKeyError
 try:
     from backend.durable import durable
     from backend.env_scope import scoped_query
+    from backend.game_types import DEFAULT_GAME_TYPE, definition
 except ModuleNotFoundError:  # pragma: no cover - run from the backend folder
     from durable import durable
     from env_scope import scoped_query
+    from game_types import DEFAULT_GAME_TYPE, definition
 
 log = logging.getLogger("dehla.wallet")
 
@@ -52,19 +54,39 @@ STAKE_TIERS = {
 }
 
 
-def winner_payout(entry):
-    """Each of the two winning partners receives half of the pot after the table fee."""
-    pot = 4 * entry
-    return pot * (100 - TABLE_FEE_PERCENT) // 100 // 2
+def _table(game_type):
+    """(players at the table, winners) of a game; Dehla Pakad's 4 and 2 when the game is unknown."""
+    game = definition(game_type or DEFAULT_GAME_TYPE) or definition(DEFAULT_GAME_TYPE)
+    return game.seats, game.winners
 
 
-def tier_view(tier_id):
+def winner_payout(entry, game_type=None):
+    """Each winner's equal share of the pot after the table fee (Dehla Pakad: 2 of 4, Bidding: 3 of 6)."""
+    seats, winners = _table(game_type)
+    return seats * entry * (100 - TABLE_FEE_PERCENT) // 100 // winners
+
+
+def forfeit_amounts(entry, game_type):
+    """A forfeit's coins for a game that shares the exiting player's entry (docs/bidding-rules.md, section
+    10): (each winner, each teammate of the player who exits, the table's remainder). No table fee."""
+    seats, winners = _table(game_type)
+    share = entry // winners
+    return entry + share, entry, entry - winners * share
+
+
+def tier_view(tier_id, game_type=None):
     tier = STAKE_TIERS.get(tier_id)
     if not tier:
         return None
-    pot = 4 * tier["entry"]
-    payout = winner_payout(tier["entry"])
-    return {**tier, "pot": pot, "payout": payout, "fee": pot - 2 * payout}
+    seats, winners = _table(game_type)
+    pot = seats * tier["entry"]
+    payout = winner_payout(tier["entry"], game_type)
+    view = {**tier, "pot": pot, "payout": payout, "fee": pot - winners * payout}
+    if game_type and game_type != DEFAULT_GAME_TYPE:
+        win, refund, kept = forfeit_amounts(tier["entry"], game_type)
+        view.update(game_type=game_type, seats=seats, winners=winners,
+                    forfeit={"winner": win, "teammate": refund, "exiting": 0, "table": kept})
+    return view
 
 
 def utc_iso(moment):
@@ -307,12 +329,12 @@ class Wallet:
             raise WalletError("Your next free coins aren't ready yet")
         return {"amount": TOPUP_AMOUNT, "coins": result["coins"]}
 
-    async def state(self, uid, level=1):
+    async def state(self, uid, level=1, game_type=None):
         coins = await self.ensure(uid)
         doc = await self.db.users.find_one(self._user(uid), {"_id": 0, "wallet_daily": 1, "wallet_topup_at": 1}) or {}
         tiers = []
         for tier_id in STAKE_TIERS:
-            view = tier_view(tier_id)
+            view = tier_view(tier_id, game_type)
             tiers.append({**view, "unlocked": level >= view["min_level"], "affordable": coins >= view["entry"]})
         return {"coins": coins, "daily": self._daily_status(doc.get("wallet_daily")),
                 "topup": self._topup_status(coins, doc.get("wallet_topup_at")), "tiers": tiers,

@@ -5,6 +5,7 @@ import { CalendarCheck, Check, Gift, History as HistoryIcon, Lock, Sparkles, Swo
 import { useApp, useSocketEvent } from "@/context/AppContext";
 import { errMsg } from "@/lib/api";
 import { COIN_REASON_LABEL, CoinIcon, formatCoins } from "@/components/coins/Coins";
+import { BIDDING, DEHLA_PAKAD, GAME_META } from "@/lib/games";
 
 function Panel({ icon: Icon, title, tone = "bg-amber-300/15 text-amber-200", children, testid, className = "" }) {
   return (
@@ -40,6 +41,20 @@ export default function Wallet() {
     } catch (e) { toast.error(errMsg(e)); }
   }, [api]);
   useEffect(() => { load(); }, [load]);
+  // Bidding's coin tables, only where the server opens them (a local development server today).
+  const [biddingTiers, setBiddingTiers] = useState(null);
+  const [tierGame, setTierGame] = useState(DEHLA_PAKAD);
+  useEffect(() => {
+    let live = true;
+    Promise.resolve().then(() => api.get("/games")).then((r) => {
+      const open = Array.isArray(r?.data) && r.data.find((g) => g.game_type === BIDDING)?.stakes;
+      if (!open) return null;
+      return api.get("/wallet", { params: { game_type: BIDDING } }).then((w) => live && setBiddingTiers(w.data?.tiers || []));
+    }).catch(() => {});
+    return () => { live = false; };
+  }, [api]);
+  const showBidding = tierGame === BIDDING && biddingTiers;
+  const tiers = showBidding ? biddingTiers : state?.tiers || [];
   // Any coin change elsewhere (a table payout, another tab) refreshes the page.
   useSocketEvent((m) => { if (m.type === "wallet") load(); });
 
@@ -120,9 +135,19 @@ export default function Wallet() {
       </div>
 
       <Panel icon={Swords} title="Stake tables" tone="bg-sky-400/15 text-sky-200" testid="wallet-tiers">
-        <p className="-mt-2 mb-4 text-xs text-white/50">All four players pay the entry. The two winning partners share the pot, after a {state?.table_fee_percent ?? 10}% table fee.</p>
+        {biddingTiers && (
+          <div className="-mt-1 mb-3 inline-flex rounded-full border border-white/10 bg-black/30 p-1" role="radiogroup" aria-label="Game" data-testid="wallet-tier-game">
+            {[DEHLA_PAKAD, BIDDING].map((type) => (
+              <button key={type} type="button" role="radio" aria-checked={tierGame === type} onClick={() => setTierGame(type)} data-testid={`wallet-tier-game-${type}`}
+                className={`rounded-full px-3 py-1 text-xs font-bold ${tierGame === type ? "bg-amber-300 text-slate-950" : "text-white/65 hover:text-white"}`}>{GAME_META[type].name}</button>
+            ))}
+          </div>
+        )}
+        <p className="-mt-2 mb-4 text-xs text-white/50">{showBidding
+          ? `All six players pay the entry. The three winners share the pot, after a ${state?.table_fee_percent ?? 10}% table fee. If a player leaves, they lose their entry, their teammates get theirs back and each winner gets the amount shown.`
+          : `All four players pay the entry. The two winning partners share the pot, after a ${state?.table_fee_percent ?? 10}% table fee.`}</p>
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {(state?.tiers || []).map((t) => (
+          {tiers.map((t) => (
             <div key={t.id} data-testid={`wallet-tier-${t.id}`} className={`rounded-2xl border p-4 ${t.unlocked ? "border-amber-300/30 bg-amber-300/[0.06]" : "border-white/10 bg-black/20"}`}>
               <div className="flex items-center justify-between gap-2">
                 <span className="font-display text-base text-amber-50">{t.name}</span>
@@ -131,8 +156,9 @@ export default function Wallet() {
               <dl className="mt-2 space-y-1 text-xs">
                 <div className="flex justify-between"><dt className="text-white/50">Entry</dt><dd className="inline-flex items-center gap-1 font-mono font-bold text-white"><CoinIcon size={12} />{formatCoins(t.entry)}</dd></div>
                 <div className="flex justify-between"><dt className="text-white/50">Each winner gets</dt><dd className="inline-flex items-center gap-1 font-mono font-bold text-emerald-300"><CoinIcon size={12} />{formatCoins(t.payout)}</dd></div>
+                {showBidding && t.forfeit && <div className="flex justify-between" data-testid={`wallet-tier-forfeit-${t.id}`}><dt className="text-white/50">Forfeit win</dt><dd className="inline-flex items-center gap-1 font-mono font-bold text-amber-200"><CoinIcon size={12} />{formatCoins(t.forfeit.winner)}</dd></div>}
               </dl>
-              <Link to={`/play?tier=${t.id}`} aria-disabled={!t.unlocked || !t.affordable}
+              <Link to={showBidding ? `/play?game=${BIDDING}&tier=${t.id}` : `/play?tier=${t.id}`} aria-disabled={!t.unlocked || !t.affordable}
                 className={`mt-3 w-full justify-center !py-1.5 text-sm ${t.unlocked && t.affordable ? "btn-gold" : "btn-ghost pointer-events-none opacity-50"}`}
                 data-testid={`wallet-tier-play-${t.id}`}>
                 {!t.unlocked ? `Unlocks at level ${t.min_level}` : t.affordable ? "Find a table" : "Not enough coins"}

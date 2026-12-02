@@ -47,6 +47,14 @@ class GameDefinition:
     # game that is not open to players may still be played in private rooms without coins (never in public
     # matchmaking or at stake tables). It never applies when ENV is "live".
     dev_rooms_setting: Optional[str] = None
+    # Local development only, like dev_rooms_setting: this switch also opens the game's coin tables and
+    # matchmaking (free and stake queues), so its rewards can be tried before it opens to players. Never on
+    # the live site.
+    dev_competitive_setting: Optional[str] = None
+    # A forfeit is settled per player (docs/bidding-rules.md, section 10): the exiting player loses their
+    # entry, their teammates get theirs back and each winner gets their own entry plus an equal share of the
+    # exiting player's, rounded down, with no table fee. False: winners are paid as for a completed match.
+    forfeit_shares_entry: bool = False
 
     @property
     def enabled(self) -> bool:
@@ -67,7 +75,8 @@ GAMES = {
                             implemented=True, open_to_players=False, stats_field="game_stats.bidding.stats",
                             streaks_field="game_stats.bidding.progression",
                             achievements_field="game_stats.bidding.achievement_unlocks",
-                            enable_setting="BIDDING_ENABLED", dev_rooms_setting="BIDDING_DEV_ROOMS"),
+                            enable_setting="BIDDING_ENABLED", dev_rooms_setting="BIDDING_DEV_ROOMS",
+                            dev_competitive_setting="BIDDING_DEV_COMPETITIVE", forfeit_shares_entry=True),
 }
 
 
@@ -97,10 +106,23 @@ def dev_private_rooms(game_type, env) -> bool:
     return bool(game and game.implemented and env and env != "live" and _switch_on(game.dev_rooms_setting))
 
 
+def dev_competitive(game_type, env) -> bool:
+    """True when a game that is not open to players may use its coin tables, matchmaking and rewards because
+    the local-development switch is on. Never on the live site (or when the environment is unknown)."""
+    game = definition(game_type)
+    return bool(game and game.implemented and env and env != "live" and _switch_on(game.dev_competitive_setting))
+
+
+def matchmaking_open(game_type, env) -> bool:
+    """Public matchmaking (free and stake queues): playable games, or the local-development switch."""
+    return is_playable(game_type) or dev_competitive(game_type, env)
+
+
 def can_start(game_type, *, is_public, stake, env) -> bool:
-    """Whether a room of this kind may be created, joined or started: any room of a playable game, or a
-    private room without a stake of a game opened for local development."""
-    if is_playable(game_type):
+    """Whether a room of this kind may be created, joined or started: any room of a playable game; any room
+    of a game opened for local competitive testing; or a private room without a stake of a game opened for
+    local development."""
+    if is_playable(game_type) or dev_competitive(game_type, env):
         return True
     return not is_public and not stake and dev_private_rooms(game_type, env)
 

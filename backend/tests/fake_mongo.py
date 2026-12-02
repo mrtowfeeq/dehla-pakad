@@ -183,6 +183,47 @@ def project(doc, projection):
     return out
 
 
+def _expression(doc, expr):
+    """The few aggregation expressions the app uses: "$field", {"$add": [...]} and {"$ifNull": [a, b]}."""
+    if isinstance(expr, str) and expr.startswith("$"):
+        value = get_path(doc, expr[1:])
+        return None if value is MISSING else value
+    if isinstance(expr, dict):
+        (operator, args), = expr.items()
+        if operator == "$add":
+            return sum(_expression(doc, a) or 0 for a in args)
+        if operator == "$ifNull":
+            value = _expression(doc, args[0])
+            return _expression(doc, args[1]) if value is None else value
+        raise NotImplementedError(f"expression {operator}")
+    return expr
+
+
+def _pipeline(docs, stages):
+    docs = [copy.deepcopy(d) for d in docs]
+    for stage in stages:
+        (name, spec), = stage.items()
+        if name == "$match":
+            docs = [d for d in docs if matches(d, spec)]
+        elif name == "$addFields":
+            for d in docs:
+                for field, expr in spec.items():
+                    set_path(d, field, _expression(d, expr))
+        elif name == "$sort":
+            docs = Cursor(docs).sort(list(spec.items())).docs
+        elif name == "$skip":
+            docs = docs[spec:]
+        elif name == "$limit":
+            docs = docs[:spec]
+        elif name == "$project":
+            docs = [project(d, spec) for d in docs]
+        elif name == "$count":
+            docs = [{spec: len(docs)}] if docs else []
+        else:
+            raise NotImplementedError(f"pipeline stage {name}")
+    return docs
+
+
 class Result:
     def __init__(self, matched=0, upserted_id=None, deleted=0, inserted_id=None):
         self.matched_count = self.modified_count = matched
@@ -291,6 +332,10 @@ class Collection:
     def find(self, query=None, projection=None):
         self.reads += 1
         return Cursor([project(d, projection) for d in self.docs if matches(d, query or {})])
+
+    def aggregate(self, pipeline):
+        self.reads += 1
+        return Cursor(_pipeline(self.docs, pipeline))
 
     async def count_documents(self, query, **_):
         self.reads += 1

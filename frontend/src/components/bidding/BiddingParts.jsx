@@ -7,6 +7,7 @@ import { PlayerAvatar } from "@/components/PlayerAvatar";
 import { TurnTimer } from "@/components/game/TurnTimer";
 import { Burst } from "@/components/game/Effects";
 import { SUIT_NAME, SUIT_SYMBOL, TEAM_NAME, cardSuit, isRed } from "@/lib/api";
+import { CoinIcon, formatCoins } from "@/components/coins/Coins";
 import { BIDDING_HAND, relSeat } from "@/hooks/useBiddingEffects";
 import { requiredTricks } from "@/hooks/useBiddingTrickProgress";
 
@@ -640,7 +641,45 @@ export function BiddingRoundResult({ st, players, mySeat, nextRoundAt, serverOff
   );
 }
 
-export function BiddingMatchOver({ st, players, mySeat, spectator = false, spectatorLinks = null }) {
+// Your result of a finished match, from the server (game_state.my_rewards and match_medals): coins, XP and
+// the medals of its rounds; a practice match (any bot) has none.
+export function BiddingRewards({ rewards, medals, practice }) {
+  if (practice || rewards?.practice) {
+    return <p className="mt-2 rounded-xl border border-sky-300/25 bg-sky-300/10 px-3 py-2 text-xs text-sky-100 [@media(max-height:500px)]:py-1" data-testid="match-practice-note">Practice match: no coins, XP, medals or statistics.</p>;
+  }
+  if (!rewards) return null;
+  const coins = rewards.entry ? (rewards.coins || 0) - rewards.entry : null;
+  const cells = [
+    ["XP", `+${rewards.xp || 0}`, "text-sky-200", "reward-xp"],
+    ["Medals", medals === null || medals === undefined ? "—" : `${medals > 0 ? "+" : medals < 0 ? "−" : ""}${Math.abs(medals)}`, medals < 0 ? "text-rose-300" : "text-amber-200", "reward-medals"],
+  ];
+  return (
+    <div className="mt-3 rounded-xl border border-white/10 bg-black/30 p-3 text-xs [@media(max-height:500px)]:mt-2 [@media(max-height:500px)]:py-1.5" data-testid="match-rewards">
+      <div className="grid grid-cols-3 gap-2 text-center">
+        <div data-testid="reward-coins">
+          <div className={`inline-flex items-center gap-1 font-mono text-lg font-bold ${coins === null ? "text-white/60" : coins >= 0 ? "text-emerald-300" : "text-rose-300"}`}>
+            {coins === null ? "—" : <><CoinIcon size={13} />{coins > 0 ? "+" : coins < 0 ? "−" : ""}{formatCoins(Math.abs(coins))}</>}
+          </div>
+          <div className="text-white/55">{rewards.table || "Free table"}</div>
+        </div>
+        {cells.map(([label, value, tone, id]) => (
+          <div key={id} data-testid={id}><div className={`font-mono text-lg font-bold ${tone}`}>{value}</div><div className="text-white/55">{label}</div></div>
+        ))}
+      </div>
+      {rewards.entry ? (
+        <p className="mt-2 text-center text-[11px] text-white/55" data-testid="reward-coin-detail">
+          {rewards.forfeit
+            ? rewards.won ? `Forfeit win: your ${formatCoins(rewards.entry)} entry back plus a share of the forfeited entry (no table fee).`
+              : rewards.coins ? "Your team forfeited: your entry was returned." : "You left the match: your entry is lost."
+            : rewards.won ? `Paid ${formatCoins(rewards.coins)} from the pot after the table fee.` : `Your ${formatCoins(rewards.entry)} entry went to the pot.`}
+        </p>
+      ) : null}
+      {!rewards.settled && <p className="mt-1 text-center text-[10px] text-white/45" data-testid="reward-settling">Settling rewards…</p>}
+    </div>
+  );
+}
+
+export function BiddingMatchOver({ st, players, mySeat, spectator = false, spectatorLinks = null, rewards = null, medals = null, practice = false }) {
   const myTeam = (mySeat ?? 0) % 2;
   const won = !spectator && st.winner_team === myTeam;
   const forfeit = st.forfeited_by !== null && st.forfeited_by !== undefined;
@@ -661,7 +700,7 @@ export function BiddingMatchOver({ st, players, mySeat, spectator = false, spect
         ))}
       </div>
       <p className="mt-3 text-xs text-white/60 [@media(max-height:500px)]:mt-2">Winners: {winners.map((p) => p.display_name || p.username).join(", ")}</p>
-      <p className="mt-2 rounded-xl border border-sky-300/25 bg-sky-300/10 px-3 py-2 text-xs text-sky-100 [@media(max-height:500px)]:py-1" data-testid="match-practice-note">Local test match: no coins, XP, medals or statistics.</p>
+      {!spectator && <BiddingRewards rewards={rewards} medals={medals} practice={practice} />}
       <div className="mt-4 grid grid-cols-2 gap-2 [@media(max-height:500px)]:mt-2">
         {spectatorLinks || <>
           <Link to="/home" className="btn-ghost" data-testid="match-over-home"><Home size={15} /> Home</Link>

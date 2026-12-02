@@ -35,7 +35,7 @@ try:
     from backend.game_service import (Hub, GameService, EMOJIS, now_iso, DEFAULT_TURN_DURATION,
                                       PUBLIC_TURN_DURATION, TurnDuration, SpectatorHub)
     from backend.spectator import spectator_invite_hash, public_game_card, SpectatorAccessError
-    from backend.progression import achievement_cards, ensure_streak_history, public_progression
+    from backend.progression import achievement_cards, bidding_view, ensure_streak_history, public_progression
     from backend.lobby_chat import (
         LobbyChatAccessError,
         LobbyChatRateLimiter,
@@ -54,12 +54,13 @@ try:
     from backend.wallet import STAKE_TIERS, InsufficientCoins, Wallet, WalletError, tier_view
     from backend.medals import MEDALS_PER_TEN, MEDALS_PER_TRICK, VICTORY_MEDALS, Medals, private_view
     from backend import leagues
-    from backend.game_types import (BIDDING, DEFAULT_GAME_TYPE, GAMES, can_start, definition, dev_private_rooms,
-                                    game_type_of, is_playable, of_implemented_games)
+    from backend.game_types import (BIDDING, DEFAULT_GAME_TYPE, GAMES, can_start, definition, dev_competitive,
+                                    dev_private_rooms, game_type_of, is_playable, matchmaking_open, of_game,
+                                    of_implemented_games)
 except ModuleNotFoundError:
     from bots import BOT_NAMES
-    from game_types import (BIDDING, DEFAULT_GAME_TYPE, GAMES, can_start, definition, dev_private_rooms, game_type_of,
-                            is_playable, of_implemented_games)
+    from game_types import (BIDDING, DEFAULT_GAME_TYPE, GAMES, can_start, definition, dev_competitive, dev_private_rooms,
+                            game_type_of, is_playable, matchmaking_open, of_game, of_implemented_games)
     from clerk_auth import (clerk_router, fetch_clerk_session, require_user, revoke_clerk_session,
                             verify_session_token)
     from session_guard import (SESSION_REPLACED_CODE, SESSION_REPLACED_MESSAGE, SessionGuard,
@@ -67,7 +68,7 @@ except ModuleNotFoundError:
     from game_service import (Hub, GameService, EMOJIS, now_iso, DEFAULT_TURN_DURATION,
                               PUBLIC_TURN_DURATION, TurnDuration, SpectatorHub)
     from spectator import spectator_invite_hash, public_game_card, SpectatorAccessError
-    from progression import achievement_cards, ensure_streak_history, public_progression
+    from progression import achievement_cards, bidding_view, ensure_streak_history, public_progression
     from admin_ops import (ROLES, ROLE_RANK, admin_audit_activity_visible, has_admin_permission,
                            admin_lobby_projection, is_bootstrap_admin, role_change_denial)
     from durable import durable
@@ -821,8 +822,14 @@ def player_level(member) -> int:
 
 
 @api_router.get("/wallet")
-async def wallet_state(member: dict = Depends(player)):
-    return await wallet.state(member["user_id"], level=player_level(member))
+async def wallet_state(game_type: Optional[str] = None, member: dict = Depends(player)):
+    """Your coins and the coin tables, with each table's pot and payouts for one game (default Dehla Pakad)."""
+    game_type = game_type or DEFAULT_GAME_TYPE
+    game = definition(game_type)
+    if game is None or not game.implemented:
+        raise HTTPException(400, "Unknown game")
+    return {**await wallet.state(member["user_id"], level=player_level(member), game_type=game_type),
+            "game_type": game_type}
 
 
 @api_router.get("/wallet/history")
@@ -884,9 +891,9 @@ async def medal_state(member: dict = Depends(player)):
             "history": await medals.history(uid)}
 
 
-async def _require_stake_seat(member, tier_id):
+async def _require_stake_seat(member, tier_id, game_type=DEFAULT_GAME_TYPE):
     """A player may sit at a stake table only at the tier's level and with the entry in their wallet."""
-    tier = tier_view(tier_id)
+    tier = tier_view(tier_id, game_type)
     if not tier:
         raise HTTPException(400, "Unknown table")
     if player_level(member) < tier["min_level"]:
@@ -975,6 +982,7 @@ async def profile(username: str, member: dict = Depends(player)):
     }
     return {**public_user(u), "is_me": uid == member["user_id"], "is_friend": bool(friend),
             "pending_request": bool(pending), "profile_stats": profile_stats,
+            "game_stats": {"bidding": bidding_view(u)},
             "achievements": achievement_cards({**EMPTY_STATS, **(u.get("stats") or {})}, progression, u.get("achievement_unlocks")),
             "recent_matches": recent}
 
@@ -1125,7 +1133,7 @@ async def room_view(room):
             "spectators_enabled": bool(room.get("is_public") or room.get("spectators_enabled")),
             "turn_duration": room.get("turn_duration", PUBLIC_TURN_DURATION if room.get("is_public") else DEFAULT_TURN_DURATION),
             "game_id": room.get("game_id"), "ready": {**room.get("ready", {}), **{b: True for b in bots}},
-            "stake": tier_view(room.get("stake_tier")) if room.get("stake_tier") else None,
+            "stake": tier_view(room.get("stake_tier"), game_type_of(room)) if room.get("stake_tier") else None,
             "seats": [bot_user(u, bots[u]) if u in bots else public_user(users[u]) if u in users else None for u in room["seats"]]}
 
 
@@ -1162,8 +1170,10 @@ async def list_games(member: dict = Depends(player)):
     """Which games this player can host in a private room, and which have public matchmaking."""
     return [{"game_type": game.id, "name": game.name, "seats": game.seats, "public_target": game.public_target,
              "private_rooms": can_start(game.id, is_public=False, stake=None, env=ENV),
-             "matchmaking": is_playable(game.id), "stakes": is_playable(game.id) and game.id == DEFAULT_GAME_TYPE,
-             "local_development": not is_playable(game.id) and dev_private_rooms(game.id, ENV)}
+             "matchmaking": matchmaking_open(game.id, ENV),
+             "stakes": (is_playable(game.id) and game.id == DEFAULT_GAME_TYPE) or dev_competitive(game.id, ENV),
+             "local_development": not is_playable(game.id) and (dev_private_rooms(game.id, ENV)
+                                                                or dev_competitive(game.id, ENV))}
             for game in GAMES.values() if game.implemented]
 
 
@@ -1332,7 +1342,8 @@ async def room_settings(code: str, body: RoomSettingsIn, member: dict = Depends(
     upd = {k: v for k, v in body.model_dump().items() if v is not None}
     if "target" in upd:
         _check_target(game_type_of(room), upd["target"])
-    if upd.get("stake_tier") not in (None, "free") and game_type_of(room) != DEFAULT_GAME_TYPE:
+    if upd.get("stake_tier") not in (None, "free") and game_type_of(room) != DEFAULT_GAME_TYPE and not can_start(
+            game_type_of(room), is_public=False, stake=upd["stake_tier"], env=ENV):
         raise HTTPException(409, "Coin tables are not available for this game yet")
     if "dealer_seat" in upd and game_type_of(room) == BIDDING:
         raise HTTPException(409, "Bidding's first dealer is chosen at random when the match starts")
@@ -1346,7 +1357,7 @@ async def room_settings(code: str, body: RoomSettingsIn, member: dict = Depends(
     elif stake_tier:
         if room.get("bots"):
             raise HTTPException(409, "Remove the bots first: stake tables are for human players only")
-        await _require_stake_seat(member, stake_tier)
+        await _require_stake_seat(member, stake_tier, game_type_of(room))
         # A new stake clears every Ready, so each player confirms the stake by readying again.
         upd.update(stake_tier=stake_tier, ready={})
     if any(key in upd for key in ("target", "dealer_seat", "turn_duration")):
@@ -1436,7 +1447,7 @@ async def set_ready(code: str, body: ReadyIn, member: dict = Depends(player)):
     if room["status"] != "lobby":
         raise HTTPException(409, "The game has started")
     if body.ready and room.get("stake_tier"):
-        await _require_stake_seat(member, room["stake_tier"])
+        await _require_stake_seat(member, room["stake_tier"], game_type_of(room))
     room = await db.rooms.find_one_and_update(scoped_query({"code": room["code"]}, ENV), {"$set": {f"ready.{member['user_id']}": body.ready}},
                                               projection={"_id": 0}, return_document=ReturnDocument.AFTER)
     if room.get("is_public") and _all_ready(room):
@@ -1525,10 +1536,10 @@ async def _create_stake_game(room):
     private room stays a lobby (409 naming the player); a public room is dissolved without them and the
     others requeue.
     """
-    tier = tier_view(room["stake_tier"])
+    tier = tier_view(room["stake_tier"], game_type_of(room))
     if not tier or room.get("bots"):
         await _release_start_claim(room["code"])
-        raise HTTPException(409, "Stake tables are for four players and no bots")
+        raise HTTPException(409, "Coin tables are for human players only: no bots")
     if not games.settlements.ready:
         await _release_start_claim(room["code"])
         raise HTTPException(503, "Stake tables are not available right now. Please try again later.")
@@ -1796,7 +1807,7 @@ def _queue_status(uid):
     game_type, tier = _queued_key(uid)
     queue = _queue_for(tier, game_type)
     return {"queued": True, "position": queue.index(uid) + 1, "waiting": len(queue), "tier": tier,
-            "game_type": game_type, "stake": tier_view(tier) if tier != "free" else None}
+            "game_type": game_type, "stake": tier_view(tier, game_type) if tier != "free" else None}
 
 
 @api_router.post("/matchmaking/join")
@@ -1804,11 +1815,12 @@ async def mm_join(body: Optional[MatchmakingJoinIn] = None, member: dict = Depen
     uid = member["user_id"]
     tier = (body.tier if body else None) or "free"
     game_type = (body.game_type if body else None) or DEFAULT_GAME_TYPE
-    _playable_game(game_type)
+    if not matchmaking_open(game_type, ENV):
+        _playable_game(game_type)  # raises 409
     if await games.is_busy(uid):
         raise HTTPException(409, "You are already in an active game")
     if tier != "free":
-        await _require_stake_seat(member, tier)
+        await _require_stake_seat(member, tier, game_type)
     refuse_if_draining()
     await leave_all_lobbies(uid)
     async with mm_lock:
@@ -1837,7 +1849,7 @@ async def _try_match(uid=None, tier="free", game_type=DEFAULT_GAME_TYPE):
         # While draining no public lobby is formed: requeued players stay in the queue, where the deploy
         # activity check counts them (a restart drops the in-memory queue anyway). A game that was switched
         # off meanwhile forms no new table either.
-        if len(queue) < game.seats or drain_seconds_left() > 0 or not game.playable:
+        if len(queue) < game.seats or drain_seconds_left() > 0 or not matchmaking_open(game.id, ENV):
             return None
         group = [queue.pop(0) for _ in range(game.seats)]
         mm_forming += len(group)
@@ -1951,11 +1963,19 @@ def hide_medal_balances(row, viewer_id):
 
 
 @api_router.get("/leaderboard")
-async def leaderboard(by: Literal["wins", "medals"] = "wins", page: int = 1, page_size: int = 20,
+async def leaderboard(by: Literal["wins", "medals", "bidding"] = "wins", page: int = 1, page_size: int = 20,
                       league: Optional[str] = None, member: dict = Depends(player)):
+    """wins: Dehla Pakad's ranking (its own wins); bidding: Bidding's; medals: the overall medal ranking of
+    both games."""
     if by == "medals":
         return await medal_leaderboard(member, page, page_size, league)
+    if by == "bidding":
+        return await bidding_leaderboard(member)
     return await wins_leaderboard(member)
+
+
+# Wins in both games, for the overall medal ranking (players without a game's statistics count 0).
+ALL_WINS = {"$add": [{"$ifNull": ["$stats.wins", 0]}, {"$ifNull": ["$game_stats.bidding.stats.wins", 0]}]}
 
 
 # Human accounts that may be ranked: bots never have accounts; restricted accounts are left out.
@@ -1982,35 +2002,56 @@ async def medal_leaderboard(member, page=1, page_size=20, league=None):
         if high is not None:  # everyone above this league ranks ahead of it
             offset = await db.users.count_documents({**_ranked_players(), "medals": {"$gt": high}})
     total = await db.users.count_documents(query)
-    docs = await (db.users.find(query, {"_id": 0}).sort([("medals", -1), ("stats.wins", -1), ("user_id", 1)])
-                  .skip((page - 1) * page_size).limit(page_size).to_list(page_size))
+    # Lifetime medals, then wins in both games, then the account (stable).
+    docs = await db.users.aggregate([
+        {"$match": query}, {"$addFields": {"all_wins": ALL_WINS}},
+        {"$sort": {"medals": -1, "all_wins": -1, "user_id": 1}},
+        {"$skip": (page - 1) * page_size}, {"$limit": page_size}, {"$project": {"_id": 0, "all_wins": 0}},
+    ]).to_list(page_size)
     rows = []
     for i, d in enumerate(docs):
         p = public_user(d)
         st = p["stats"]
+        bidding_wins = int((((d.get("game_stats") or {}).get("bidding") or {}).get("stats") or {}).get("wins") or 0)
         rows.append({**p, "rank": offset + (page - 1) * page_size + i + 1,
-                     "win_rate": round(100 * st["wins"] / st["games_played"]) if st["games_played"] else 0})
-    # Your own global rank: everyone ahead of you in exactly the order above (medals, then wins, then
-    # user id; like MongoDB, a missing value sorts below every number), counted on the server.
+                     "win_rate": round(100 * st["wins"] / st["games_played"]) if st["games_played"] else 0,
+                     # Wins in both games: the ranking's tie-breaker after medals.
+                     "all_wins": int(st["wins"] or 0) + bidding_wins})
+    # Your own global rank: everyone ahead of you in exactly the order above (medals, then wins in both games,
+    # then user id; like MongoDB, a missing medal total sorts below every number), counted on the server.
     await medals.ensure(member["user_id"])
     me = await db.users.find_one({"user_id": member["user_id"], **IN_ENV}, {"_id": 0}) or {}
     mine = int(me.get("medals") or 0)
-    raw_wins = (me.get("stats") or {}).get("wins")
-    same = {**_ranked_players(), "medals": mine}
+    my_wins = (int((me.get("stats") or {}).get("wins") or 0)
+               + int((((me.get("game_stats") or {}).get("bidding") or {}).get("stats") or {}).get("wins") or 0))
     ahead = await db.users.count_documents({**_ranked_players(), "medals": {"$gt": mine}})
-    if raw_wins is None:
-        ahead += await db.users.count_documents({**same, "stats.wins": {"$ne": None}})
-        ahead += await db.users.count_documents({**same, "stats.wins": None, "user_id": {"$lt": member["user_id"]}})
-    else:
-        ahead += await db.users.count_documents({**same, "stats.wins": {"$gt": int(raw_wins)}})
-        ahead += await db.users.count_documents({**same, "stats.wins": int(raw_wins), "user_id": {"$lt": member["user_id"]}})
-    my_rank = ahead + 1
+    tied = await db.users.aggregate([
+        {"$match": {**_ranked_players(), "medals": mine}}, {"$addFields": {"all_wins": ALL_WINS}},
+        {"$match": {"$or": [{"all_wins": {"$gt": my_wins}},
+                            {"all_wins": my_wins, "user_id": {"$lt": member["user_id"]}}]}},
+        {"$count": "n"},
+    ]).to_list(1)
+    my_rank = ahead + (tied[0]["n"] if tied else 0) + 1
     my_league = leagues.public_league(mine)
     in_view = not league or league == my_league["id"]
     return {"by": "medals", "league": league, "page": page, "page_size": page_size, "total": total,
             "pages": max(1, -(-total // page_size)), "rows": rows,
             "me": {"rank": my_rank, "medals": mine, "league": my_league,
                    "page": ((my_rank - offset - 1) // page_size + 1) if in_view else None}}
+
+
+async def bidding_leaderboard(member: dict):
+    """Top 50 Bidding players: most Bidding wins, then fewer Bidding matches, then the account. Only Bidding's
+    own statistics (competitive matches; practice matches never count)."""
+    query = {**_ranked_players(), "game_stats.bidding.stats.games_played": {"$gt": 0}}
+    order = [("game_stats.bidding.stats.wins", -1), ("game_stats.bidding.stats.games_played", 1), ("user_id", 1)]
+    docs = await db.users.find(query, {"_id": 0}).sort(order).limit(50).to_list(50)
+    rows = []
+    for i, d in enumerate(docs):
+        own = bidding_view(d)
+        rows.append({**public_user(d), "rank": i + 1, "bidding": own["stats"], "win_rate": own["stats"]["win_rate"],
+                     "best_win_streak": own["best_win_streak"]})
+    return rows
 
 
 async def wins_leaderboard(member: dict):

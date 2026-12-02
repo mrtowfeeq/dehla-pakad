@@ -1,4 +1,4 @@
-"""Bidding: the authoritative six-player engine. The rules are docs/bidding-rules.md (approved v1.0).
+"""Bidding: the authoritative six-player engine. The rules are docs/bidding-rules.md (approved v1.1).
 
 Seats 0..5 go anti-clockwise: "the player to X's right" is (X + 1) % 6 and every turn order moves that way.
 Teams alternate: team 0 = seats 0, 2, 4 and team 1 = seats 1, 3, 5.

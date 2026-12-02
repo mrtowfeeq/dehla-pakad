@@ -1,6 +1,6 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
-import BiddingTable, { biddingTrick } from "./BiddingTable";
+import BiddingTable, { biddingTrick, exitTerms } from "./BiddingTable";
 
 jest.mock("react-router-dom", () => {
   const ReactModule = jest.requireActual("react");
@@ -63,8 +63,8 @@ const snapshot = (st) => ({
   type: "game_state", game_id: "G1", game_type: "bidding", room_code: "ROOM42", status: "active", players, state: st,
   turn_duration: 30, turn_phase: "normal", turn_deadline: "2099-01-01T00:00:00Z", turn_seat: 0, server_time: new Date().toISOString(),
 });
-const load = async (st) => {
-  global.__app = { api: { get: jest.fn().mockResolvedValue({ data: snapshot(st) }), post: jest.fn() }, send: jest.fn().mockReturnValue(true), connected: true };
+const load = async (st, extra = {}) => {
+  global.__app = { api: { get: jest.fn().mockResolvedValue({ data: { ...snapshot(st), ...extra } }), post: jest.fn() }, send: jest.fn().mockReturnValue(true), connected: true, me: { user_id: "u0" } };
   await act(async () => { root.render(<BiddingTable />); });
 };
 
@@ -128,9 +128,38 @@ test("round and match results are shown", async () => {
   expect($("match-result-detail").textContent).toContain("P2's team forfeited");
   act(() => root.unmount());
   root = createRoot(container);
-  await load(state({ phase: "match_over", winner_team: 0, scores: [72, 42], can_bid: [] }));
+  await load(state({ phase: "match_over", winner_team: 0, scores: [72, 42], can_bid: [] }), { practice: true });
   expect($("match-result-detail").textContent).toBe("Team A reached the Target Lead of 30, winning by 30 points.");
   expect($("match-practice-note")).not.toBeNull();
+  expect($("match-rewards")).toBeNull();
+});
+
+test("a competitive match shows your coins, XP and medals", async () => {
+  const rewards = { won: true, forfeit: false, practice: false, competitive: true, settled: true, coins: 900, entry: 500, table: "City Table", xp: 150 };
+  await load(state({ phase: "match_over", winner_team: 0, scores: [72, 42], can_bid: [] }),
+    { practice: false, my_rewards: rewards, match_medals: { eligible: true, rounds: [], totals: { u0: 5 } } });
+  expect($("match-practice-note")).toBeNull();
+  expect($("reward-coins").textContent).toContain("+400");
+  expect($("reward-coins").textContent).toContain("City Table");
+  expect($("reward-xp").textContent).toContain("+150");
+  expect($("reward-medals").textContent).toContain("+5");
+  expect($("reward-settling")).toBeNull();
+  act(() => root.unmount());
+  root = createRoot(container);
+  const left = { ...rewards, won: false, forfeit: true, coins: 0, xp: 0, settled: false };
+  await load(state({ phase: "match_over", winner_team: 1, forfeited_by: 0, scores: [6, 12], can_bid: [] }),
+    { my_rewards: left, match_medals: { eligible: true, rounds: [], totals: { u0: -2 } } });
+  expect($("reward-coins").textContent).toContain("−500");
+  expect($("reward-coin-detail").textContent).toContain("entry is lost");
+  expect($("reward-medals").textContent).toContain("−2");
+  expect($("reward-settling")).not.toBeNull();
+});
+
+test("the exit warning states what leaving costs", () => {
+  expect(exitTerms({ practice: true })).toContain("practice match");
+  expect(exitTerms({ forfeit_terms: null })).toContain("no XP");
+  expect(exitTerms({ forfeit_terms: { entry: 2500, winner: 3333, teammate: 2500, exiting: 0, table: 1 } }))
+    .toBe("You lose your 2,500-coin entry and get no XP. Your teammates get their entry back; each opponent gets 3,333.");
 });
 
 test("the trick shows your just-played card at once", () => {

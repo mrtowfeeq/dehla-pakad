@@ -6,6 +6,8 @@ Running it on production, looking at single matches and repairing anything each 
 
 * ``settlements``: matches settled by the current version, by status, and players whose coin history is
   still waiting to be written. Anything pending, waiting or in review blocks a rollback (exit code 3).
+* ``settlements_by_game``: the same statuses for each game (a plan without a game type is Dehla Pakad), so
+  a Bidding settlement that is pending or in review is visible on its own.
 * ``older_finished`` / ``older_cancelled``: stake matches that ended under an older version (no settlement):
     paid         everybody who was owed coins got them, and nobody else did
     unpaid       proven: nobody got anything (see below)
@@ -31,6 +33,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 
 from durable import durable
 from env_scope import scoped_query
+from game_types import DEFAULT_GAME_TYPE, GAMES
 from wallet import STAKE_REASONS, Wallet
 
 STATUSES = ("pending", "needs_review", "complete")
@@ -85,6 +88,10 @@ async def audit(db, env):
         "settlements": {s: await games.count_documents(scoped_query({"settlement.status": s}, env)) for s in STATUSES},
         "older_without_history": 0, "older_paid_without_coin_history": 0, "unreadable_matches": 0,
     }
+    report["settlements_by_game"] = {
+        game: {s: await games.count_documents(scoped_query({"settlement.status": s, "settlement.game_type": (
+            {"$in": [None, game]} if game == DEFAULT_GAME_TYPE else game)}, env)) for s in STATUSES}
+        for game in GAMES}
     report["settlements"]["players_with_waiting_coin_history"] = await users.count_documents(
         scoped_query({"wallet_outbox.key": {"$exists": True}}, env))
     for status in ("finished", "cancelled"):
