@@ -376,8 +376,11 @@ collections, indexes), but not every change is compatible with it:
 > - The multi-game release must be live, with every other game switched off, **before** another game is
 >   enabled. From then on, never roll back past it while any room, match or settlement of another game
 >   exists.
-> - Before another game is enabled, a second service guard is needed (separate approval): see
->   `docs/multi-game.md`, Rollback safeguards.
+> - Before another game is enabled, a second service guard is needed (separate approval):
+>   `AssertPathExists=/opt/dehla-pakad/current/backend/release_guards/bidding_settlement.txt`, next to the
+>   settlement guard. See `docs/multi-game.md`, Rollback safeguards.
+> - To stop new Bidding matches, set `BIDDING_ENABLED=paused` (or remove it) instead of rolling back:
+>   existing matches still finish and settle.
 > - The same rules as above still apply: no active match, the settlement audit exits with code 0, and never
 >   `--allow-active`.
 

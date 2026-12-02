@@ -14,12 +14,28 @@ second game: `docs/bidding-rules.md`.
 | Game | `game_type` | Seats | Winners | Public target | State in this release |
 |---|---|---:|---:|---:|---|
 | Dehla Pakad | `dehla_pakad` | 4 | 2 | 7 | Playable |
-| Bidding | `bidding` | 6 | 3 | 30 | Implemented with its rewards, **closed to players** |
+| Bidding | `bidding` | 6 | 3 | 30 | Implemented with its rewards, **off until `BIDDING_ENABLED=true`** |
 
-A game is playable only when its rules are implemented, it is **open to players** and it is enabled.
-Bidding is not open to players yet, so normal users cannot create, join, queue for or start it whatever
-`BIDDING_ENABLED` says. Only the local development switches below open it. A Bidding match is still loaded,
-played by its timers and bots, and settled, because this release implements it.
+A game is playable only when its rules are implemented, it is open to players and it is enabled. A Bidding
+match that exists is always loaded, played by its timers and bots, and settled, because this release
+implements it, whatever the switches below say.
+
+### Production switch (`BIDDING_ENABLED`)
+
+| Value | New rooms, joins, queues and starts | Shown to players | Existing matches |
+|---|---|---|---|
+| unset (or anything else) | refused (409) | no | played and settled |
+| `true` | private rooms, public matchmaking and coin tables | yes | played and settled |
+| `paused` | refused (409) | listed as paused (Leaderboard tab kept) | played and settled |
+
+- Start with it **unset**. Set `true` only after the release has been verified in production, and
+  `paused` to stop new Bidding matches without hiding anything (then restart the backend).
+- Turning it off or pausing it never cancels, hides or blocks a match, its settlement, its recovery, its
+  spectators, the deploy activity check or the settlement audit: all of them depend only on the game being
+  implemented. A queued player whose game is switched off is never matched.
+- `GET /api/games` returns `private_rooms`, `matchmaking`, `stakes`, `listed`, `paused` and
+  `local_development` for each game.
+- The local development switches below never apply on the live site. Never set them in production.
 
 ### Bidding rewards (docs/bidding-rules.md, sections 10 and 11)
 
@@ -93,15 +109,18 @@ Dehla Pakad exists**. Older releases know only Dehla Pakad: they would load such
 rules, or count its result in Dehla Pakad's totals.
 
 1. Deploy this release, with every other game switched off, **before** any other game is enabled anywhere.
-2. Before another game is enabled in production, add a second service guard (separate approval), next to
+2. Before Bidding is enabled in production, add a second service guard (separate approval), next to
    the existing settlement guard:
 
    ```text
-   AssertPathExists=/opt/dehla-pakad/current/backend/game_types/__init__.py
+   AssertPathExists=/opt/dehla-pakad/current/backend/release_guards/bidding_settlement.txt
    ```
 
-   It stops a release without the game registry from starting, including after an automatic rollback.
-3. Never roll back past this release once another game has been enabled, unless no record of that game
-   exists in the database.
+   The marker file exists only from the release that pays Bidding's rewards and has the production switch.
+   It stops every older release from starting, including after an automatic rollback: releases without
+   the game registry (Bidding read as Dehla Pakad) and the earlier Bidding development commits (Bidding
+   history recorded without its coins, XP or medals). Never delete or rename the file.
+3. Never roll back past this release once Bidding has been enabled, unless no Bidding room, match or
+   settlement exists in the database. Any rollback still needs no active match and an audit exit code of 0.
 
 See also `deploy/README.md`, section 10.

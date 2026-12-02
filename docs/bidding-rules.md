@@ -1,6 +1,6 @@
 # Bidding: game rules
 
-**Status:** Approved, version 1.1 (2 December 2026). Implementation: gameplay and table (Phase 3) and coins, XP, medals, stats, achievements and rankings (Phase 4) are implemented, but Bidding is **not open to players**: it can only be tried on a local development server (see `docs/multi-game.md`).
+**Status:** Approved, version 1.1 (2 December 2026). Implementation: gameplay and table (Phase 3) and coins, XP, medals, stats, achievements and rankings (Phase 4) are implemented. Bidding stays **off in production** until `BIDDING_ENABLED=true` is set (see `docs/multi-game.md`, Production switch).
 
 **Changes in version 1.1:** the match target is a **target lead** (the points a team must be ahead of the
 other team), not a score to reach. See section 6. Round scoring, dealer rotation and every other rule are

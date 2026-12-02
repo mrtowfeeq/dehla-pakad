@@ -4,10 +4,19 @@ Every room, game and match-history row carries ``game_type``. A record without o
 registry existed and is Dehla Pakad, so no existing record needs to be rewritten. An unknown type (one added
 by a newer release) is never treated as Dehla Pakad: this release refuses to load, play or settle it.
 
-A game is *playable* only when its rules are implemented in this release, it is open to players and it is
-enabled. Bidding's engine and bots exist (docs/bidding-rules.md), but it is not open to players until its
-table, matchmaking and rewards are ready, so normal users cannot play it whatever ``BIDDING_ENABLED`` says.
-Only isolated local tests start Bidding matches.
+A game is *playable* (new rooms, matchmaking and coin tables) only when its rules are implemented in this
+release, it is open to players and it is enabled. Bidding is controlled in production by ``BIDDING_ENABLED``
+(docs/multi-game.md, Production switch):
+
+* unset, empty or anything else: off. Nobody can create, join, queue for or start a Bidding match, and it is
+  not offered anywhere (the state of the first deployment).
+* ``true``: open to everyone: private rooms, public matchmaking and coin tables.
+* ``paused``: no new Bidding rooms, joins, queues or starts, but it stays listed (history, statistics and its
+  leaderboard), for taking it out of service after it was open.
+
+Whatever the switch says, a Bidding match that already exists is still loaded, played (timers, bots,
+reconnection), spectated and settled, because that depends only on ``implemented``: switching Bidding off can
+never hide, abandon or block the settlement of an existing match.
 """
 
 import os
@@ -41,7 +50,7 @@ class GameDefinition:
     stats_field: str
     streaks_field: str
     achievements_field: str
-    enable_setting: Optional[str] = None  # environment switch; None means always enabled
+    enable_setting: Optional[str] = None  # environment switch ("true", "paused"); None means always enabled
     open_to_players: bool = True  # False: rooms, matchmaking and starts refuse it whatever the switch says
     # Local development only: when this environment switch is "true" and the server is not the live site, a
     # game that is not open to players may still be played in private rooms without coins (never in public
@@ -56,11 +65,22 @@ class GameDefinition:
     # exiting player's, rounded down, with no table fee. False: winners are paid as for a completed match.
     forfeit_shares_entry: bool = False
 
+    def _setting(self) -> str:
+        return os.environ.get(self.enable_setting or "", "").strip().lower()
+
     @property
     def enabled(self) -> bool:
+        """New rooms, matchmaking and coin tables are allowed."""
         if self.enable_setting is None:
             return True
-        return os.environ.get(self.enable_setting, "").strip().lower() == "true"
+        return self._setting() == "true"
+
+    @property
+    def listed(self) -> bool:
+        """Shown to players (history, statistics, leaderboard), even when paused for new matches."""
+        if not (self.implemented and self.open_to_players):
+            return False
+        return self.enable_setting is None or self._setting() in ("true", "paused")
 
     @property
     def playable(self) -> bool:
@@ -72,7 +92,7 @@ GAMES = {
                                 implemented=True, stats_field="stats", streaks_field="progression",
                                 achievements_field="achievement_unlocks"),
     BIDDING: GameDefinition(id=BIDDING, name="Bidding", seats=6, winners=3, public_target=30,
-                            implemented=True, open_to_players=False, stats_field="game_stats.bidding.stats",
+                            implemented=True, stats_field="game_stats.bidding.stats",
                             streaks_field="game_stats.bidding.progression",
                             achievements_field="game_stats.bidding.achievement_unlocks",
                             enable_setting="BIDDING_ENABLED", dev_rooms_setting="BIDDING_DEV_ROOMS",

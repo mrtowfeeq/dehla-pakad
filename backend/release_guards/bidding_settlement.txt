@@ -1,0 +1,10 @@
+Release guard: this release can settle Bidding matches (coins, forfeits, XP, medals, statistics).
+
+Do not delete or rename this file. Before Bidding is enabled in production, the backend service gets
+
+    AssertPathExists=/opt/dehla-pakad/current/backend/release_guards/bidding_settlement.txt
+
+next to the settlement guard, so that systemd refuses to start any release without it: every release before
+this one either treats a Bidding match as Dehla Pakad (no game registry) or records its history without
+paying its coins and rewards (Bidding Phases 2 and 3). See deploy/README.md, section 10, and
+docs/multi-game.md, Rollback safeguards.

@@ -201,14 +201,14 @@ test("a Bidding room offers its coin tables only where the server opens them and
   // Coin tables closed (no BIDDING_DEV_COMPETITIVE): no stake choice.
   await render(bidRoom());
   expect(tid("lobby-stake-setting")).toBeNull();
-  expect(tid("lobby-game-mode").textContent).toBe("Local test · rewards count");
+  expect(tid("lobby-game-mode").textContent).toBe("Competitive · rewards count");
   act(() => root.unmount());
   root = createRoot(container);
   const tiers = [{ id: "royal", name: "Royal Table", entry: 2500, payout: 4500, min_level: 6, unlocked: true, affordable: true }];
   const stake = { id: "royal", name: "Royal Table", entry: 2500, payout: 4500, forfeit: { winner: 3333, teammate: 2500, exiting: 0, table: 1 } };
   const room = bidRoom({ stake_tier: "royal", stake });
   const get = jest.fn((url, opts) => Promise.resolve({ data: url === "/friends" ? []
-    : url === "/games" ? [{ game_type: "bidding", stakes: true }]
+    : url === "/games" ? [{ game_type: "bidding", stakes: true, local_development: true }]
       : url === "/wallet" ? { tiers: opts?.params?.game_type === "bidding" ? tiers : [] } : room }));
   global.__app = { me: { user_id: "me" }, api: { get, post: jest.fn().mockResolvedValue({}), patch: jest.fn().mockResolvedValue({}), delete: jest.fn().mockResolvedValue({}) } };
   await act(async () => { root.render(<Lobby />); });
@@ -217,6 +217,7 @@ test("a Bidding room offers its coin tables only where the server opens them and
   expect(tid("stake-option-royal")).not.toBeNull();
   expect(tid("lobby-stake").textContent).toContain("the three winners get 4,500 each");
   expect(tid("lobby-forfeit-terms").textContent).toContain("each winner gets 3,333");
+  expect(tid("lobby-game-mode").textContent).toBe("Local test · rewards count");
 });
 
 test("a Bidding room with a bot is a practice match", async () => {

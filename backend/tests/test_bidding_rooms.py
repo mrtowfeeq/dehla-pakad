@@ -44,7 +44,7 @@ def test_bidding_dev_rooms_need_the_switch_and_never_run_live(monkeypatch, value
     monkeypatch.setenv("BIDDING_DEV_ROOMS", value)
     assert game_types.dev_private_rooms(BIDDING, env_name) is allowed
     assert game_types.can_start(BIDDING, is_public=False, stake=None, env=env_name) is allowed
-    assert not game_types.is_playable(BIDDING)  # never opened to players by the switch
+    assert not game_types.is_playable(BIDDING)  # the local switch never opens it to players
 
 
 def test_the_switch_never_opens_public_tables_stakes_or_other_games(monkeypatch):

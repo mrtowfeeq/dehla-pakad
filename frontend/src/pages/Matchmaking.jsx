@@ -65,7 +65,7 @@ const BIDDING_CHIPS = [
   { label: "6 players", Icon: Users },
   { label: "Random teams of 3", Icon: Shuffle },
   { label: "Lead by 30", Icon: Trophy },
-  { label: "Local test", Icon: Timer },
+  { label: "Bids 5 to 8", Icon: Timer },
 ];
 
 const RULE_CHIPS = [

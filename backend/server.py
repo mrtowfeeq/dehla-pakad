@@ -1171,9 +1171,12 @@ async def list_games(member: dict = Depends(player)):
     return [{"game_type": game.id, "name": game.name, "seats": game.seats, "public_target": game.public_target,
              "private_rooms": can_start(game.id, is_public=False, stake=None, env=ENV),
              "matchmaking": matchmaking_open(game.id, ENV),
-             "stakes": (is_playable(game.id) and game.id == DEFAULT_GAME_TYPE) or dev_competitive(game.id, ENV),
+             "stakes": is_playable(game.id) or dev_competitive(game.id, ENV),
              "local_development": not is_playable(game.id) and (dev_private_rooms(game.id, ENV)
-                                                                or dev_competitive(game.id, ENV))}
+                                                                or dev_competitive(game.id, ENV)),
+             # Shown to players (history, statistics, leaderboard) even while new matches are paused.
+             "listed": game.listed or dev_private_rooms(game.id, ENV) or dev_competitive(game.id, ENV),
+             "paused": game.listed and not game.playable}
             for game in GAMES.values() if game.implemented]
 
 
@@ -2874,7 +2877,7 @@ async def _rematch_queues():
     for game_type, tier, queue in list(_all_queues()):
         try:
             game = definition(game_type)
-            while drain_seconds_left() == 0 and game.playable and len(queue) >= game.seats:
+            while drain_seconds_left() == 0 and matchmaking_open(game.id, ENV) and len(queue) >= game.seats:
                 await _try_match(tier=tier, game_type=game_type)  # takes one table's players each time
         except Exception:
             logger.exception("Matchmaking after the restart drain failed (%s, tier %s)", game_type, tier)

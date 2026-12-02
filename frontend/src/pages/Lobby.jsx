@@ -250,18 +250,22 @@ export default function Lobby() {
   const [tiers, setTiers] = useState([]);
   const hostsPrivate = !!room && !room.is_public && room.host_id === me.user_id;
   const roomGame = room ? gameTypeOf(room) : null;
-  // Another game's coin tables are offered only where the server opens them (GET /games: stakes).
+  // Another game's coin tables are offered only where the server opens them (GET /games: stakes), and a
+  // local development server is labelled as such.
   const [gameStakes, setGameStakes] = useState(false);
+  const [localTest, setLocalTest] = useState(false);
   useEffect(() => {
-    if (!hostsPrivate) return;
     if (roomGame !== BIDDING) {
-      api.get("/wallet").then((r) => setTiers(Array.isArray(r.data?.tiers) ? r.data.tiers : [])).catch(() => {});
+      if (hostsPrivate) api.get("/wallet").then((r) => setTiers(Array.isArray(r.data?.tiers) ? r.data.tiers : [])).catch(() => {});
       return;
     }
+    if (!roomGame) return;
     Promise.resolve().then(() => api.get("/games")).then((r) => {
-      const open = !!(Array.isArray(r?.data) && r.data.find((g) => g.game_type === BIDDING)?.stakes);
+      const info = Array.isArray(r?.data) ? r.data.find((g) => g.game_type === BIDDING) : null;
+      setLocalTest(!!info?.local_development);
+      const open = !!info?.stakes;
       setGameStakes(open);
-      if (open) return api.get("/wallet", { params: { game_type: BIDDING } }).then((w) => setTiers(Array.isArray(w.data?.tiers) ? w.data.tiers : []));
+      if (open && hostsPrivate) return api.get("/wallet", { params: { game_type: BIDDING } }).then((w) => setTiers(Array.isArray(w.data?.tiers) ? w.data.tiers : []));
       return null;
     }).catch(() => {});
   }, [api, hostsPrivate, roomGame]);
@@ -336,7 +340,7 @@ export default function Lobby() {
               <p className="mt-2 inline-flex flex-wrap items-center gap-1.5 text-[11px]" data-testid="lobby-game">
                 <span className="rounded-full border border-amber-300/40 bg-amber-300/10 px-2.5 py-1 font-bold uppercase tracking-wider text-amber-100">{gameName(BIDDING)} · 3 vs 3</span>
                 <span className="rounded-full border border-sky-300/40 bg-sky-300/10 px-2.5 py-1 font-semibold text-sky-100" data-testid="lobby-game-mode">
-                  {hasBots ? "Practice · no rewards" : "Local test · rewards count"}
+                  {hasBots ? "Practice · no rewards" : localTest ? "Local test · rewards count" : "Competitive · rewards count"}
                 </span>
               </p>
             )}
@@ -505,7 +509,7 @@ export default function Lobby() {
                   {bidding
                     ? <p className="rounded-xl border border-sky-300/25 bg-sky-300/10 px-3 py-2 text-xs text-sky-100" data-testid="bidding-practice-note">
                       {hasBots ? "Practice match: with a bot at the table there are no coins, XP, medals or statistics."
-                        : "Bidding is in local testing. Six players and no bots: wins, XP and medals count."}
+                        : `${localTest ? "Bidding is in local testing. " : ""}Six players and no bots: wins, XP and medals count.`}
                     </p>
                     : room.seats.some((p) => p?.is_bot) && <p className="rounded-xl border border-white/10 bg-black/20 px-3 py-2 text-xs text-white/55" data-testid="bots-practice-note">Games with bots are practice — they don't count toward stats or the leaderboard.</p>}
                 </>

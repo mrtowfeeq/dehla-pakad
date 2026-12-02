@@ -141,4 +141,6 @@ start. They cannot prove real indexes, write concerns, separate processes or a c
 **`tests/test_settlement_mongo.py` must pass on a real replica set before a release.** It is skipped without
 `SETTLEMENT_TEST_MONGO_URL`, refuses any member that is not on the same computer, and only deletes the
 databases it created. The step-down test also needs `SETTLEMENT_TEST_STEP_DOWN=1` and a replica set that exists
-only for these tests.
+only for these tests. **`tests/test_bidding_mongo.py`** (same variable and safeguards) does the same for
+Bidding: six entries taken once, normal and forfeit settlement with coins conserved, a process killed at
+every write, the leaderboards and the audit.

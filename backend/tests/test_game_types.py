@@ -41,19 +41,29 @@ def test_existing_records_and_requests_without_a_game_type_are_dehla_pakad():
     assert matches({"game_type": BIDDING}, of_game(BIDDING)) and not matches({"id": 1}, of_game(BIDDING))
 
 
-@pytest.mark.parametrize("switch", [None, "true", "false"])
-def test_bidding_is_registered_for_six_but_cannot_be_played_in_this_release(monkeypatch, switch):
+@pytest.mark.parametrize("switch, playable, listed", [
+    (None, False, False), ("", False, False), ("false", False, False), ("yes", False, False),
+    ("true", True, True), (" TRUE ", True, True), ("paused", False, True), ("Paused", False, True),
+])
+def test_bidding_is_registered_for_six_and_only_the_production_switch_opens_it(monkeypatch, switch, playable, listed):
+    """BIDDING_ENABLED: off unless "true" (open) or "paused" (listed, but no new matches)."""
     if switch is None:
         monkeypatch.delenv("BIDDING_ENABLED", raising=False)
     else:
         monkeypatch.setenv("BIDDING_ENABLED", switch)
+    for name in ("BIDDING_DEV_ROOMS", "BIDDING_DEV_COMPETITIVE"):
+        monkeypatch.delenv(name, raising=False)
     bidding = definition(BIDDING)
     assert (bidding.seats, bidding.winners, bidding.public_target) == (6, 3, 30)
-    assert bidding.enabled == (switch == "true")
-    assert not bidding.playable and not game_types.is_playable(BIDDING)
+    assert bidding.playable is playable and game_types.is_playable(BIDDING) is playable and bidding.listed is listed
+    for env in ("live", "preview"):
+        assert game_types.matchmaking_open(BIDDING, env) is playable
+        for is_public, stake in ((False, None), (True, None), (False, "chai")):
+            assert game_types.can_start(BIDDING, is_public=is_public, stake=stake, env=env) is playable
     assert game_types.is_playable(DEHLA_PAKAD) and not game_types.is_playable("future")
-    with pytest.raises(UnsupportedGame):
-        game_types.require_playable(BIDDING)
+    if not playable:
+        with pytest.raises(UnsupportedGame):
+            game_types.require_playable(BIDDING)
 
 
 # ---------------- rooms ----------------
@@ -65,8 +75,8 @@ def test_a_new_room_is_dehla_pakad_with_four_seats_unless_another_game_is_asked_
     assert stored["game_type"] == DEHLA_PAKAD and stored["seats"] == ["u0", None, None, None]
 
 
-@pytest.mark.parametrize("switch", ["", "true"])
-def test_a_bidding_room_cannot_be_created_yet(env, monkeypatch, switch):
+@pytest.mark.parametrize("switch", ["", "false", "paused"])
+def test_a_bidding_room_cannot_be_created_while_bidding_is_off_or_paused(env, monkeypatch, switch):
     monkeypatch.setenv("BIDDING_ENABLED", switch)
     db, _ = env({"u0": 1000})
     with pytest.raises(HTTPException) as refused:

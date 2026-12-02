@@ -202,13 +202,13 @@ export default function Leaderboard() {
     const asked = new URLSearchParams(window.location.search).get("board");
     return asked === "medals" || asked === "bidding" ? asked : "wins";
   });
-  // Bidding's board only where the server offers Bidding to this player (a local development server today).
+  // Bidding's board only where the server lists Bidding (open, paused for new matches, or local development).
   const [biddingShown, setBiddingShown] = useState(false);
   useEffect(() => {
     let live = true;
     Promise.resolve().then(() => api.get("/games")).then((r) => {
       const g = Array.isArray(r?.data) ? r.data.find((x) => x.game_type === "bidding") : null;
-      if (live) setBiddingShown(!!(g && (g.private_rooms || g.matchmaking)));
+      if (live) setBiddingShown(!!(g && (g.listed || g.private_rooms || g.matchmaking)));
     }).catch(() => {});
     return () => { live = false; };
   }, [api]);

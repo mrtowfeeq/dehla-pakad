@@ -88,7 +88,7 @@ export default function CreateRoom() {
       </div>
       {bidding && (
         <p className="mt-4 rounded-2xl border border-sky-300/30 bg-sky-300/10 px-4 py-3 text-sm text-sky-100" data-testid="bidding-practice-note">
-          Bidding is in local testing. With six players and no bots, wins, XP and medals count{info(BIDDING)?.stakes ? "; choose a coin table in the lobby" : ""}. Any bot makes it a practice match with no rewards.
+          {info(BIDDING)?.local_development ? "Bidding is in local testing. " : ""}With six players and no bots, wins, XP and medals count{info(BIDDING)?.stakes ? "; choose a coin table in the lobby" : ""}. Any bot makes it a practice match with no rewards.
         </p>
       )}
       <div className="mt-10 max-w-lg">

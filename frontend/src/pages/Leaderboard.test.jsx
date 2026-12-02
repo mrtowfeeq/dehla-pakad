@@ -166,3 +166,13 @@ test("the Bidding board is offered only where the server offers Bidding, and ran
   expect(tid("leaderboard-row-4").textContent).toContain("You");
   expect(tid("leaderboard-row-4").textContent).not.toContain("99");
 });
+
+
+test("the Bidding board stays available while Bidding is paused for new matches", async () => {
+  const games = [{ game_type: "bidding", private_rooms: false, matchmaking: false, listed: true, paused: true }];
+  const get = jest.fn((url) => Promise.resolve({ data: url === "/games" ? games : [row(1, "alice", 9, 10)] }));
+  global.__app = { me: { user_id: "id-dave" }, api: { get } };
+  await act(async () => { root.render(<Leaderboard />); });
+  await act(async () => { await Promise.resolve(); });
+  expect(tid("leaderboard-tab-bidding")).not.toBeNull();
+});
