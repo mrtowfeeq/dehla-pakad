@@ -19,7 +19,8 @@ export function useApi() {
   return useMemo(() => {
     const inst = axios.create({ baseURL: API });
     inst.interceptors.request.use(async (cfg) => {
-      const t = await getToken();
+      // freshToken: set after Clerk's "confirm it's you" step, so the new sign-in age reaches the server.
+      const t = await getToken(cfg.freshToken ? { skipCache: true } : undefined);
       if (t) cfg.headers.Authorization = `Bearer ${t}`;
       return cfg;
     });

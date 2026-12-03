@@ -7,6 +7,7 @@ import { Toaster } from "@/components/ui/sonner";
 import ClerkAuthProvider, { authAppearance } from "@/components/auth/ClerkAuthProvider";
 import { AuthPage } from "@/components/auth/AuthPage";
 import { AppProvider, useApp } from "@/context/AppContext";
+import { PlatformProvider } from "@/context/PlatformContext";
 import { AppShell } from "@/components/AppShell";
 import { Onboarding } from "@/components/Onboarding";
 import { GlobalNotifications } from "@/components/GlobalNotifications";
@@ -49,12 +50,12 @@ function SignedInGate({ children, bare }) {
   if (!me) return <Loading />;
   if (!me.username) return <Onboarding />;
   return (
-    <>
+    <PlatformProvider>
       <GlobalNotifications />
       <ProgressionPresenter />
       <SoundBridge />
       {bare ? children : <AppShell>{children}</AppShell>}
-    </>
+    </PlatformProvider>
   );
 }
 

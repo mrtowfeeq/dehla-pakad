@@ -13,6 +13,9 @@ import { TurnTimer } from "@/components/game/TurnTimer";
 import { SoundSettings } from "@/components/SoundSettings";
 import { ChatPanel, ReactionBar } from "@/components/Chat";
 import { VoicePanel } from "@/components/voice/VoicePanel";
+import { PausedOverlay } from "@/components/game/PausedOverlay";
+import { ReconnectingNotice } from "@/components/game/ReconnectingNotice";
+import { useReconnectGate } from "@/hooks/useReconnectGate";
 import { PlayingCard } from "@/components/PlayingCard";
 import {
   actingSeat, BiddingDealLayer, BiddingHud, BiddingMatchOver, BiddingRing, BiddingRoundResult, BiddingSeat, BiddingTrick, BidPanel,
@@ -73,11 +76,14 @@ export default function BiddingTable() {
   const { resolvedTheme, setTheme } = useTheme();
   const fx = useBiddingEffects(g, { localPlays: true });
   useGameSync(gameId, connected, send);
+  // From a dropped connection until the server's state arrives again: no countdown from the old deadline, no moves.
+  const [reconnecting, markSynced] = useReconnectGate(connected);
   useDealConfirmation(g, fx.dealtRound, connected, send);
   const { density, narrow } = useTableDensity();
   const tiny = density === "tiny";
   const acting = st ? actingSeat(st, g.turn_phase) : null;
-  const myDecision = !!st && g.status === "active" && acting === st.my_seat && !fx.dealing;
+  const paused = g?.status === "active" ? g.paused || null : null;
+  const myDecision = !!st && g.status === "active" && !paused && !reconnecting && acting === st.my_seat && !fx.dealing;
   useTimerWarning(g?.turn_phase === "grace" ? g?.turn_grace_deadline : g?.turn_deadline, myDecision, serverOffsetMs.current);
 
   useEffect(() => {
@@ -107,6 +113,7 @@ export default function BiddingTable() {
   useSocketEvent((m) => {
     if (m.type === "game_state" && m.game_id === gameId) {
       if (!isGameSnapshot(m, gameId)) return;
+      markSynced();
       const serverTime = Date.parse(m.server_time || "");
       if (Number.isFinite(serverTime) && serverTime >= lastServerTimeMs.current) {
         lastServerTimeMs.current = serverTime;
@@ -138,6 +145,8 @@ export default function BiddingTable() {
 
   const my = st.my_seat;
   const act = (payload) => {
+    if (paused) { toast.error(paused.resuming ? "The match is resuming. Play continues in a moment." : "The match is paused."); return false; }
+    if (reconnecting) { toast.error("Reconnecting to server… try again in a moment"); return false; }
     if (!send({ type: "game_action", game_id: gameId, ...payload })) { toast.error("Reconnecting… try again in a moment"); return false; }
     setPending(true);
     return true;
@@ -172,9 +181,9 @@ export default function BiddingTable() {
   const active = g.status === "active";
   const compact = density !== "regular";
   const { mine, cards: trickCards, winner } = biddingTrick(st, optimistic, flash);
-  const myTurn = active && st.phase === "playing" && acting === my && !fx.dealing;
+  const myTurn = active && !paused && !reconnecting && st.phase === "playing" && acting === my && !fx.dealing;
   const duration = timerSeconds(st, g.turn_duration);
-  const timerFor = (seat) => (active && acting === seat && g.turn_deadline && !fx.dealing
+  const timerFor = (seat) => (active && !reconnecting && acting === seat && g.turn_deadline && !fx.dealing
     ? <TurnTimer deadline={g.turn_deadline} phase={g.turn_phase} graceDeadline={g.turn_grace_deadline} duration={duration} serverOffsetMs={serverOffsetMs.current} />
     : null);
   const seatAt = (rel, compactSeat = density === "tiny") => {
@@ -184,12 +193,12 @@ export default function BiddingTable() {
       pending={fx.pending[p.seat] + (mine && p.seat === my ? 1 : 0)} highlight={winner !== null && winner === p.seat}
       reaction={reactions[p.user_id]} compact={compactSeat} timer={timerFor(p.seat)} />;
   };
-  const decisionTimer = <DecisionTimer deadline={active ? g.turn_deadline : null} turnPhase={g.turn_phase} graceDeadline={g.turn_grace_deadline}
+  const decisionTimer = <DecisionTimer deadline={active && !reconnecting ? g.turn_deadline : null} turnPhase={g.turn_phase} graceDeadline={g.turn_grace_deadline}
     duration={duration} serverOffsetMs={serverOffsetMs.current} />;
 
   // The centre of the table: bidding panel, trump choice, or who is deciding.
   let centre = null;
-  if (active && !fx.dealing && g.turn_phase !== "dealing") {
+  if (active && !paused && !reconnecting && !fx.dealing && g.turn_phase !== "dealing") {
     if (st.phase === "bidding") {
       centre = st.bid_turn === my
         ? <BidPanel st={st} players={g.players} pending={pending} timer={decisionTimer}
@@ -249,7 +258,7 @@ export default function BiddingTable() {
                 {st.phase !== "match_over" && active && <>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem onSelect={() => { if (window.confirm("Forfeit this match? Your team will lose.")) act({ action: "forfeit" }); }} data-testid="menu-forfeit"><Flag size={15} className="mr-2" /> Forfeit (your team loses)</DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => setExitOpen(true)} className="font-semibold text-rose-500 focus:text-rose-500" data-testid="menu-exit-match"><LogOut size={15} className="mr-2" /> Exit match</DropdownMenuItem>
+                  <DropdownMenuItem disabled={!!paused} onSelect={() => setExitOpen(true)} className="font-semibold text-rose-500 focus:text-rose-500" data-testid="menu-exit-match"><LogOut size={15} className="mr-2" /> {paused ? "Exit match (not while paused)" : "Exit match"}</DropdownMenuItem>
                 </>}
               </DropdownMenuContent>
             </DropdownMenu>
@@ -266,6 +275,8 @@ export default function BiddingTable() {
           } />
 
         <div className={`relative min-h-0 flex-1 px-1 sm:px-4 ${compact ? "pt-3 pb-1" : "py-1 sm:py-2"}`} data-testid="table-area">
+          <PausedOverlay paused={paused} serverOffsetMs={serverOffsetMs.current} />
+          <ReconnectingNotice show={reconnecting && active} />
           <div className="mx-auto flex h-full w-full max-w-5xl flex-col gap-1 sm:gap-2 min-[1800px]:max-w-6xl">
             {/* Above the oval (in the flow), so it never covers the top seat. */}
             {/* On landscape phones it sits in the free corner beside the top seat, so the oval keeps its height. */}
@@ -308,7 +319,8 @@ export default function BiddingTable() {
         <TrickWinBurst win={fx.trickWin} />
         <Announcement a={fx.announce} />
         {/* The result waits for the last trick's cards and progress bar, so its animation is seen first. */}
-        {st.phase === "round_over" && !progress.pending && <BiddingRoundResult key={st.round_no} st={st} players={g.players} mySeat={my} nextRoundAt={g.next_round_at} serverOffsetMs={serverOffsetMs.current} />}
+        {st.phase === "round_over" && !progress.pending && <BiddingRoundResult key={st.round_no} st={st} players={g.players} mySeat={my} nextRoundAt={reconnecting ? null : g.next_round_at} serverOffsetMs={serverOffsetMs.current} />}
+        {st.phase === "round_over" && <PausedOverlay paused={paused} serverOffsetMs={serverOffsetMs.current} layer="z-[60]" />}
         {st.phase === "match_over" && !progress.pending && <BiddingMatchOver st={st} players={g.players} mySeat={my}
           rewards={g.my_rewards} practice={!!g.practice} medals={g.match_medals?.eligible ? (g.match_medals.totals?.[me?.user_id] ?? 0) : null} />}
 
@@ -336,7 +348,7 @@ export default function BiddingTable() {
             </AlertDialogHeader>
             <AlertDialogFooter>
               <AlertDialogCancel data-testid="exit-match-cancel-btn">Cancel</AlertDialogCancel>
-              <AlertDialogAction data-testid="exit-match-confirm-btn" disabled={exiting} onClick={(e) => { e.preventDefault(); exitMatch(); }}
+              <AlertDialogAction data-testid="exit-match-confirm-btn" disabled={exiting || !!paused} onClick={(e) => { e.preventDefault(); exitMatch(); }}
                 className="bg-rose-600 text-white hover:bg-rose-500">{exiting ? "Exiting…" : "Exit match"}</AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>

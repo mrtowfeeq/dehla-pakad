@@ -60,6 +60,15 @@ class GameRules:
         """Exit Match for a game that cancels (exit_forfeits False)."""
         raise NotImplementedError
 
+    def admin_void(self, state):
+        """An administrator ends the match for everybody, in every game: no winner and no forfeit."""
+        raise NotImplementedError
+
+    def admin_hands(self, state):
+        """For an administrator's private-card view: every seat's held cards, sorted. Only cards already
+        dealt to a seat; never the undealt deck or the deal order. Returns (hands, active_seats or None)."""
+        raise NotImplementedError
+
     def next_round(self, state):
         """Deal the next round. Returns whether its first turn waits for the deal."""
         raise NotImplementedError

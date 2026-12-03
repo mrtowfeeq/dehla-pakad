@@ -9,13 +9,27 @@ jest.mock("react-router-dom", () => {
     useParams: () => global.__spectatorRoute,
   };
 });
-jest.mock("@/context/AppContext", () => ({
-  useApp: () => global.__spectatorContext,
-  useSocketEvent: (handler) => { global.__spectatorEventHandler = handler; },
-}));
+jest.mock("@/context/AppContext", () => {
+  const ReactModule = jest.requireActual("react");
+  return {
+    useApp: () => global.__spectatorContext,
+    // Like the real hook: every listener gets every message, always through its latest handler.
+    useSocketEvent: (handler) => {
+      const latest = ReactModule.useRef(handler);
+      latest.current = handler;
+      ReactModule.useEffect(() => {
+        const listener = (message) => latest.current(message);
+        global.__socketListeners.add(listener);
+        return () => global.__socketListeners.delete(listener);
+      }, []);
+    },
+  };
+});
+jest.mock("@/hooks/useVerifiedRequest", () => ({ useVerifiedRequest: () => global.__verified }));
 jest.mock("@/lib/api", () => ({
   errMsg: (error) => error?.message || "Request failed", TEAM_NAME: ["Team A", "Team B"], SUIT_NAME: {},
-  cardRank: (card) => card.slice(0, -1),
+  cardRank: (card) => card.slice(0, -1), cardSuit: (card) => card.slice(-1), isRed: () => false,
+  SUIT_SYMBOL: { S: "S", H: "H", D: "D", C: "C" },
 }));
 jest.mock("@/lib/sound", () => {
   const listeners = new Set();
@@ -35,9 +49,18 @@ jest.mock("@/components/game/TableLayout", () => ({
       data-winner={winner ?? ""}>{currentTrick.map(([, card]) => card).join(",")}</div>
   ),
 }));
-jest.mock("@/components/voice/VoicePanel", () => ({ VoicePanel: () => null }));
+jest.mock("@/components/voice/VoicePanel", () => ({
+  VoicePanel: (props) => {
+    global.__voiceProps = props;
+    return <span data-testid="voice-panel-mock" data-start-muted={String(Boolean(props.startMuted))}
+      data-mic-locked={String(Boolean(props.micLocked))} />;
+  },
+}));
 jest.mock("@/components/game/Overlays", () => ({ MatchOver: () => <div data-testid="spectator-results" /> }));
-jest.mock("sonner", () => ({ toast: { error: jest.fn() } }));
+jest.mock("@/components/bidding/BiddingSpectatorTable", () => ({
+  BiddingSpectatorTable: ({ state }) => <div data-testid="bidding-spectator-table" data-phase={state.phase} />,
+}));
+jest.mock("sonner", () => ({ toast: { error: jest.fn(), success: jest.fn() } }));
 
 global.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -79,7 +102,9 @@ let container;
 
 beforeEach(() => {
   global.__spectatorRoute = { gameId: "public-game-1" };
-  global.__spectatorEventHandler = null;
+  global.__socketListeners = new Set();
+  global.__spectatorEventHandler = (message) => [...global.__socketListeners].forEach((listener) => listener(message));
+  global.__voiceProps = null;
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -364,5 +389,190 @@ describe("spectator sounds", () => {
       expect(sound.prefs.muted).toBe(false);
       expect(button().getAttribute("aria-label")).toBe("Mute sound");
     });
+  });
+});
+
+// ---------- administrator supervision (v1.2.0 Phase 2) ----------
+describe("administrator supervision tools", () => {
+  const SESSION = { type: "admin_spectator_session", game_id: "public-game-1", session_id: "session-one",
+    can_view_cards: true, can_use_voice: true,
+    voice_capacity: { total: 10, player_places: 4, spectator_places: 4, admin_places: 2, max_admins: 2, absolute_limit: 10 } };
+  const HANDS = { type: "admin_private_cards", game_id: "public-game-1", seq: 4, phase: "playing", round_no: 1,
+    hands: [{ seat: 0, cards: ["AS", "KS"] }, { seat: 1, cards: ["2H"] }, { seat: 2, cards: ["3D"] }, { seat: 3, cards: [] }] };
+  const q = (id) => container.querySelector(`[data-testid="${id}"]`);
+  const emit = async (message) => { await act(async () => { global.__spectatorEventHandler(message); }); };
+  let api;
+
+  async function openAdmin({ connected = true, session = SESSION } = {}) {
+    api = { post: jest.fn().mockResolvedValue({ data: safeSnapshot(4) }), delete: jest.fn().mockResolvedValue({ data: { ok: true } }) };
+    global.__verified = jest.fn().mockResolvedValue({ ok: true });
+    global.__spectatorContext = { api, send: jest.fn(() => true), connected };
+    await act(async () => {
+      root.render(<SpectatorView adminSpectator />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    if (session) await emit(session);
+  }
+
+  async function reconnect(connected) {
+    global.__spectatorContext = { ...global.__spectatorContext, connected };
+    await act(async () => { root.render(<SpectatorView adminSpectator />); });
+  }
+
+  test("cards are hidden by default and shown only after the verified request, for this view's session", async () => {
+    await openAdmin();
+    expect(q("admin-private-hands")).toBeNull();
+    await emit(HANDS);  // never asked for: ignored
+    expect(q("admin-private-hands")).toBeNull();
+    expect(q("voice-panel-mock").getAttribute("data-start-muted")).toBe("true");
+    expect(q("voice-panel-mock").getAttribute("data-mic-locked")).toBe("false");
+
+    await act(async () => { q("admin-show-cards").click(); });
+    expect(global.__verified).toHaveBeenCalledWith({ method: "post", url: "/admin/matches/public-game-1/private-cards",
+      data: { session_id: "session-one" } });
+    expect(q("voice-panel-mock").getAttribute("data-mic-locked")).toBe("true");
+    await emit(HANDS);
+    expect(q("admin-private-hands")).not.toBeNull();
+    expect(q("admin-card-0-AS")).not.toBeNull();
+    expect(q("admin-hand-seat-3").textContent).toContain("No cards");
+  });
+
+  test("hiding clears the cards at once, ends the grant and does not turn the microphone back on", async () => {
+    await openAdmin();
+    await act(async () => { q("admin-show-cards").click(); });
+    await emit(HANDS);
+    await act(async () => { q("admin-hide-cards").click(); });
+    expect(q("admin-private-hands")).toBeNull();
+    expect(api.delete).toHaveBeenCalledWith("/admin/matches/public-game-1/private-cards");
+    expect(q("voice-panel-mock").getAttribute("data-mic-locked")).toBe("false");  // unlocked, still off until turned on
+    await emit(HANDS);  // a late message after hiding is dropped
+    expect(q("admin-private-hands")).toBeNull();
+    expect(window.localStorage.length + window.sessionStorage.length).toBe(0);
+  });
+
+  test("the server ending the grant, a disconnection or a new session all clear the cards", async () => {
+    await openAdmin();
+    await act(async () => { q("admin-show-cards").click(); });
+    await emit(HANDS);
+    await emit({ type: "admin_private_cards_cleared", game_id: "public-game-1", reason: "match ended" });
+    expect(q("admin-private-hands")).toBeNull();
+    expect(q("admin-cards-notice").textContent).toContain("The match ended");
+
+    await act(async () => { q("admin-show-cards").click(); });
+    await emit(HANDS);
+    await reconnect(false);
+    expect(q("admin-private-hands")).toBeNull();
+    expect(q("admin-show-cards")).toBeNull();  // no session until the view joins again
+    await reconnect(true);
+    await emit({ ...SESSION, session_id: "session-two" });
+    await emit(HANDS);  // reconnection does not restore the cards
+    expect(q("admin-private-hands")).toBeNull();
+    await act(async () => { q("admin-show-cards").click(); });
+    expect(global.__verified).toHaveBeenLastCalledWith(expect.objectContaining({ data: { session_id: "session-two" } }));
+  });
+
+  // Regression (Phase 2 manual check): the private view must follow the match live, from the WebSocket alone.
+  test("every pushed update replaces the hands at once, and a late older one never wins", async () => {
+    await openAdmin();
+    await act(async () => { q("admin-show-cards").click(); });
+    const at = (seq, seat0) => ({ ...HANDS, seq, hands: [{ seat: 0, cards: seat0 }, ...HANDS.hands.slice(1)] });
+    await emit(at(5, ["AS", "KS", "QS"]));
+    expect(q("admin-hand-seat-0").textContent).toContain("3 cards");
+    await emit(at(6, ["AS", "KS"]));  // a card played
+    expect(q("admin-hand-seat-0").textContent).toContain("2 cards");
+    expect(q("admin-card-0-QS")).toBeNull();
+    await emit(at(5, ["AS", "KS", "QS"]));  // delivered late: ignored
+    expect(q("admin-hand-seat-0").textContent).toContain("2 cards");
+    await emit({ ...at(9, ["2D", "3D", "4D", "5D", "6D"]), round_no: 2, phase: "trump_select" });  // the next deal
+    expect(q("admin-hand-seat-0").textContent).toContain("5 cards");
+    expect(q("admin-private-hands").textContent).toContain("Round 2");
+    expect(global.__spectatorContext.api.post).toHaveBeenCalledTimes(1);  // nothing polled or refetched
+  });
+
+  test("a cancelled identity confirmation shows nothing", async () => {
+    await openAdmin();
+    global.__verified.mockRejectedValueOnce(Object.assign(new Error("cancelled"), { code: "reverification_cancelled" }));
+    await act(async () => { q("admin-show-cards").click(); });
+    await emit(HANDS);
+    expect(q("admin-private-hands")).toBeNull();
+    expect(q("admin-show-cards")).not.toBeNull();
+  });
+
+  test("a moderator gets no card control; an account without voice permission gets no voice panel", async () => {
+    await openAdmin({ session: { ...SESSION, can_view_cards: false } });
+    expect(q("admin-show-cards")).toBeNull();
+    expect(q("voice-panel-mock")).not.toBeNull();
+    await emit({ ...SESSION, can_view_cards: false, can_use_voice: false, session_id: "s3" });
+    expect(q("voice-panel-mock")).toBeNull();
+  });
+
+  test("admin voice asks for its own grant with the session id before joining and gives it back on leaving", async () => {
+    await openAdmin();
+    await act(async () => { await global.__voiceProps.beforeJoin(); });
+    expect(global.__verified).toHaveBeenCalledWith({ method: "post", url: "/admin/matches/public-game-1/voice-access",
+      data: { session_id: "session-one" } });
+    act(() => global.__voiceProps.afterLeave());
+    expect(api.delete).toHaveBeenCalledWith("/admin/matches/public-game-1/voice-access");
+    expect(global.__voiceProps.note).toBe("10 voice places: 4 players · 4 spectators · 2 administrators. Nobody is removed to make room.");
+  });
+
+  test("ordinary spectators are never told an administrator is watching and never handle private cards", async () => {
+    global.__spectatorContext = { api: { post: jest.fn().mockResolvedValue({ data: safeSnapshot(4) }) },
+      send: jest.fn(() => true), connected: true };
+    await act(async () => {
+      root.render(<SpectatorView />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).not.toMatch(/administrator/i);
+    expect(q("spectator-count").textContent).toContain("2 watching");
+    await emit({ ...SESSION });
+    await emit(HANDS);
+    expect(q("admin-private-hands")).toBeNull();
+    expect(q("admin-show-cards")).toBeNull();
+  });
+});
+
+
+describe("paused matches (Phase 2B)", () => {
+  const load = async (snapshot) => {
+    global.__spectatorContext = { api: { post: jest.fn().mockResolvedValue({ data: snapshot }) }, send: jest.fn(() => true), connected: true };
+    await act(async () => {
+      root.render(<SpectatorView />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  };
+  const overlay = () => container.querySelector('[data-testid="paused-overlay"]');
+  const paused = { source: "maintenance", sources: ["maintenance"], reason: "Server upgrade in progress", resuming: false };
+  const resuming = () => ({ sources: [], resuming: true, resume_at: new Date(Date.now() + 3000).toISOString() });
+
+  test.each(["playing", "round_over"])("Dehla Pakad: the notice is on top of the table (%s), also while resuming", async (phase) => {
+    const snap = safeSnapshot(9, []);
+    snap.state.phase = phase;
+    await load({ ...snap, paused });
+    expect(overlay()).not.toBeNull();
+    expect(overlay().className).toContain("z-[60]");
+    expect(container.querySelector('[data-testid="paused-reason"]').textContent).toBe("Server upgrade in progress");
+    await act(async () => { global.__spectatorEventHandler({ ...snap, state: { ...snap.state, seq: 10 }, paused: resuming() }); });
+    expect(container.querySelector('[data-testid="paused-countdown"]')).not.toBeNull();
+    expect(overlay().className).toContain("z-[60]");
+  });
+
+  test.each(["bidding", "round_over"])("Bidding: the notice is on top of the table (%s), also while resuming", async (phase) => {
+    const snap = { ...safeSnapshot(9, []), game_type: "bidding" };
+    snap.state = { ...snap.state, game_type: "bidding", phase, result: phase === "round_over" ? { winner_team: 0, points: 1 } : null };
+    await load({ ...snap, paused });
+    expect(container.querySelector('[data-testid="bidding-spectator-table"]')).not.toBeNull();
+    expect(overlay().className).toContain("z-[60]");
+    expect(overlay().parentElement.className).toContain("z-[60]");
+    await act(async () => { global.__spectatorEventHandler({ ...snap, state: { ...snap.state, seq: 10 }, paused: resuming() }); });
+    expect(container.querySelector('[data-testid="paused-countdown"]')).not.toBeNull();
+  });
+
+  test("a running match shows no notice", async () => {
+    await load(safeSnapshot(9));
+    expect(overlay()).toBeNull();
   });
 });

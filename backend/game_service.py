@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import logging
 import time
 import uuid
@@ -11,6 +12,9 @@ from fastapi import WebSocket
 from pymongo.errors import DuplicateKeyError
 
 from durable import durable
+from admin_supervision import PrivilegedGrants, cleared_message, new_session_id, private_hands_message
+import audit_chain
+import match_pause
 from game_types import (DEFAULT_GAME_TYPE, game_type_of, implemented_types, of_game, require_startable,
                         rules_for, runs_here)
 from engine import GameError
@@ -42,6 +46,9 @@ TURN_GRACE_SECONDS = 5
 # deal (turn_phase "dealing", see _begin_dealing). This is only the safety limit for a missing
 # confirmation (closed tab, lost connection), so a match can never wait forever.
 DEAL_CONFIRM_LIMIT = 12
+# After a restart, how long a match waits for the human player its clock is waiting for (from the moment the
+# backend is ready) before the resume countdown starts anyway.
+RESTART_RECONNECT_WAIT_SECONDS = 30
 # Timer outcomes that already changed the game, so a racing player or bot action must not also apply.
 TIMEOUT_ACTIONS = ("auto_play", "auto_decision", "forfeit", "error")
 EMOJIS = {"👏", "😂", "🔥", "😮", "😢", "🙏", "👍", "😎"}
@@ -161,27 +168,80 @@ class Hub:
         await asyncio.gather(*(self.send(u, msg) for u in set(uids) if u))
 
 
-class SpectatorHub:
-    """Ephemeral spectator sockets, separate from player seats and presence."""
+SEND_TIMEOUT = 5.0  # seconds one live update may wait for one slow watcher connection
 
-    def __init__(self, max_per_game=100):
+
+async def send_within(ws, message, timeout=None):
+    """Send one message: "sent", "slow" (gave up after ``timeout``; the next update carries the full state
+    again) or "failed" (the connection is gone)."""
+    try:
+        await asyncio.wait_for(ws.send_json(message), SEND_TIMEOUT if timeout is None else timeout)
+        return "sent"
+    except asyncio.TimeoutError:
+        return "slow"
+    except Exception:
+        return "failed"
+
+
+class MatchNotLive(SpectatorAccessError):
+    """Supervision refused: the match is not in progress (ended, cancelled or unknown)."""
+
+
+class SeatedAdministrator(SpectatorAccessError):
+    """Supervision refused: the administrator plays in this match."""
+
+
+def require_supervisable(game, uid, seat_of):
+    """An administrator may supervise only a match in progress that they do not play in."""
+    if not game or game.get("status") != "active":
+        raise MatchNotLive("This match is not in progress")
+    if seat_of(game, uid) is not None:
+        raise SeatedAdministrator("You play in this match")
+    return game
+
+
+class SpectatorHub:
+    """Ephemeral spectator sockets, separate from player seats and presence.
+
+    Administrators watching (v1.2.0) have their own limit per match and never use or block an ordinary
+    spectator place; ``count`` is the ordinary spectators only. Every admin join on a new socket gets a
+    new session id, which binds privileged grants (private cards, admin voice) to that one view."""
+
+    def __init__(self, max_per_game=100, max_admins_per_game=5):
         self.members: dict[str, dict[str, WebSocket]] = defaultdict(dict)
         self.admin_members: set[tuple[str, str]] = set()
+        self.admin_sessions: dict[tuple[str, str], str] = {}
         self.max_per_game = max(1, int(max_per_game))
+        self.max_admins_per_game = max(1, int(max_admins_per_game))
 
     def count(self, game_id):
-        return len(self.members.get(game_id, {}))
+        """Ordinary spectators (administrators are counted separately)."""
+        members = self.members.get(game_id, {})
+        return sum(1 for uid in members if (game_id, uid) not in self.admin_members)
+
+    def admin_count(self, game_id):
+        return sum(1 for gid, _uid in self.admin_members if gid == game_id)
+
+    def admin_session(self, game_id, uid):
+        return self.admin_sessions.get((game_id, uid))
 
     def add(self, game_id, uid, ws, *, admin=False):
         members = self.members[game_id]
-        if uid not in members and len(members) >= self.max_per_game:
-            return False
-        members[uid] = ws
         key = (game_id, uid)
         if admin:
+            if key not in self.admin_members and self.admin_count(game_id) >= self.max_admins_per_game:
+                return False
+        elif (uid not in members or key in self.admin_members) and self.count(game_id) >= self.max_per_game:
+            return False
+        previous = members.get(uid)
+        members[uid] = ws
+        if admin:
             self.admin_members.add(key)
+            if previous is not ws or key not in self.admin_sessions:
+                self.admin_sessions[key] = new_session_id()
         else:
             self.admin_members.discard(key)
+            self.admin_sessions.pop(key, None)
         return True
 
     def is_admin(self, game_id, uid):
@@ -196,6 +256,7 @@ class SpectatorHub:
             return False
         members.pop(uid, None)
         self.admin_members.discard((game_id, uid))
+        self.admin_sessions.pop((game_id, uid), None)
         if not members:
             self.members.pop(game_id, None)
         return True
@@ -211,19 +272,23 @@ class SpectatorHub:
     def clear(self, game_id):
         self.members.pop(game_id, None)
         self.admin_members = {key for key in self.admin_members if key[0] != game_id}
+        self.admin_sessions = {key: v for key, v in self.admin_sessions.items() if key[0] != game_id}
 
     async def broadcast(self, game_id, message):
+        """Every watcher at once. A watcher whose connection is stalled (e.g. a suspended phone tab with a full
+        send buffer) misses this update instead of delaying everybody else; a failed connection is removed."""
+        members = list(self.members.get(game_id, {}).items())
+        results = await asyncio.gather(*(send_within(ws, message) for _uid, ws in members))
         changed = False
-        for uid, ws in list(self.members.get(game_id, {}).items()):
-            try:
-                await ws.send_json(message)
-            except Exception:
+        for (uid, ws), result in zip(members, results):
+            if result == "failed":
                 changed = self.remove(game_id, uid, ws) or changed
         return changed
 
     async def revoke(self, game_id):
         members = self.members.pop(game_id, {})
         self.admin_members = {key for key in self.admin_members if key[0] != game_id}
+        self.admin_sessions = {key: v for key, v in self.admin_sessions.items() if key[0] != game_id}
         for ws in set(members.values()):
             try:
                 await ws.send_json({"type": "spectator_access_revoked", "game_id": game_id})
@@ -254,6 +319,7 @@ class SpectatorHub:
             members = self.members.get(game_id, {})
             ws = members.get(uid)
             self.admin_members.discard((game_id, uid))
+            self.admin_sessions.pop((game_id, uid), None)
             if ws is None:
                 continue
             members.pop(uid, None)
@@ -265,6 +331,14 @@ class SpectatorHub:
                 pass
             removed.append(game_id)
         return removed
+
+
+class MatchPaused(GameError):
+    """The match is paused (or counting down to resume): nothing may change it but an administrator."""
+
+
+class _Waiting(Exception):
+    """end_recovery: leave the lock and broadcast, without resuming play."""
 
 
 class SaveConflict(Exception):
@@ -279,6 +353,11 @@ class GameService:
         self.db, self.hub = db, hub
         self.env = env
         self.spectators = spectator_hub or SpectatorHub()
+        # Private-card and admin-voice grants (admin_supervision.py). on_privileged_end(kind, uid, grant) is
+        # called when one ends (server.py: an admin voice grant ending removes that administrator from voice).
+        self.privileged = PrivilegedGrants()
+        self.on_privileged_end = None
+        self._inspected: dict[tuple[str, str], float] = {}
         self.clock = clock
         self.schedule_turn_timers = schedule_turn_timers
         self.sleep = sleep
@@ -296,6 +375,30 @@ class GameService:
         # client reconnects and confirms again, while the saved deal_deadline keeps its original time.
         self.deal_confirmations: dict[str, tuple[str, set[int]]] = {}
         self.bot_tasks: dict[str, asyncio.Task] = {}
+        # Phase 2B pause: the resume countdown task of each match, and matches whose pause is in force in
+        # memory but could not be confirmed as stored yet (retried by retry_pause_writes; fail closed).
+        self.resume_tasks: dict[str, asyncio.Task] = {}
+        self.pause_unsaved: set[str] = set()
+        # Restart recovery (server_heartbeat.py): when the previous backend stopped. A held match's remaining
+        # time is measured from then, so downtime never counts. restart_ref_known is False only while the
+        # server has not read the previous heartbeat yet: matches then stay held. None: no reference (the
+        # downtime counts, as before).
+        self.restart_ref: float | None = None
+        self.restart_carried: dict[str, float] = {}  # held by the previous backend's own recovery
+        # Restart reconnection hold: after a restart a match whose clock waits for a human player stays held
+        # until that player has reconnected and received the match state (player_synced), or until
+        # RESTART_RECONNECT_WAIT_SECONDS after the backend became ready (ready_at), then the 3-second resume
+        # countdown runs. restart_release_allowed (server.py) says whether a player's readiness may end the hold
+        # now (not while maintenance pauses matches). halting: the graceful shutdown has begun; nothing may
+        # release a hold or resume a match any more.
+        self.ready_at: float | None = None
+        self.restart_wait_tasks: dict[str, asyncio.Task] = {}
+        self.restart_release_allowed = lambda: True
+        self.halting = False
+        self.restart_ref_known = True
+        # server.py: returns the maintenance hold while maintenance pauses every match, else None. A match that
+        # was already starting when that began is paused as soon as it exists.
+        self.new_match_hold = None
         # Called as on_game_end(game_id, room_code) once a match has finished (server.py: close its voice
         # channel). Always run outside the per-match lock, see _run_game_end_hook.
         self.on_game_end = None
@@ -363,6 +466,11 @@ class GameService:
             self._retire(game)
             self._run_game_end_hook(gid, game["room_code"])
             return
+        if match_pause.frozen(game):
+            self._cancel_match_tasks(gid)
+            if match_pause.resuming(game):
+                self._schedule_resume(game)
+            return
         self._ensure_turn_deadline(game)
         self._schedule_turn_timeout(game)
         if game["state"]["phase"] == "round_over":
@@ -406,7 +514,11 @@ class GameService:
         self.saved_seq.pop(gid, None)
         self.unsynced.discard(gid)
         self.deal_confirmations.pop(gid, None)
+        self.pause_unsaved.discard(gid)
         self._cancel_turn_timeout(gid)
+        resume = self.resume_tasks.pop(gid, None)
+        if resume and not resume.done() and resume is not asyncio.current_task():
+            resume.cancel()
         # A finished match's bot task ends by itself (a bot may be the one that just played the last card).
         for tasks in (self.timers, self.bot_tasks) if game.get("status") == "cancelled" else (self.timers,):
             task = tasks.pop(gid, None)
@@ -414,7 +526,10 @@ class GameService:
                 task.cancel()
 
     # ---------- loading ----------
-    async def load_active(self):
+    async def load_active(self, hold=False):
+        """Load every match in progress. ``hold`` (server startup): each one is held in memory (startup
+        recovery, match_pause.py) until end_recovery, so nothing plays before the server has read and applied
+        the stored maintenance state."""
         async for doc in self._games.find(self._scope({"status": "active"}), {"_id": 0}):
             if not runs_here(doc):
                 # A game this release cannot play (for example after a rollback): left untouched for the
@@ -423,7 +538,7 @@ class GameService:
                           doc.get("id"), str(game_type_of(doc))[:40])
                 continue
             try:
-                await self._load(doc)
+                await self._load(doc, hold=hold)
             except Exception as exc:
                 # Kept in the database for review; every other match still loads.
                 gid = doc.get("id")
@@ -447,7 +562,7 @@ class GameService:
             except Exception as exc:
                 log.error("finished match %s could not be checked (%s)", doc.get("id"), type(exc).__name__)
 
-    async def _load(self, doc):
+    async def _load(self, doc, hold=False):
         if doc["state"]["phase"] == "match_over":
             async with self._locked(doc["id"]):
                 await self._persist_completed_game(doc)
@@ -455,6 +570,15 @@ class GameService:
         # A recovered stake start may already have loaded it: never replace a live match.
         doc = self.games.setdefault(doc["id"], doc)
         self.saved_seq.setdefault(doc["id"], doc["state"]["seq"])
+        if hold and not match_pause.recovering(doc):
+            self._hold_for_recovery(doc)
+        if match_pause.frozen(doc):
+            # Still paused after a restart: no deadline repair, no timer, no bot, no next round. The remaining
+            # time is in pause.frozen, so the downtime is never counted.
+            await self._apply_results(doc)
+            if match_pause.resuming(doc):
+                await self._restart_countdown(doc)
+            return
         changed = self._ensure_turn_deadline(doc)
         if changed:
             await self.db.games.update_one(self._scope({"id": doc["id"]}), {"$set": {
@@ -517,6 +641,12 @@ class GameService:
         # The game exists from here on, so nothing below may make its start look failed.
         await self._log_quietly(game["id"], "game_started", None,
                                 {"dealer": state["dealer"], "target": state["target"]})
+        hold = self.new_match_hold() if self.new_match_hold else None
+        if hold:
+            try:
+                await self.pause_hold(game["id"], "maintenance", hold)
+            except Exception as exc:  # noqa: BLE001 - the maintenance pass pauses it on its next round
+                log.warning("new match %s not paused for maintenance yet (%s)", game["id"], type(exc).__name__)
         return game
 
     async def void_start(self, game_id, room_code, stake, uids, game_type=DEFAULT_GAME_TYPE):
@@ -634,6 +764,7 @@ class GameService:
                 "turn_grace_deadline": game.get("turn_grace_deadline"), "server_time": utc_iso(self.clock()),
                 "turn_seat": self._turn_seat(game) if game.get("status") == "active" else None,
                 "next_round_at": self._next_round_at(game),
+                "paused": match_pause.public_view(game) if game.get("status") == "active" else None,
                 "stake": game.get("stake"),
                 "medals_eligible": match_is_eligible(game), "round_medals": private_view(self._round_medals(game), uid),
                 "match_medals": private_view(self._match_medals(game), uid),
@@ -683,14 +814,17 @@ class GameService:
         return next((r for r in game.get("medal_rounds") or [] if r.get("round") == s.get("round_no")), None)
 
     async def broadcast(self, game):
-        await asyncio.gather(*(self.hub.send(p["user_id"], self.view_for(game, p["user_id"])) for p in game["players"]))
-        await self.broadcast_spectators(game)
+        # Players and watchers in parallel: a slow connection on one side never delays the other.
+        await asyncio.gather(
+            *(self.hub.send(p["user_id"], self.view_for(game, p["user_id"])) for p in game["players"]),
+            self.broadcast_spectators(game))
 
     def spectator_view(self, game):
         online = {p["user_id"]: bool(p.get("is_bot") or self.hub.online(p["user_id"])) for p in game.get("players", ())}
         view = spectator_projection(game, self.spectators.count(game["id"]), utc_iso(self.clock()), online)
         view["turn_seat"] = self._turn_seat(game) if game.get("status") == "active" else None
         view["next_round_at"] = self._next_round_at(game)
+        view["paused"] = match_pause.public_view(game) if game.get("status") == "active" else None
         return view
 
     @staticmethod
@@ -718,13 +852,21 @@ class GameService:
             record["previous_value"] = previous_value
         if new_value is not None:
             record["new_value"] = new_value
-        await self.db.admin_audit_logs.insert_one(record)
+        request_id = audit_chain.request_id_var.get()
+        if request_id:
+            record["request_id"] = request_id
+        await audit_chain.append(self.db.admin_audit_logs, record, self.env)
 
     async def broadcast_spectators(self, game):
+        # Private hands go first and on their own: they never wait for other watchers' connections.
+        if game.get("status") == "active":
+            await self._push_private_cards(game)
         for _ in range(2):
             removed = await self.spectators.broadcast(game["id"], self.spectator_view(game))
             if not removed:
                 break
+        if game.get("status") != "active":
+            await self._end_privileged(self.privileged.matching(game_id=game["id"]), "match ended")
         if game.get("status") != "active":
             # Deliver the terminal snapshot, then stop counting/retaining live watchers.
             # Persistent recovery grants remain until their TTL so a refresh can still
@@ -780,27 +922,43 @@ class GameService:
         if not game or game.get("status") != "active" or self.seat_of(game, uid) is not None:
             raise SpectatorAccessError("Match unavailable or spectator access denied")
         was_admin = self.spectators.is_admin(game_id, uid)
+        previous_ws = self.spectators.members.get(game_id, {}).get(uid)
         if not self.spectators.add(game_id, uid, ws, admin=True):
-            raise SpectatorAccessError("This match has reached its spectator limit")
+            raise SpectatorAccessError("This match has reached its administrator limit")
         if not was_admin:
             try:
                 await self.audit_admin(uid, "spectator_session_started", target_type="game", target_id=game_id)
             except Exception:
                 self.spectators.remove(game_id, uid, ws)
                 raise
-        await self.broadcast_spectators(game)
+        # A grant never follows the administrator to another match or another connection.
+        stale = [(k, u, g) for k, u, g in self.privileged.matching(uid=uid)
+                 if g["game_id"] != game_id or g["ws"] is not ws]
+        await self._end_privileged(stale, "switched match" if previous_ws is ws or previous_ws is None
+                                   else "new connection")
+        # Silent: nobody else is told. Only this view receives the current public state.
+        await send_within(ws, self.spectator_view(game))
         return True
+
+    def admin_session_id(self, game_id, uid, ws):
+        """The session id of this administrator's view on this socket, or None."""
+        if self.spectators.members.get(game_id, {}).get(uid) is not ws or not self.spectators.is_admin(game_id, uid):
+            return None
+        return self.spectators.admin_session(game_id, uid)
 
     async def leave_spectator(self, uid, game_id, ws):
         was_admin = self.spectators.is_admin(game_id, uid)
         changed = self.spectators.remove(game_id, uid, ws)
+        if changed and was_admin:
+            await self._end_privileged(self.privileged.matching(uid=uid, game_id=game_id), "left the match")
         game = self.games.get(game_id)
         if changed and game:
             if not was_admin:
                 await self.db.spectator_sessions.delete_one(self._scope({"game_id": game_id, "user_id": uid}))
+                await self.broadcast_spectators(game)
             else:
+                # Silent: the audit record only; players and spectators are not told.
                 await self.audit_admin(uid, "spectator_session_ended", target_type="game", target_id=game_id)
-            await self.broadcast_spectators(game)
         return changed
 
     async def disconnect_spectator(self, ws, uid=None):
@@ -810,18 +968,21 @@ class GameService:
             if current is ws and (uid is None or member_uid == uid) and self.spectators.is_admin(game_id, member_uid)
         ]
         changed_games = self.spectators.remove_socket(ws)
+        await self._end_privileged(self.privileged.matching(ws=ws), "disconnected")
         for game_id, member_uid in ended_admin:
             try:
                 await self.audit_admin(member_uid, "spectator_session_ended", target_type="game", target_id=game_id)
             except Exception:
                 log.exception("failed to write disconnected spectator audit event")
+        admin_games = {game_id for game_id, _uid in ended_admin}
         for game_id in changed_games:
             game = self.games.get(game_id)
-            if game:
+            if game and game_id not in admin_games:  # an administrator leaving is silent
                 await self.broadcast_spectators(game)
         return changed_games
 
     async def revoke_spectators(self, game_id):
+        await self._end_privileged(self.privileged.matching(game_id=game_id), "spectator access revoked")
         for uid in self.spectators.admin_users(game_id):
             try:
                 await self.audit_admin(uid, "spectator_session_ended", target_type="game",
@@ -843,6 +1004,7 @@ class GameService:
 
     async def revoke_admin_spectators(self, uid):
         """Stop privileged live views as soon as a staff role loses spectate access."""
+        await self._end_privileged(self.privileged.matching(uid=uid), "permission revoked")
         game_ids = await self.spectators.revoke_admin_user(uid)
         for game_id in game_ids:
             try:
@@ -850,10 +1012,102 @@ class GameService:
                                        target_id=game_id, reason="spectator permission revoked")
             except Exception:
                 log.warning("failed to record revoked admin spectator session")
-            game = self.games.get(game_id)
-            if game:
-                await self.broadcast_spectators(game)
         return len(game_ids)
+
+    # ---------- privileged supervision (v1.2.0 Phase 2) ----------
+    GRANT_AUDIT = {"cards": ("private_cards_view_started", "private_cards_view_ended"),
+                   "voice": ("admin_voice_access_granted", "admin_voice_access_ended")}
+
+    async def grant_privileged(self, kind, uid, game_id, session_id):
+        """Start a private-card or admin-voice grant for this administrator's current view of this match.
+        The caller has checked the permission and the recent sign-in. Raises SpectatorAccessError when the
+        view is not this administrator's own live admin view (bound by its session id), or when the
+        administrator plays in this match. The audit record is written first: if it fails, nothing is
+        granted and the error is raised."""
+        game = require_supervisable(await self.get(game_id), uid, self.seat_of)
+        ws = self.spectators.members.get(game_id, {}).get(uid)
+        if (ws is None or not self.spectators.is_admin(game_id, uid) or not isinstance(session_id, str)
+                or self.spectators.admin_session(game_id, uid) != session_id):
+            raise SpectatorAccessError("Match unavailable or access denied")
+        current = self.privileged.get(kind, uid)
+        if current and current["game_id"] == game_id and current["ws"] is ws and current["session_id"] == session_id:
+            if kind == "cards":
+                await self._send_private_cards(game, uid, current)
+            return False  # already granted for this view
+        await self._end_privileged(self.privileged.matching(kind=kind, uid=uid), "switched match")
+        await self.audit_admin(uid, self.GRANT_AUDIT[kind][0], target_type="game", target_id=game_id)
+        self.privileged.set(kind, uid, game_id, ws, session_id)
+        if kind == "cards":
+            await self._send_private_cards(game, uid, self.privileged.get(kind, uid))
+        return True
+
+    async def end_privileged(self, kind, uid, game_id, reason):
+        """The administrator hides the cards (or gives up admin voice) for this match."""
+        found = [(k, u, g) for k, u, g in self.privileged.matching(kind=kind, uid=uid) if g["game_id"] == game_id]
+        await self._end_privileged(found, reason)
+        return bool(found)
+
+    def privileged_active(self, kind, uid, game_id, ws):
+        """Whether a grant of this kind is live for exactly this administrator, match and socket."""
+        grant = self.privileged.get(kind, uid)
+        return bool(grant and grant["game_id"] == game_id and grant["ws"] is ws
+                    and self.spectators.members.get(game_id, {}).get(uid) is ws
+                    and self.spectators.is_admin(game_id, uid)
+                    and self.spectators.admin_session(game_id, uid) == grant["session_id"])
+
+    async def _end_privileged(self, found, reason):
+        for kind, uid, grant in found:
+            if self.privileged.get(kind, uid) is not grant:
+                continue  # already ended
+            self.privileged.pop(kind, uid)
+            if kind == "cards":
+                try:
+                    await grant["ws"].send_json(cleared_message(grant["game_id"], reason))
+                except Exception:
+                    pass  # the socket is gone: nothing is left to clear there
+            if self.on_privileged_end:
+                try:
+                    await self.on_privileged_end(kind, uid, grant)
+                except Exception:
+                    log.exception("ending an administrator's privileged access failed")
+            try:
+                await self.audit_admin(uid, self.GRANT_AUDIT[kind][1], target_type="game",
+                                       target_id=grant["game_id"], reason=reason)
+            except Exception:
+                log.warning("the end of a privileged grant could not be audited")
+
+    async def _send_private_cards(self, game, uid, grant):
+        hands, active = self._rules(game).admin_hands(game.get("state") or {})
+        # Always the full current hands, so a skipped (slow) update is made good by the next one.
+        if await send_within(grant["ws"], private_hands_message(game, hands, active)) == "failed":
+            await self._end_privileged([("cards", uid, grant)], "disconnected")
+
+    async def _push_private_cards(self, game):
+        live, ended = [], []
+        for kind, uid, grant in self.privileged.matching(kind="cards", game_id=game["id"]):
+            if self.privileged_active("cards", uid, game["id"], grant["ws"]) and self.seat_of(game, uid) is None:
+                live.append((uid, grant))
+            else:
+                ended.append((kind, uid, grant))
+        await self._end_privileged(ended, "session ended")
+        # Each administrator's view separately, so one slow connection never delays another.
+        await asyncio.gather(*(self._send_private_cards(game, uid, grant) for uid, grant in live))
+
+    async def admin_inspection(self, uid, game_id):
+        """Read-only supervision data of a live match (public facts only). Refused to a player of it."""
+        game = require_supervisable(await self.get(game_id), uid, self.seat_of)
+        key = (uid, game_id)
+        if self.clock() - self._inspected.get(key, 0) >= 600:
+            await self.audit_admin(uid, "match_inspected", target_type="game", target_id=game_id)
+            self._inspected[key] = self.clock()
+        events = await self.db.game_events.find(self._scope({"game_id": game_id}), {"_id": 0}).sort(
+            "ts", -1).limit(40).to_list(40)
+        hands = (game.get("state") or {}).get("hands")
+        counts = [len(h) if isinstance(h, list) else 0 for h in hands] if isinstance(hands, list) else []
+        return {"game": game, "spectator": self.spectator_view(game), "hand_counts": counts,
+                "ordinary_spectators": self.spectators.count(game_id),
+                "admin_ids": self.spectators.admin_users(game_id), "events": list(reversed(events)),
+                "last_action_at": game.get("updated_at")}
 
     async def handle(self, uid, msg):
         try:
@@ -875,6 +1129,9 @@ class GameService:
         async with self._locked(gid):
             if game["status"] != "active":
                 return {"type": "error", "message": "Match has already ended"}
+            if match_pause.frozen(game):
+                view = match_pause.public_view(game)
+                return {"type": "error", "code": "match_paused", "game_id": gid, "message": view["message"]}
             if self._ensure_turn_deadline(game):
                 await self._persist_turn_timing(game)
                 self._schedule_turn_timeout(game)
@@ -989,6 +1246,13 @@ class GameService:
             return
         started = False
         async with self._locked(gid):
+            if (match_pause.frozen(game) and game.get("status") == "active" and seat in self._human_seats(game)
+                    and game.get("turn_phase") == "dealing" and game.get("turn_id") == self._turn_key(game)
+                    and round_no == game["state"].get("round_no")):
+                # Paused during the deal: remember it; the first turn starts only after the resume.
+                turn_id, seats = self.deal_confirmations.get(gid) or (None, set())
+                self.deal_confirmations[gid] = (game["turn_id"], (seats if turn_id == game["turn_id"] else set()) | {seat})
+                return
             if (game.get("status") != "active" or seat not in self._human_seats(game)
                     or not self._waiting_for_deal(game, self._turn_key(game))
                     or round_no != game["state"].get("round_no")):
@@ -1021,6 +1285,8 @@ class GameService:
         return True
 
     def _ensure_turn_deadline(self, game):
+        if match_pause.frozen(game):
+            return False  # paused: the missing deadlines are on purpose and must never be repaired
         previous_duration = game.get("turn_duration")
         previous_turn_id = game.get("turn_id")
         previous_timing = (game.get("turn_deadline"), game.get("turn_phase"), game.get("turn_grace_deadline"))
@@ -1081,6 +1347,9 @@ class GameService:
 
     def _schedule_turn_timeout(self, game):
         gid = game["id"]
+        if match_pause.frozen(game):
+            self._cancel_turn_timeout(gid)
+            return
         deadline = deadline_timestamp(self._timer_deadline_value(game))
         token = self._timer_token(game)
         previous = self.turn_timers.get(gid)
@@ -1129,14 +1398,14 @@ class GameService:
 
     async def _advance_turn_timer_locked(self, game):
         """Process every elapsed phase while holding the per-game lock."""
-        while game.get("status") == "active" and self._deadline_expired(game):
+        while game.get("status") == "active" and not match_pause.frozen(game) and self._deadline_expired(game):
             outcome = await self._timeout_turn_locked(game, self._timer_token(game))
             if outcome != "grace" or not self._deadline_expired(game):
                 return outcome
         return None
 
     async def _timeout_turn_locked(self, game, expected_token):
-        if (game.get("status") != "active" or not expected_token
+        if (game.get("status") != "active" or not expected_token or match_pause.frozen(game)
                 or self._timer_token(game) != expected_token or not self._deadline_expired(game)):
             return None
         if game.get("turn_phase") == "dealing":
@@ -1201,6 +1470,8 @@ class GameService:
                 game = self.games.get(gid)
                 if not game or game["status"] != "active":
                     return None  # already cancelled/finished: the single broadcast was already sent
+                if match_pause.frozen(game):
+                    raise MatchPaused("You cannot exit while the match is paused.")
                 seat = self.seat_of(game, uid)
                 rules = self._rules(game)
                 if rules.exit_forfeits:
@@ -1234,11 +1505,619 @@ class GameService:
             "message": "The match has ended because a player exited."})
         return None
 
+    ADMIN_CANCEL_MESSAGE = "An administrator ended this match. No points were awarded."
+
+    async def admin_cancel(self, gid, admin, reason):
+        """An administrator ends an active match of any game for everybody (outcome "admin_void").
+
+        Under the match's lock (after any move, timeout, bot turn, exit or deal confirmation in progress), the
+        final state and the settlement plan are stored in one update, and only while the stored match is
+        still active and unchanged since this process last saved it. Nothing is changed in memory until that
+        update succeeded. Returns {"result": "cancelled" | "not_active" | "conflict", "game": ...}.
+
+        The plan gives every person their entry back (once their entry is proven), keeps the rewards of
+        completed rounds, and adds an informational history row; it counts for nothing else."""
+        async with self._locked(gid):
+            game = self.games.get(gid)
+            if not game or game["status"] != "active":
+                return {"result": "not_active", "game": None}
+            rules = self._rules(game)
+            state = copy.deepcopy(game["state"])
+            rules.admin_void(state)  # GameError: the match ended meanwhile
+            now = now_iso()
+            fields = {"state": state, "status": "cancelled", "cancel_kind": "admin", "pause": None,
+                      "cancelled_by_admin": {"user_id": admin["user_id"], "username": admin.get("username")},
+                      "cancel_reason": reason, "cancelled_at": now, "updated_at": now}
+            try:
+                await self._commit_end(game, "admin_void", fields)
+            except SaveConflict:
+                return {"result": "conflict", "game": None}  # it ended another way first
+            # Only now: until it is stored, the match must not be loaded again as an active one.
+            self._retire(game)
+            await self._log_quietly(gid, "admin_cancelled", None, {})
+            await self.settlements.settle(gid)
+        if self.on_game_end:
+            try:
+                await self.on_game_end(gid, game["room_code"])  # voice
+            except Exception:
+                log.exception("match-end hook failed after an administrative cancellation")
+        await self.broadcast_spectators(game)
+        self.spectators.clear(gid)
+        await self.hub.send_many([p["user_id"] for p in game["players"] if not p.get("is_bot")], {
+            "type": "match_cancelled", "game_id": gid, "room_code": game["room_code"], "by": "An administrator",
+            "by_admin": True, "reason": reason, "message": self.ADMIN_CANCEL_MESSAGE})
+        return {"result": "cancelled", "game": game}
+
+    # ---------- pause and resume (Phase 2B, match_pause.py) ----------
+    def _cancel_match_tasks(self, gid):
+        """Stop every task that could move a paused match. Each one re-checks under the lock anyway."""
+        self._cancel_turn_timeout(gid)
+        for tasks in (self.timers, self.bot_tasks):
+            task = tasks.pop(gid, None)
+            if task and not task.done() and task is not asyncio.current_task():
+                task.cancel()
+
+    async def _store_pause(self, game, new_pause, extra=None):
+        """Store ``new_pause`` (None ends it) only while the stored match is the one this process knows:
+        still active, unsettled, at the same move and at the same pause revision. Returns True when stored,
+        False when the stored match differs (SaveConflict path). Raises when it is unknown (database error)."""
+        old_rev = (game.get("pause") or {}).get("rev")
+        query = self._unended(game, check_seq=True)
+        query = {**query, "pause.rev": old_rev} if old_rev is not None else {**query, "pause": None}
+        changes = {**(extra or {}), "pause": new_pause}
+        result = await self._games.update_one(query, {"$set": changes})
+        if result.matched_count:
+            return True
+        # Maybe an earlier attempt was stored after all (its reply was lost).
+        stored = await self._games.find_one(self._scope({"id": game["id"]}), {"_id": 0, "pause": 1, "status": 1})
+        mine = (new_pause or {}).get("rev")
+        theirs = ((stored or {}).get("pause") or {}).get("rev")
+        return bool(stored and stored.get("status") == "active" and new_pause is not None and theirs == mine)
+
+    def _hold_for_recovery(self, game, *, halting=False):
+        """Startup recovery and graceful shutdown (memory only, never stored): freeze the match. The deadlines
+        are repaired in memory first (as a normal load would) and kept in the hold, so end_recovery restores
+        and stores a complete clock. A match already stored as paused keeps its own frozen clock.
+        ``halting`` (graceful shutdown): the clock is the one running right now, measured at this freeze, never
+        from an earlier restart's reference."""
+        now = self.clock()
+        stored = None
+        if not game.get("pause"):
+            self._ensure_turn_deadline(game)
+            if game["state"]["phase"] == "round_over" and deadline_timestamp(game.get("next_round_at")) is None:
+                game["next_round_at"] = utc_iso(now + NEXT_ROUND_DELAY)
+            stored = {field: game.get(field) for field in match_pause.TIMING_FIELDS}
+            stored["turn_phase"] = game.get("turn_phase")
+            game.update({field: None for field in match_pause.TIMING_FIELDS})
+        game["recovery"] = {"since": utc_iso(now), "stored": stored, "frozen": None, "ready": []}
+        if stored is not None and halting:
+            game["recovery"]["frozen"] = self._clip_clock(game, match_pause.capture(stored, now))
+        elif stored is not None and self.restart_ref_known:
+            game["recovery"]["frozen"] = self._recovery_clock(game)
+        self._cancel_match_tasks(game["id"])
+
+    def _clock_limits(self, game):
+        """The full length of every clock: a recovered remaining time is never longer."""
+        try:
+            turn = self._rules(game).turn_seconds(game, game.get("turn_duration", DEFAULT_TURN_DURATION))
+        except Exception:  # noqa: BLE001 - the longest configurable turn
+            turn = max(TURN_DURATIONS)
+        return {"turn_ms": int(turn * 1000), "grace_ms": TURN_GRACE_SECONDS * 1000,
+                "deal_ms": DEAL_CONFIRM_LIMIT * 1000, "next_round_ms": int(NEXT_ROUND_DELAY * 1000)}
+
+    def _recovery_clock(self, game, *, conservative=False):
+        """The remaining time of every clock of a held match, measured when the previous backend stopped
+        (restart_ref), or at the match's own later stored activity (``updated_at``, or ``clock_at`` when a
+        restart or resume last rebuilt its clock), whichever is latest, so nothing is ever credited twice.
+        Without a reference (or ``conservative``) it is measured now: the downtime counts, never extra time.
+        Never negative, never longer than the clock's full length."""
+        rec = game.get("recovery") or {}
+        stored = rec.get("stored")
+        if stored is None:
+            return None
+        now = self.clock()
+        at = now
+        activity = [deadline_timestamp(game.get("updated_at")), deadline_timestamp(game.get("clock_at"))]
+        activity = [value for value in activity if value is not None]
+        ref = self.restart_ref
+        carried = self.restart_carried.get(game["id"])
+        # A carried (older) reference applies only to a match the previous backend never got to move: one stored
+        # after that moment was recovered by it, so it ran until the previous backend stopped (restart_ref).
+        if carried is not None and not any(value > carried for value in activity):
+            ref = carried
+        if ref is not None and not conservative:
+            evidence = [ref, *activity]
+            at = min(now, max(value for value in evidence if value is not None))
+        return self._clip_clock(game, match_pause.capture(stored, at))
+
+    def _clip_clock(self, game, clock):
+        """Never negative, never longer than the clock's full length."""
+        for field, limit in self._clock_limits(game).items():
+            if clock.get(field) is not None:
+                clock[field] = max(0, min(clock[field], limit))
+        return clock
+
+    def resolve_restart(self, ref, carried=None):
+        """The previous backend's stop time is known (server.py, after reading its heartbeat)."""
+        self.restart_ref = ref
+        self.restart_carried = dict(carried or {})
+        self.restart_ref_known = True
+        for game in self.games.values():
+            rec = game.get("recovery")
+            if rec and rec.get("stored") is not None and rec.get("frozen") is None:
+                rec["frozen"] = self._recovery_clock(game)
+
+    def held_references(self):
+        """{match id: the moment it is measured from} for every match still held by startup recovery whose
+        reference is known (server_heartbeat carry)."""
+        held = {}
+        for gid, game in self.games.items():
+            rec = game.get("recovery")
+            if rec and rec.get("stored") is not None and game.get("status") == "active" and not rec.get("halted"):
+                ref = self.restart_carried.get(gid, self.restart_ref)
+                if ref is not None:
+                    held[gid] = ref
+        return held
+
+    async def halt_all(self):
+        """Graceful shutdown: hold every match (memory only) under its lock, so nothing moves after the
+        shutdown time is stored. Their stored deadlines stay as they are; the next start credits the downtime.
+        From here on nothing releases a hold or resumes a match (halting): a startup recovery pass or a
+        player's readiness can never end a shutdown hold."""
+        self.halting = True
+        for gid in list(self.games):
+            async with self._locked(gid):
+                game = self.games.get(gid)
+                if game and game.get("status") == "active" and not match_pause.recovering(game):
+                    self._hold_for_recovery(game, halting=True)
+                    game["recovery"]["halted"] = True  # shutting down: not a restart hold to carry
+                for tasks in (self.resume_tasks, self.restart_wait_tasks):
+                    task = tasks.pop(gid, None)
+                    if task and not task.done() and task is not asyncio.current_task():
+                        task.cancel()
+
+    # ---------- restart reconnection hold ----------
+    def _restart_wait_seats(self, game, turn_phase):
+        """The human seats whose readiness a restarted match waits for, and whether one ("any") or every
+        ("all") of them must be ready. None when nobody needs to be waited for (a bot's turn, between rounds)."""
+        humans = self._human_seats(game)
+        if not humans or game.get("status") != "active":
+            return None
+        if turn_phase == "dealing":
+            return sorted(humans), "all"  # every human confirms the deal
+        seat = self._turn_seat(game)
+        if seat is None:
+            return None
+        seats = {seat}
+        if (game.get("state") or {}).get("phase") in ("koth_decision", "gs_decision"):
+            seats.add((seat + 2) % 4)  # either teammate may answer a team decision
+        seats &= humans
+        return (sorted(seats), "any") if seats else None
+
+    def _restart_wait_over(self, game, turn_phase):
+        """(over, created). Creates the wait the first time (its end never moves afterwards)."""
+        rec = game["recovery"]
+        if rec.get("wait") is None:
+            wanted = self._restart_wait_seats(game, turn_phase)
+            if wanted is None:
+                return True, False
+            seats, mode = wanted
+            base = self.ready_at if self.ready_at is not None else self.clock()
+            until = base + RESTART_RECONNECT_WAIT_SECONDS
+            names = [p.get("username") for p in game["players"] if p.get("seat") in seats]
+            rec["wait"] = {"seats": seats, "mode": mode, "until": until, "until_iso": utc_iso(until), "names": names}
+            self._schedule_restart_wait(game["id"], until)
+            created = True
+        else:
+            created = False
+        wait = rec["wait"]
+        ready = set(rec.get("ready") or ())
+        satisfied = set(wait["seats"]) <= ready if wait["mode"] == "all" else bool(ready & set(wait["seats"]))
+        return satisfied or self.clock() >= wait["until"], created
+
+    def _schedule_restart_wait(self, gid, until):
+        old = self.restart_wait_tasks.pop(gid, None)
+        if old and not old.done() and old is not asyncio.current_task():
+            old.cancel()
+
+        async def expire():
+            try:
+                while (remaining := until - self.clock()) > 0:
+                    await self.sleep(remaining)
+                if not self.halting and self.restart_release_allowed():
+                    await self.end_recovery(gid)
+            except asyncio.CancelledError:
+                return
+
+        try:
+            self.restart_wait_tasks[gid] = asyncio.create_task(expire())
+        except RuntimeError:
+            return
+
+    async def player_synced(self, gid, uid):
+        """A seated player's connection received the match state (server.py, after sending a sync reply). During
+        a restart's reconnection hold this makes the seat ready; once the seats waited for are ready the resume
+        countdown starts. Repeated or late acknowledgements change nothing; nobody else can make a seat ready."""
+        game = self.games.get(gid)
+        if self.halting or not game or not match_pause.recovering(game) or game["recovery"].get("halted"):
+            return None
+        seat = self.seat_of(game, uid)
+        if seat is None or seat not in self._human_seats(game):
+            return None
+        rec = game["recovery"]
+        if seat not in rec.setdefault("ready", []):
+            rec["ready"].append(seat)
+        if rec.get("wait") is not None and self.restart_release_allowed():
+            return await self.end_recovery(gid)
+        return None
+
+    async def end_recovery(self, gid):
+        """The maintenance state is known and applied (server.run_pause_pass): let a match held at startup
+        continue with exactly the time it had when it was loaded. A stored pause (an administrator's, or
+        maintenance's when the pass has just placed it) keeps it paused; a stored countdown starts again.
+        Fail closed: if the restored clock cannot be stored, the match stays held and the next pass retries.
+
+        Reconnection hold: when the clock waits for a human player, the match stays held until that player is
+        ready (player_synced) or the wait ends (RESTART_RECONNECT_WAIT_SECONDS after ready_at); then the
+        preserved clock is stored inside a resume countdown (3 s, synchronised), and _finish_resume continues it.
+        Returns "resumed", "countdown", "awaiting_players", "still_paused", "not_recovering", "waiting",
+        "halted", "unsaved" or "conflict"."""
+        resumed, changed = False, True
+        try:
+            async with self._locked(gid):
+                game = self.games.get(gid)
+                if not game or not match_pause.recovering(game):
+                    return "not_recovering"
+                if self.halting or game["recovery"].get("halted"):
+                    return "halted"  # a shutdown hold is never released
+                if not self.restart_ref_known:
+                    return "waiting"  # the previous backend's stop time is not read yet: still held
+                if game.get("status") != "active" or game.get("pause"):
+                    if (game.get("status") == "active" and not match_pause.holds(game)
+                            and (game.get("pause") or {}).get("resume_at")):
+                        # Stored mid-countdown: the players it waits for get the same reconnection hold.
+                        over, created = self._restart_wait_over(game, (game["pause"].get("frozen") or {}).get("turn_phase"))
+                        if not over:
+                            if not created:
+                                return "awaiting_players"
+                            outcome, changed = "awaiting_players", True
+                            raise _Waiting
+                    game.pop("recovery", None)
+                    self._cancel_restart_wait(gid)
+                    if match_pause.resuming(game):
+                        await self._restart_countdown(game)
+                    outcome = "still_paused"
+                else:
+                    now = self.clock()
+                    rec = game["recovery"]
+                    clock = rec.get("frozen") or self._recovery_clock(game)
+                    stored_phase = (rec.get("stored") or {}).get("turn_phase", game.get("turn_phase"))
+                    over, created = self._restart_wait_over(game, stored_phase)
+                    if not over:
+                        if not created:
+                            return "awaiting_players"
+                        outcome = "awaiting_players"
+                        raise _Waiting
+                    if rec.get("wait") is not None:
+                        # Waited for a player: the preserved clock is stored inside the resume countdown.
+                        new = {"holds": {}, "paused_at": utc_iso(now), "frozen": {**clock, "turn_phase": stored_phase},
+                               "resume_at": utc_iso(now + match_pause.RESUME_COUNTDOWN_SECONDS), "rev": 1}
+                        extra = {**{field: None for field in match_pause.TIMING_FIELDS}, "turn_id": game.get("turn_id"),
+                                 "turn_phase": stored_phase,
+                                 "turn_duration": game.get("turn_duration", DEFAULT_TURN_DURATION)}
+                        try:
+                            stored = await self._store_pause(game, new, extra)
+                        except Exception as exc:  # noqa: BLE001 - still held: the next pass tries again
+                            log.warning("match %s stays held after the restart (%s)", gid, type(exc).__name__)
+                            return "unsaved"
+                        if not stored:
+                            raise SaveConflict("the stored match has changed")
+                        game.update(extra)
+                        game["pause"] = new
+                        game.pop("recovery", None)
+                        self._cancel_restart_wait(gid)
+                        self._schedule_resume(game)
+                        outcome = "countdown"
+                        raise _Waiting  # broadcast, nothing else starts before the countdown ends
+                    timing = match_pause.restored_timing(clock, now, TURN_GRACE_SECONDS)
+                    # clock_at: when this clock was rebuilt. A later restart measures from here at the earliest,
+                    # so repeated restarts never extend it.
+                    timing["clock_at"] = utc_iso(now)
+                    changes = {**timing, "turn_id": game.get("turn_id"),
+                               "turn_phase": (rec.get("stored") or {}).get("turn_phase", game.get("turn_phase")),
+                               "turn_duration": game.get("turn_duration", DEFAULT_TURN_DURATION)}
+                    try:
+                        result = await self._games.update_one({**self._unended(game, check_seq=True), "pause": None},
+                                                              {"$set": changes})
+                    except Exception as exc:  # noqa: BLE001 - still held: the next pass tries again
+                        log.warning("match %s stays held after the restart (%s)", gid, type(exc).__name__)
+                        return "unsaved"
+                    if not result.matched_count:
+                        raise SaveConflict("the stored match has changed")
+                    game.update(timing)
+                    game["turn_phase"] = changes["turn_phase"]
+                    game.pop("recovery", None)
+                    self._cancel_restart_wait(gid)
+                    if game.get("turn_phase") == "dealing":
+                        turn_id, seats = self.deal_confirmations.get(gid) or (None, set())
+                        if turn_id == game.get("turn_id") and self._human_seats(game) <= seats:
+                            await self._start_first_turn(game, "confirmed")
+                    self._schedule_turn_timeout(game)
+                    if game["state"]["phase"] == "round_over":
+                        self._schedule_next(gid)
+                    resumed = True
+                    outcome = "resumed"
+        except _Waiting:
+            pass
+        except SaveConflict:
+            return "conflict"  # reloaded (see _locked); still held, the next pass tries again
+        if changed:
+            await self.broadcast(game)
+        if resumed:
+            self.kick_bots(gid)
+        return outcome
+
+    def _cancel_restart_wait(self, gid):
+        task = self.restart_wait_tasks.pop(gid, None)
+        if task and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    async def pause_hold(self, gid, kind, hold, *, still_wanted=None):
+        """Place hold ``kind`` ("admin" or "maintenance") on an active match and stop its clock.
+
+        Idempotent: a second hold of the same kind changes nothing. The remaining time is captured only when
+        the clock stops (no earlier hold), so repeating a pause never changes it. ``still_wanted()`` is
+        checked under the match lock just before anything is written (a stale maintenance pass does nothing).
+
+        Fail closed: if the write fails for an unknown reason the match stays frozen in memory, is reported
+        "unsaved" and the write is retried by retry_pause_writes. Returns one of "paused", "already_held",
+        "not_active", "stale", "conflict", "unsaved"."""
+        outcome, changed = None, False
+        try:
+            async with self._locked(gid):
+                game = self.games.get(gid)
+                if not game or game.get("status") != "active":
+                    return "not_active"
+                if kind in match_pause.holds(game):
+                    return "already_held"
+                if still_wanted is not None and not still_wanted():
+                    return "stale"
+                if not match_pause.frozen(game):
+                    # Anything already due happens first (a timeout auto-play or default decision), so the
+                    # remaining time is never negative and nothing due is lost.
+                    if self._ensure_turn_deadline(game):
+                        await self._persist_turn_timing(game)
+                    if await self._advance_turn_timer_locked(game) is not None:
+                        changed = True
+                    if game.get("status") != "active":
+                        outcome = "not_active"
+                if outcome is None:
+                    first = not game.get("pause")  # the stored deadlines are still set: clear them with it
+                    base = game
+                    if first and match_pause.recovering(game):
+                        # Held since the restart: the clock kept by the hold (measured when the previous backend
+                        # stopped; measured now while that is not known yet), not the cleared fields.
+                        rec = game["recovery"]
+                        clock = rec.get("frozen") or self._recovery_clock(game, conservative=True)
+                        base = {**game, **match_pause.restored_timing(clock, self.clock(), TURN_GRACE_SECONDS),
+                                "turn_phase": (rec.get("stored") or {}).get("turn_phase", game.get("turn_phase"))}
+                    new = match_pause.with_hold(game.get("pause"), kind, hold, game=base, now=self.clock())
+                    extra = {field: None for field in match_pause.TIMING_FIELDS} if first else None
+                    try:
+                        stored = await self._store_pause(game, new, extra)
+                    except Exception as exc:  # noqa: BLE001 - unknown: freeze anyway, retry the write
+                        log.warning("pause of match %s not confirmed yet (%s)", gid, type(exc).__name__)
+                        stored = None
+                    if stored is False:
+                        raise SaveConflict("the stored match has changed")
+                    game.update(extra or {})
+                    game["pause"] = new
+                    self._cancel_match_tasks(gid)
+                    old = self.resume_tasks.pop(gid, None)
+                    if old and not old.done():
+                        old.cancel()
+                    if stored is None:
+                        self.pause_unsaved.add(gid)
+                        outcome = "unsaved"
+                    else:
+                        self.pause_unsaved.discard(gid)
+                        outcome = "paused"
+                    changed = True
+        except SaveConflict:
+            return "conflict"  # the stored match is reloaded and sent to everybody (see _locked)
+        if changed:
+            await self.broadcast(self.games.get(gid) or game)
+        return outcome
+
+    async def release_hold(self, gid, kind, *, still_wanted=None):
+        """Remove hold ``kind``. Another hold keeps the match paused; removing the last one starts the
+        resume countdown. Idempotent: without that hold nothing changes, so a repeated resume never resets or
+        extends a timer. Fail closed: if the change cannot be stored the match stays paused.
+        Returns "resuming", "still_paused", "not_held", "not_active", "stale", "conflict", "unsaved"."""
+        try:
+            async with self._locked(gid):
+                game = self.games.get(gid)
+                if not game or game.get("status") != "active":
+                    return "not_active"
+                if kind not in match_pause.holds(game):
+                    return "not_held"
+                if still_wanted is not None and not still_wanted():
+                    return "stale"
+                if gid in self.pause_unsaved:
+                    return "unsaved"  # the pause itself is not confirmed stored yet: nothing to build on
+                new = match_pause.without_hold(game["pause"], kind, now=self.clock())
+                try:
+                    stored = await self._store_pause(game, new)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("resume of match %s not stored (%s): it stays paused", gid, type(exc).__name__)
+                    return "unsaved"
+                if not stored:
+                    raise SaveConflict("the stored match has changed")
+                game["pause"] = new
+                outcome = "still_paused" if new["holds"] else "resuming"
+                if outcome == "resuming":
+                    self._schedule_resume(game)
+        except SaveConflict:
+            return "conflict"
+        await self.broadcast(game)
+        return outcome
+
+    def _schedule_resume(self, game):
+        gid = game["id"]
+        pause = game.get("pause") or {}
+        token = (pause.get("rev"), pause.get("resume_at"))
+        old = self.resume_tasks.pop(gid, None)
+        if old and not old.done() and old is not asyncio.current_task():
+            old.cancel()
+        try:
+            self.resume_tasks[gid] = asyncio.create_task(self._resume_later(gid, token))
+        except RuntimeError:
+            return  # the event loop is closing: the next start restarts the countdown
+
+    async def _restart_countdown(self, game):
+        """Loaded during a resume countdown (after a restart): everybody gets the whole countdown again."""
+        new = match_pause.restarted_countdown(game["pause"], self.clock())
+        try:
+            if await self._store_pause(game, new):
+                game["pause"] = new
+        except Exception as exc:  # noqa: BLE001 - the stored countdown is used as it is
+            log.warning("resume countdown of match %s not restarted (%s)", game["id"], type(exc).__name__)
+        self._schedule_resume(game)
+
+    async def _resume_later(self, gid, token):
+        try:
+            deadline = deadline_timestamp(token[1])
+            while deadline is not None and (remaining := deadline - self.clock()) > 0:
+                await self.sleep(remaining)
+            await self._finish_resume(gid, token)
+        except asyncio.CancelledError:
+            return
+
+    async def _finish_resume(self, gid, token):
+        """The countdown ended: rebuild the deadlines from the remaining time and let play continue."""
+        started = False
+        async with self._locked(gid):
+            game = self.games.get(gid)
+            if not game or game.get("status") != "active":
+                return False
+            pause = game.get("pause") or {}
+            if self.halting or match_pause.recovering(game):
+                return False  # end_recovery starts the countdown again once the maintenance state is known
+            # Only the countdown that was scheduled: a new hold or another countdown makes this one stale.
+            if not pause or pause.get("holds") or (pause.get("rev"), pause.get("resume_at")) != token:
+                return False
+            timing = match_pause.restored_timing(pause.get("frozen"), self.clock(), TURN_GRACE_SECONDS)
+            timing["clock_at"] = utc_iso(self.clock())  # see end_recovery: a later restart never extends it
+            try:
+                stored = await self._store_pause(game, None, timing)
+            except Exception as exc:  # noqa: BLE001 - fail closed: still paused, try again shortly
+                log.warning("match %s could not be resumed yet (%s)", gid, type(exc).__name__)
+                stored = None
+            if not stored:
+                if stored is False:
+                    self.unsynced.add(gid)
+                    self._schedule_resync(gid)
+                else:
+                    self._retry_resume_later(gid)
+                return False
+            game.update(timing)
+            game["pause"] = None
+            self.resume_tasks.pop(gid, None)
+            if game.get("turn_phase") == "dealing":
+                turn_id, seats = self.deal_confirmations.get(gid) or (None, set())
+                if turn_id == game.get("turn_id") and self._human_seats(game) <= seats:
+                    await self._start_first_turn(game, "confirmed")  # everybody finished watching meanwhile
+            self._schedule_turn_timeout(game)
+            if game["state"]["phase"] == "round_over":
+                self._schedule_next(gid)
+            started = True
+            await self._log_quietly(gid, "match_resumed", None, {})
+        if started:
+            await self.broadcast(game)
+            self.kick_bots(gid)
+        return started
+
+    def _retry_resume_later(self, gid):
+        async def again():
+            await asyncio.sleep(2)
+            game = self.games.get(gid)
+            if game and match_pause.resuming(game):
+                pause = game["pause"]
+                await self._finish_resume(gid, (pause.get("rev"), pause.get("resume_at")))
+
+        try:
+            self.resume_tasks[gid] = asyncio.create_task(again())
+        except RuntimeError:
+            return
+
+    async def retry_pause_writes(self):
+        """Background repair (called every few seconds): store pauses that are only in memory, and make sure
+        every match counting down to resume has its countdown task. Never resumes anything by itself."""
+        for gid in list(self.pause_unsaved):
+            async with self._locked(gid):
+                game = self.games.get(gid)
+                if not game or game.get("status") != "active" or not game.get("pause"):
+                    self.pause_unsaved.discard(gid)
+                    continue
+                stored_pause = await self._games.find_one(self._scope({"id": gid}), {"_id": 0, "pause": 1, "status": 1,
+                                                                                      "state.seq": 1})
+                if not stored_pause or stored_pause.get("status") != "active":
+                    continue  # ended elsewhere: the resync path takes it from here
+                if (stored_pause.get("pause") or {}).get("rev") == game["pause"].get("rev"):
+                    self.pause_unsaved.discard(gid)
+                    continue
+                result = await self._games.update_one(self._unended(game, check_seq=True), {"$set": {
+                    "pause": game["pause"], **{field: None for field in match_pause.TIMING_FIELDS}}})
+                if result.matched_count:
+                    self.pause_unsaved.discard(gid)
+        for gid, game in list(self.games.items()):
+            task = self.resume_tasks.get(gid)
+            if match_pause.resuming(game) and (task is None or task.done()):
+                self._schedule_resume(game)
+
+    async def reconcile_maintenance(self, hold, still_wanted):
+        """Make every loaded active match hold (``hold`` is a dict) or release (``hold`` is None) the
+        maintenance pause. Each match is changed under its own lock; ``still_wanted()`` is checked again there,
+        so a pass started before maintenance switched back never applies. Returns the progress."""
+        progress = {"paused": [], "pending": [], "failed": [], "resumed": [], "changed": []}
+        for gid in sorted(self.games):
+            game = self.games.get(gid)
+            if not game or game.get("status") != "active":
+                continue
+            try:
+                if hold is not None:
+                    outcome = await self.pause_hold(gid, "maintenance", hold, still_wanted=still_wanted)
+                    if outcome == "paused":
+                        progress["changed"].append(gid)
+                    if outcome in ("paused", "already_held") and gid not in self.pause_unsaved:
+                        progress["paused"].append(gid)
+                    elif outcome == "not_active":
+                        continue
+                    elif outcome in ("conflict",):
+                        progress["failed"].append(gid)
+                    else:
+                        progress["pending"].append(gid)
+                else:
+                    outcome = await self.release_hold(gid, "maintenance", still_wanted=still_wanted)
+                    if outcome in ("resuming", "still_paused"):
+                        progress["changed"].append(gid)
+                        progress["resumed"].append(gid)
+                    elif outcome in ("conflict", "unsaved"):
+                        progress["failed"].append(gid)
+                    elif outcome == "stale":
+                        progress["pending"].append(gid)
+            except Exception as exc:  # noqa: BLE001 - reported and retried on the next pass
+                log.warning("maintenance pause of match %s failed (%s)", gid, type(exc).__name__)
+                progress["failed"].append(gid)
+        return progress
+
     # ---------- bots ----------
     def _bot_turn(self, game):
         return self._rules(game).bot_turn(game)
 
     def kick_bots(self, gid):
+        if match_pause.frozen(self.games.get(gid)):
+            return  # the resume kicks them again
         t = self.bot_tasks.get(gid)
         if t and not t.done():
             return
@@ -1247,15 +2126,16 @@ class GameService:
     async def _run_bots(self, gid):
         while True:
             game = self.games.get(gid)
-            if not game or not self._bot_turn(game):
+            if not game or match_pause.frozen(game) or not self._bot_turn(game):
                 return
             await self.sleep(self._rules(game).bot_delay(game["state"]))
             timeout_outcome = None
             async with self._locked(gid):
                 game = self.games.get(gid)
-                turn = game and game["status"] == "active" and self._bot_turn(game)
+                turn = (game and game["status"] == "active" and not match_pause.frozen(game)
+                        and self._bot_turn(game))
                 if not turn:
-                    return
+                    return  # also a bot that was waiting when the match was paused
                 if self._ensure_turn_deadline(game):
                     await self._persist_turn_timing(game)
                     self._schedule_turn_timeout(game)
@@ -1311,7 +2191,8 @@ class GameService:
             game["next_round_at"] = utc_iso(self.clock() + NEXT_ROUND_DELAY)
         elif s["phase"] != "round_over":
             game["next_round_at"] = None
-        saved = await self._games.update_one(self._unended(game, check_seq=bool(new_rounds)), {"$set": {
+        # Never onto a match stored as paused (a stale copy elsewhere): SaveConflict reloads the stored one.
+        saved = await self._games.update_one({**self._unended(game, check_seq=bool(new_rounds)), "pause": None}, {"$set": {
             "state": s, "status": game["status"], "updated_at": game["updated_at"],
             "turn_duration": game["turn_duration"], "turn_id": game.get("turn_id"),
             "turn_deadline": game.get("turn_deadline"), "turn_phase": game.get("turn_phase"),
@@ -1380,7 +2261,10 @@ class GameService:
         changes = {**fields, **timing, "settlement": plan}
         error, stored = None, False
         try:
-            result = await self._games.update_one(self._unended(game, check_seq=True), {"$set": changes})
+            query = self._unended(game, check_seq=True)
+            if outcome != "admin_void":
+                query["pause"] = None  # only an administrator ends a paused match (a stale copy never does)
+            result = await self._games.update_one(query, {"$set": changes})
             stored = bool(result.matched_count)
         except Exception as exc:
             error = exc  # unknown: it may have been stored
@@ -1423,6 +2307,8 @@ class GameService:
         await self.db.games.update_one(self._scope({"id": game["id"]}), {"$set": {"medal_rounds": game.get("medal_rounds") or []}})
 
     def _schedule_next(self, gid):
+        if match_pause.frozen(self.games.get(gid)):
+            return
         old = self.timers.get(gid)
         if old and not old.done():
             return
@@ -1443,8 +2329,9 @@ class GameService:
             if game.get("status") != "active":
                 return
             state = game["state"]
-            # Only the timer for this exact result may start the next round (no duplicate rounds).
-            if state["phase"] != "round_over" or game.get("next_round_at") != token:
+            # Only the timer for this exact result may start the next round (no duplicate rounds), and never
+            # while the match is paused (its next_round_at is then cleared, so the token differs as well).
+            if state["phase"] != "round_over" or game.get("next_round_at") != token or match_pause.frozen(game):
                 return
             if self._rules(game).next_round(state):
                 self._begin_dealing(game)

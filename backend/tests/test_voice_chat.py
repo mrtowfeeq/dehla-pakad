@@ -55,6 +55,11 @@ class FakeGames:
     def __init__(self, games=()):
         self.docs = {game["id"]: copy.deepcopy(game) for game in games}
         self.spectators = FakeSpectators()
+        self.voice_grants = set()  # (uid, game_id): an admin voice grant for that admin's current view
+
+    def privileged_active(self, kind, uid, game_id, ws):
+        return (kind == "voice" and (uid, game_id) in self.voice_grants
+                and self.spectators.members.get(game_id, {}).get(uid) is ws)
 
     async def get(self, game_id):
         return self.docs.get(game_id)
@@ -79,21 +84,27 @@ class Socket:
         return next(message for message in reversed(self.messages) if message.get("type") == kind)
 
 
-def build_service(*, env="preview", participant_limit=6, private=False, clock=None):
+def build_service(*, env="preview", participant_limit=10, private=False, clock=None, admin_places=2,
+                  seats=4, bots=(), game_type=None):
     now = datetime.now(timezone.utc)
     room = {
         "env": env, "code": "ROOM1", "is_public": not private, "status": "playing",
-        "game_id": "game-1", "seats": ["p1", "p2", "p3", "p4"],
+        "game_id": "game-1", "seats": [f"p{i}" for i in range(1, seats + 1)],
         "spectators_enabled": True,
     }
+    if bots:
+        room["bots"] = {uid: {"difficulty": "medium"} for uid in bots}
+    if game_type:
+        room["game_type"] = game_type
     game = {
         "env": env, "id": "game-1", "room_code": "ROOM1", "is_public": not private,
         "status": "active", "spectators_enabled": True,
-        "players": [{"user_id": f"p{seat + 1}", "seat": seat} for seat in range(4)],
+        "players": [{"user_id": f"p{seat + 1}", "seat": seat, "is_bot": f"p{seat + 1}" in bots}
+                    for seat in range(seats)],
     }
     users = {f"p{i}": {"username": f"player{i}", "display_name": f"Player {i}",
                        "avatar_color": "#10aa55", "avatar_icon": "heart", "role": "member"}
-             for i in range(1, 5)}
+             for i in range(1, seats + 1)}
     rooms = [room]
     games = [game]
     sessions = []
@@ -115,8 +126,10 @@ def build_service(*, env="preview", participant_limit=6, private=False, clock=No
 
     service = VoiceService(
         db, service_games, env=env, load_user=load_user,
-        has_spectate_permission=lambda role: role in {"admin", "moderator"},
-        participant_limit=participant_limit, clock=lambda: current[0],
+        has_spectate_permission=lambda user: (user or {}).get("role") in {"admin", "moderator"},
+        has_voice_permission=lambda user: (user or {}).get("role") in {"admin", "moderator"}
+        and not (user or {}).get("no_voice"),
+        participant_limit=participant_limit, admin_places=admin_places, clock=lambda: current[0],
         wall_clock=lambda: now.timestamp(), stun_urls=["stun:voice.test:3478"],
         turn_urls=["turn:voice.test:3478"], turn_shared_secret="server-only-test-secret",
     )
@@ -129,10 +142,10 @@ def run(coro):
 
 def test_participant_limit_is_bounded_and_clamped(monkeypatch):
     monkeypatch.delenv("VOICE_MAX_PARTICIPANTS", raising=False)
-    assert configured_participant_limit(None) == 6
-    assert configured_participant_limit("20") == 8
+    assert configured_participant_limit(None) == 10  # v1.2.0: 8 regular places + 2 administrator places
+    assert configured_participant_limit("20") == 10
     assert configured_participant_limit("1") == 2
-    assert configured_participant_limit("bad") == 6
+    assert configured_participant_limit("bad") == 10
 
 
 def test_seated_players_join_same_room_and_presence_contains_no_game_state():
@@ -565,26 +578,41 @@ def test_per_user_voice_rate_limit_rejects_excess_presence_changes():
     run(scenario())
 
 
-def test_admin_spectator_voice_uses_current_spectator_permission_and_room_setting():
+def test_admin_voice_needs_a_grant_for_this_view_and_current_permissions_not_the_room_setting():
     async def scenario():
         service, games, db, users, _ = build_service(private=True)
         users["ops"] = {"username": "ops", "role": "moderator"}
+        db.rooms.documents[0]["spectators_enabled"] = False  # ordinary spectators are off in this room
         ws = Socket()
         games.spectators.members["game-1"] = {"ops": ws}
         games.spectators.admin_members.add(("game-1", "ops"))
+        # Without a voice grant (given only after a recent sign-in), no voice.
         await service.handle("ops", ws, {"type": "voice_join", "game_id": "game-1"})
-        assert ws.latest("voice_joined")
-        users["ops"]["role"] = "member"
-        await service.handle("ops", ws, {"type": "voice_mute_changed",
-                                           "session_id": ws.latest("voice_joined")["session_id"],
+        assert ws.latest("voice_error") and not service.sessions
+        games.voice_grants.add(("ops", "game-1"))
+        await service.handle("ops", ws, {"type": "voice_join", "game_id": "game-1"})
+        joined = ws.latest("voice_joined")
+        member = service.sessions["preview:ROOM1"]["members"]["ops"]
+        assert member["admin_spectator"] and member["muted"] is True  # joins muted
+        # Losing admin:voice ends it at the next message.
+        users["ops"]["no_voice"] = True
+        await service.handle("ops", ws, {"type": "voice_mute_changed", "session_id": joined["session_id"],
                                            "muted": True})
         assert ws.latest("voice_left")["message"] == "Voice access is no longer available"
         assert not service.sessions
-
-        users["ops"]["role"] = "moderator"
-        db.rooms.documents[0]["spectators_enabled"] = False
+        # So does the grant ending.
+        users["ops"].pop("no_voice")
         await service.handle("ops", ws, {"type": "voice_join", "game_id": "game-1"})
-        assert ws.latest("voice_error")
+        joined = ws.latest("voice_joined")
+        games.voice_grants.clear()
+        await service.handle("ops", ws, {"type": "voice_mute_changed", "session_id": joined["session_id"],
+                                           "muted": True})
+        assert not service.sessions
+        # A grant for another socket (a reconnection) is not this view's grant.
+        games.voice_grants.add(("ops", "game-1"))
+        other = Socket()
+        await service.handle("ops", other, {"type": "voice_join", "game_id": "game-1"})
+        assert other.latest("voice_error") and not service.sessions
 
     run(scenario())
 
@@ -754,5 +782,209 @@ def test_rejoin_on_new_socket_after_websocket_reconnect():
         assert joined["request_id"] == "after-reconnect" and joined["self_peer_id"] != old_peer
         assert service.sessions["preview:ROOM1"]["members"]["p1"]["ws"] is new
         assert id(old) not in service.socket_index
+
+    run(scenario())
+
+
+# ---------- administrator voice places (v1.2.0 Phase 2) ----------
+
+async def _voice_spectator(service, games, users, uid, *, admin=False):
+    ws = Socket()
+    users[uid] = {"username": uid, "display_name": uid, "role": "moderator" if admin else "member"}
+    games.spectators.members.setdefault("game-1", {})[uid] = ws
+    if admin:
+        games.spectators.admin_members.add(("game-1", uid))
+        games.voice_grants.add((uid, "game-1"))
+    await service.handle(uid, ws, {"type": "voice_join", "game_id": "game-1"})
+    return ws
+
+
+async def _voice_players(service, count=4):
+    sockets = []
+    for i in range(1, count + 1):
+        ws = Socket()
+        await service.handle(f"p{i}", ws, {"type": "voice_join", "game_id": "game-1"})
+        sockets.append(ws)
+    return sockets
+
+
+def _members(service):
+    return service.sessions["preview:ROOM1"]["members"]
+
+
+def test_dehla_pakad_channel_is_four_players_four_spectators_two_administrators():
+    async def scenario():
+        service, games, _, users, _ = build_service()
+        assert service.capacity_for_game(games.docs["game-1"]) == {
+            "total": 10, "player_places": 4, "spectator_places": 4, "admin_places": 2, "max_admins": 2,
+            "absolute_limit": 10}
+        await _voice_players(service)
+        watchers = [await _voice_spectator(service, games, users, f"s{i}") for i in range(1, 5)]
+        ops1 = await _voice_spectator(service, games, users, "ops1", admin=True)
+        ops2 = await _voice_spectator(service, games, users, "ops2", admin=True)
+        assert all(ws.latest("voice_joined") for ws in (*watchers, ops1, ops2))
+        assert len(_members(service)) == 10
+        assert all(_members(service)[u]["muted"] is True for u in ("ops1", "ops2"))  # joined muted
+        third = await _voice_spectator(service, games, users, "ops3", admin=True)
+        late = await _voice_spectator(service, games, users, "s5")
+        assert third.latest("voice_error") and late.latest("voice_error")["message"] == "This voice channel is full"
+        assert len(_members(service)) == 10  # nobody displaced
+
+    run(scenario())
+
+
+def test_dehla_pakad_unused_administrator_places_stay_reserved():
+    """Eight regular participants fill the channel for players and spectators even with no administrator
+    present: the two administrator places are never given to a fifth spectator."""
+    async def scenario():
+        service, games, _, users, _ = build_service()
+        await _voice_players(service)
+        for i in range(1, 5):
+            assert (await _voice_spectator(service, games, users, f"s{i}")).latest("voice_joined")
+        fifth = await _voice_spectator(service, games, users, "s5")
+        assert fifth.latest("voice_error")["message"] == "This voice channel is full"
+        assert len(_members(service)) == 8 and not any(m.get("admin_spectator") for m in _members(service).values())
+        ops1 = await _voice_spectator(service, games, users, "ops1", admin=True)
+        ops2 = await _voice_spectator(service, games, users, "ops2", admin=True)
+        assert ops1.latest("voice_joined") and ops2.latest("voice_joined") and len(_members(service)) == 10
+
+    run(scenario())
+
+
+def test_bidding_channel_is_six_players_two_spectators_two_administrators():
+    """The reported bug: with six players in voice an authorized administrator was told it was full."""
+    async def scenario():
+        service, games, _, users, _ = build_service(seats=6, game_type="bidding")
+        assert service.capacity_for_game(games.docs["game-1"]) == {
+            "total": 10, "player_places": 6, "spectator_places": 2, "admin_places": 2, "max_admins": 2,
+            "absolute_limit": 10}
+        await _voice_players(service, 6)
+        s1 = await _voice_spectator(service, games, users, "s1")
+        s2 = await _voice_spectator(service, games, users, "s2")
+        ops1 = await _voice_spectator(service, games, users, "ops1", admin=True)
+        ops2 = await _voice_spectator(service, games, users, "ops2", admin=True)
+        assert all(ws.latest("voice_joined") for ws in (s1, s2, ops1, ops2)) and len(_members(service)) == 10
+        watcher = await _voice_spectator(service, games, users, "s3")
+        third = await _voice_spectator(service, games, users, "ops3", admin=True)
+        assert watcher.latest("voice_error")["message"] == "This voice channel is full"
+        assert third.latest("voice_error")["message"] == "This voice channel is full"  # full is checked first
+        assert len(_members(service)) == 10 and "ops3" not in _members(service)
+
+    run(scenario())
+
+
+def test_bidding_spectators_never_take_a_player_or_administrator_place():
+    async def scenario():
+        service, games, _, users, _ = build_service(seats=6, game_type="bidding")
+        # Empty channel: spectators still get only their own two places.
+        assert (await _voice_spectator(service, games, users, "s1")).latest("voice_joined")
+        assert (await _voice_spectator(service, games, users, "s2")).latest("voice_joined")
+        refused = await _voice_spectator(service, games, users, "s3")
+        assert refused.latest("voice_error")["message"] == "This voice channel is full"
+        sockets = await _voice_players(service, 6)
+        assert all(ws.latest("voice_joined") for ws in sockets) and len(_members(service)) == 8
+        refused_again = await _voice_spectator(service, games, users, "s4")  # admin places stay reserved
+        assert refused_again.latest("voice_error")["message"] == "This voice channel is full"
+        ops = await _voice_spectator(service, games, users, "ops", admin=True)
+        assert ops.latest("voice_joined") and len(_members(service)) == 9
+
+    run(scenario())
+
+
+def test_spectators_never_take_a_place_kept_for_a_seated_player():
+    async def scenario():
+        service, games, _, users, _ = build_service()
+        for i in range(1, 5):
+            await _voice_spectator(service, games, users, f"s{i}")
+        refused = await _voice_spectator(service, games, users, "s5")  # no player is in voice yet
+        assert refused.latest("voice_error")["message"] == "This voice channel is full"
+        sockets = await _voice_players(service)
+        assert all(ws.latest("voice_joined") for ws in sockets) and len(_members(service)) == 8
+
+    run(scenario())
+
+
+def test_administrator_places_are_not_counted_twice():
+    async def scenario():
+        service, games, _, users, _ = build_service()
+        # Administrators first: they use their own places, never a spectator or player place.
+        await _voice_spectator(service, games, users, "ops1", admin=True)
+        await _voice_spectator(service, games, users, "ops2", admin=True)
+        await _voice_players(service)
+        watchers = [await _voice_spectator(service, games, users, f"s{i}") for i in range(1, 5)]
+        assert all(ws.latest("voice_joined") for ws in watchers) and len(_members(service)) == 10
+
+    run(scenario())
+
+
+def test_bot_seats_keep_no_voice_place():
+    async def scenario():
+        service, games, _, users, _ = build_service(seats=6, bots=("p5", "p6"), game_type="bidding")
+        assert service.capacity_for_game(games.docs["game-1"])["player_places"] == 4
+        assert service.capacity_for_game(games.docs["game-1"])["spectator_places"] == 4
+        await _voice_players(service, 4)
+        watchers = [await _voice_spectator(service, games, users, f"s{i}") for i in range(1, 5)]
+        ops1 = await _voice_spectator(service, games, users, "ops1", admin=True)
+        ops2 = await _voice_spectator(service, games, users, "ops2", admin=True)
+        assert all(ws.latest("voice_joined") for ws in (*watchers, ops1, ops2)) and len(_members(service)) == 10
+
+    run(scenario())
+
+
+def test_without_reserved_places_an_administrator_only_uses_a_free_spectator_place():
+    async def scenario():
+        service, games, _, users, _ = build_service(admin_places=0)
+        await _voice_players(service)
+        await _voice_spectator(service, games, users, "s1")
+        ops = await _voice_spectator(service, games, users, "ops", admin=True)
+        assert ops.latest("voice_joined")
+        for uid in ("s2", "s3", "s4", "s5", "s6"):
+            await _voice_spectator(service, games, users, uid)
+        refused = await _voice_spectator(service, games, users, "ops2", admin=True)
+        assert refused.latest("voice_error")["message"] == "This voice channel is full"
+        assert len(_members(service)) == 10 and "ops2" not in _members(service) and "s6" not in _members(service)
+
+    run(scenario())
+
+
+def test_a_third_administrator_is_refused_even_with_spectator_places_free():
+    async def scenario():
+        service, games, _, users, _ = build_service(admin_places=0)
+        await _voice_spectator(service, games, users, "ops1", admin=True)
+        await _voice_spectator(service, games, users, "ops2", admin=True)
+        third = await _voice_spectator(service, games, users, "ops3", admin=True)
+        assert third.latest("voice_error")["message"] == "The administrator voice places are full"
+
+    run(scenario())
+
+
+def test_capacity_configuration_is_clamped():
+    from voice import channel_capacity, configured_admin_places, configured_participant_limit
+    assert [configured_admin_places(v) for v in ("-1", "0", "1", "2", "5", "x")] == [0, 0, 1, 2, 2, 2]
+    assert [configured_participant_limit(v) for v in ("1", "6", "8", "10", "12", "x")] == [2, 6, 8, 10, 10, 10]
+    assert configured_admin_places() in (0, 1, 2) and configured_participant_limit() <= 10
+    # The v1.2.0 production division: 8 regular places plus 2 reserved administrator places.
+    assert channel_capacity(10, 2, 4) == {"total": 10, "player_places": 4, "spectator_places": 4,
+                                          "admin_places": 2, "max_admins": 2, "absolute_limit": 10}
+    assert channel_capacity(10, 2, 6) == {"total": 10, "player_places": 6, "spectator_places": 2,
+                                          "admin_places": 2, "max_admins": 2, "absolute_limit": 10}
+    # A smaller channel still keeps the player places first and never goes past its total.
+    assert channel_capacity(6, 2, 4) == {"total": 6, "player_places": 4, "spectator_places": 0,
+                                         "admin_places": 2, "max_admins": 2, "absolute_limit": 10}
+    assert channel_capacity(6, 2, 6)["admin_places"] == 0
+    assert channel_capacity(99, 2, 6)["total"] == 10
+
+
+def test_a_voice_grant_ending_removes_only_that_administrator():
+    async def scenario():
+        service, games, _, users, _ = build_service(admin_places=2)
+        players = await _voice_players(service, 2)
+        ops = await _voice_spectator(service, games, users, "ops", admin=True)
+        assert await service.revoke_admin_member("ops", "game-1") == 1
+        assert ops.latest("voice_left")["message"] == "Administrator voice access ended"
+        assert set(_members(service)) == {"p1", "p2"} and players[0].latest("voice_presence")
+        participants = service.participants_of("ROOM1")
+        assert {p["display_name"] for p in participants} == {"Player 1", "Player 2"}
+        assert all(set(p) == {"display_name", "role", "administrator", "muted", "speaking"} for p in participants)
 
     run(scenario())

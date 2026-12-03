@@ -5,6 +5,9 @@ import { ArrowLeftRight, Bot, Check, Coins, Copy, Crown, Eye, Globe2, LockKeyhol
 import { CoinIcon, formatCoins } from "@/components/coins/Coins";
 import { PotCollect } from "@/components/coins/PotCollect";
 import { useApp, useSocketEvent } from "@/context/AppContext";
+import { usePlatform } from "@/context/PlatformContext";
+import { BlockedHint } from "@/components/MaintenanceBanner";
+import { blockMessage } from "@/lib/platform";
 import { errMsg, TEAM_NAME } from "@/lib/api";
 import { PlayerAvatar } from "@/components/PlayerAvatar";
 import { TargetPicker } from "@/components/TargetPicker";
@@ -205,6 +208,7 @@ function InviteFriends({ code }) {
 export default function Lobby() {
   const { code } = useParams();
   const { api, me } = useApp();
+  const blocked = blockMessage(usePlatform().status);
   const navigate = useNavigate();
   const [room, setRoom] = useState(null);
   const [sel, setSel] = useState(null);
@@ -243,6 +247,7 @@ export default function Lobby() {
     if (m.type === "room_update" && m.room.code === code && m.room.status !== "playing") setRoom(m.room);
     if (m.type === "game_started" && m.room_code === code) startCountdown(m.game_id);
     if (m.type === "requeued" && m.code === code) { toast("A player left — you're back at the front of the queue."); navigate("/play"); }
+    if (m.type === "matchmaking_closed" && m.code === code) { toast(m.message || "Matchmaking is paused."); navigate("/play"); }
     if (m.type === "room_left" && m.code === code) navigate(room?.is_public ? "/play" : "/home");
   });
 
@@ -499,8 +504,8 @@ export default function Lobby() {
                   <button className="btn-ghost w-full" onClick={shuffleTeams} data-testid="shuffle-teams-btn"><Shuffle size={16} /> Random teams</button>
                   {!full && !room.stake && (
                     <div className="grid grid-cols-2 gap-2">
-                      <button className="btn-ghost" onClick={() => call(() => api.post(`/rooms/${code}/bots`))} data-testid="add-bot-btn"><Bot size={16} /> Add bot</button>
-                      <button className="btn-ghost" data-testid="fill-bots-btn"
+                      <button className="btn-ghost" disabled={!!blocked} onClick={() => call(() => api.post(`/rooms/${code}/bots`))} data-testid="add-bot-btn"><Bot size={16} /> Add bot</button>
+                      <button className="btn-ghost" data-testid="fill-bots-btn" disabled={!!blocked}
                         onClick={async () => { for (let i = 0; i < room.seats.filter((x) => !x).length; i++) await call(() => api.post(`/rooms/${code}/bots`)); }}>
                         Fill with bots
                       </button>
@@ -548,10 +553,11 @@ export default function Lobby() {
                 </button>
               )}
               {isHost && (
-                <button className="btn-gold w-full" disabled={!allReady} onClick={() => call(() => api.post(`/rooms/${code}/start`))} data-testid="start-game-btn">
+                <button className="btn-gold w-full" disabled={!allReady || !!blocked} onClick={() => call(() => api.post(`/rooms/${code}/start`))} data-testid="start-game-btn">
                   <Play size={16} aria-hidden="true" /> Start game
                 </button>
               )}
+              <BlockedHint message={blocked} />
               {!full && <p className="text-center text-xs text-white/50" data-testid="lobby-waiting-text">Waiting for {emptyCount} more player(s)…</p>}
               <div className="flex justify-center border-t border-white/10 pt-3">
                 <button className="inline-flex items-center gap-1.5 text-sm text-white/50 hover:text-rose-300" onClick={leave} data-testid="leave-room-btn"><LogOut size={14} /> Leave room</button>

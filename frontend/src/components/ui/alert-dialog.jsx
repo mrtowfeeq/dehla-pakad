@@ -2,9 +2,14 @@ import * as React from "react"
 import * as AlertDialogPrimitive from "@radix-ui/react-alert-dialog"
 
 import { cn } from "@/lib/utils"
+import { useDialogsSuspended } from "@/lib/dialogSuspension"
 import { buttonVariants } from "@/components/ui/button"
 
-const AlertDialog = AlertDialogPrimitive.Root
+// Controlled dialogs render closed while Clerk's re-verification dialog is shown (lib/dialogSuspension).
+function AlertDialog({ open, ...props }) {
+  const suspended = useDialogsSuspended()
+  return <AlertDialogPrimitive.Root open={open === undefined ? undefined : open && !suspended} {...props} />
+}
 
 const AlertDialogTrigger = AlertDialogPrimitive.Trigger
 

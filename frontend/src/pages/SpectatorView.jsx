@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { Eye, Home, Info, Volume2, VolumeX, Users, WifiOff } from "lucide-react";
+import { ClipboardList, Eye, EyeOff, Home, Info, Volume2, VolumeX, Users, WifiOff } from "lucide-react";
 import { toast } from "sonner";
 import { PlayerAvatar } from "@/components/PlayerAvatar";
 import { Hud, TrickSlots } from "@/components/game/TableLayout";
@@ -12,12 +12,16 @@ import { errMsg, TEAM_NAME } from "@/lib/api";
 import { sound } from "@/lib/sound";
 import { useSoundPrefs } from "@/components/SoundSettings";
 import { VoicePanel } from "@/components/voice/VoicePanel";
+import { PausedOverlay } from "@/components/game/PausedOverlay";
 import { useLastTrickFlash } from "@/hooks/useLastTrickFlash";
 import { useBiddingTrickProgress } from "@/hooks/useBiddingTrickProgress";
 import { useSpectatorSounds } from "@/hooks/useSpectatorSounds";
 import { useBiddingSpectatorSounds } from "@/hooks/useBiddingSpectatorSounds";
 import { BiddingSpectatorTable } from "@/components/bidding/BiddingSpectatorTable";
 import { BiddingMatchOver } from "@/components/bidding/BiddingParts";
+import { AdminPrivateHands } from "@/components/admin/AdminPrivateHands";
+import { useAdminSupervision } from "@/hooks/useAdminSupervision";
+import { voiceCapacityText } from "@/lib/voiceCapacity";
 
 function SpectatorSeat({ player, state, snapshot, serverOffsetMs, horizontal = false }) {
   const active = state.phase === "trump_select"
@@ -82,6 +86,7 @@ export default function SpectatorView({ adminSpectator = false }) {
   const wsRevision = useRef(0);
   const lastServerTime = useRef(0);
   const [invite] = useState(() => new URLSearchParams(window.location.hash.slice(1)).get("invite") || "");
+  const supervision = useAdminSupervision({ gameId, enabled: adminSpectator });
 
   useEffect(() => {
     const update = () => setUnlocked(sound.unlocked);
@@ -192,9 +197,20 @@ export default function SpectatorView({ adminSpectator = false }) {
   };
 
   const headerLeft = <Link to={adminSpectator ? "/admin/lobbies" : "/spectate"} className="flex h-9 items-center gap-1.5 rounded-full bg-black/50 px-3 text-xs text-white hover:bg-black/70" data-testid="spectator-list-btn"><Eye size={15} /> {adminSpectator ? "Lobbies" : "Games"}</Link>;
+  const live = snapshot.status === "active";
+  const adminSession = adminSpectator ? supervision.session : null;
+  const capacity = adminSession?.voice_capacity;
+  const voicePanel = !live ? null : !adminSpectator
+    ? <VoicePanel gameId={gameId} eligible={live} />
+    : adminSession?.can_use_voice
+      ? <VoicePanel gameId={gameId} eligible={live} startMuted micLocked={supervision.cardsWanted}
+        micLockedNote="Your microphone is off while private cards are shown. It stays off when you hide them until you turn it on."
+        note={capacity ? `${voiceCapacityText(capacity)}. Nobody is removed to make room.` : ""}
+        beforeJoin={supervision.requestVoice} afterLeave={supervision.releaseVoice} />
+      : null;
   const headerRight = (
     <div className="flex items-center gap-2">
-      {snapshot.status === "active" && <VoicePanel gameId={gameId} eligible={snapshot.status === "active"} />}
+      {voicePanel}
       <button onClick={toggleSound} onPointerDownCapture={rememberLocked} onKeyDownCapture={rememberLocked} className="flex h-9 w-9 items-center justify-center rounded-full bg-black/50 hover:bg-black/70" data-testid="spectator-sound-toggle" aria-label={soundOff ? "Unmute sound" : "Mute sound"}>{soundOff ? <VolumeX size={17} /> : <Volume2 size={17} />}</button>
     </div>
   );
@@ -203,6 +219,15 @@ export default function SpectatorView({ adminSpectator = false }) {
         <span className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 font-bold uppercase tracking-wider ${adminSpectator ? "border-amber-300/30 bg-amber-300/10 text-amber-100" : "border-emerald-300/25 bg-emerald-300/10 text-emerald-200"}`}><span className={`h-1.5 w-1.5 rounded-full ${adminSpectator ? "bg-amber-300" : "bg-emerald-300"}`} /> {adminSpectator ? "ADMIN SPECTATING" : "LIVE"}</span>
         <span className="rounded-full border border-white/10 bg-black/30 px-2.5 py-1 font-bold uppercase tracking-wider text-white/70">Watching · Read only</span>
         <span className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-black/30 px-2.5 py-1 text-white/70" data-testid="spectator-count"><Users size={12} /> {snapshot.spectator_count} watching</span>
+        {adminSpectator && live && adminSession?.can_view_cards && (supervision.cardsWanted
+          ? <button type="button" onClick={supervision.hideCards} data-testid="admin-hide-cards"
+            className="inline-flex items-center gap-1 rounded-full border border-amber-200/40 bg-amber-200/15 px-2.5 py-1 font-semibold text-amber-50"><EyeOff size={12} /> {supervision.busy && !supervision.hands ? "Confirming…" : "Hide private cards"}</button>
+          : <button type="button" onClick={supervision.showCards} disabled={supervision.busy || !connected} data-testid="admin-show-cards"
+            className="inline-flex items-center gap-1 rounded-full border border-white/15 bg-white/5 px-2.5 py-1 font-semibold text-white/85 disabled:opacity-45"><Eye size={12} /> Show private cards</button>)}
+        {adminSpectator && <Link to={`/admin/live-matches/${encodeURIComponent(gameId)}`} data-testid="admin-inspect-link"
+          className="inline-flex items-center gap-1 rounded-full bg-white/5 px-2.5 py-1 text-white/75 hover:bg-white/10"><ClipboardList size={12} /> Inspect</Link>}
+        {adminSpectator && supervision.notice && <button type="button" onClick={supervision.dismissNotice} data-testid="admin-cards-notice"
+          className="rounded-full bg-amber-300/10 px-2.5 py-1 text-amber-100">{supervision.notice} ✕</button>}
         {!muted && !unlocked && <span className="inline-flex items-center gap-1 rounded-full bg-amber-300/10 px-2.5 py-1 font-semibold text-amber-200" data-testid="spectator-sound-hint"><VolumeX size={12} /> Tap anywhere for sound</span>}
         {!connected && <span className="inline-flex items-center gap-1 rounded-full bg-amber-300/10 px-2 py-1 text-amber-200" data-testid="spectator-disconnected"><WifiOff size={12} /> Reconnecting · last safe state</span>}
         <button onClick={() => setInfoOpen((open) => !open)} className="inline-flex items-center gap-1 rounded-full bg-white/5 px-2.5 py-1 text-white/75 hover:bg-white/10" data-testid="spectator-info-toggle"><Info size={12} /> Match info</button>
@@ -225,6 +250,9 @@ export default function SpectatorView({ adminSpectator = false }) {
       </main>
     );
   }
+  const privateHands = adminSpectator && live && supervision.hands
+    ? <AdminPrivateHands data={supervision.hands} players={players} bidding={bidding} onHide={supervision.hideCards} />
+    : null;
   if (bidding) {
     const links = <>
       <Link className="btn-ghost" to={adminSpectator ? "/admin/lobbies" : "/spectate"} data-testid="match-over-list">{adminSpectator ? "Live lobbies" : "Games list"}</Link>
@@ -236,6 +264,9 @@ export default function SpectatorView({ adminSpectator = false }) {
           left={headerLeft} right={headerRight} statusBar={statusBar} footer={footer} connected={connected}
           label={adminSpectator ? "ADMIN" : "SPECTATOR"}
           info={infoOpen && <div className="z-20 mx-2 shrink-0 sm:mx-4"><MatchInfo snapshot={snapshot} state={snapshot.state} players={players} /></div>} />
+        {/* Above every spectator layer (round status, private hands), also during the resume countdown. */}
+        {live && snapshot.paused && <div className="pointer-events-none fixed inset-x-0 bottom-24 top-24 z-[60]"><PausedOverlay paused={snapshot.paused} serverOffsetMs={serverOffsetMs} layer="z-[60]" /></div>}
+        {privateHands}
         {(snapshot.status === "finished" || snapshot.state.phase === "match_over") && snapshot.state.winner_team !== null && !biddingProgress.pending && (
           <div className="fixed inset-0 z-50"><BiddingMatchOver st={snapshot.state} players={players} mySeat={null} spectator spectatorLinks={links} /></div>
         )}
@@ -256,6 +287,7 @@ export default function SpectatorView({ adminSpectator = false }) {
       {infoOpen && <div className="z-20 mx-2 shrink-0 sm:mx-4"><MatchInfo snapshot={snapshot} state={state} players={players} /></div>}
 
       <div className="relative min-h-0 flex-1 px-1 py-1 sm:px-4 sm:py-2" data-testid="spectator-table-area">
+        <PausedOverlay paused={live ? snapshot.paused : null} serverOffsetMs={serverOffsetMs} layer="z-[60]" />
         <div className="game-table-grid mx-auto grid h-full w-full max-w-5xl grid-cols-[auto_minmax(0,1fr)_auto] grid-rows-[auto_minmax(0,1fr)_auto] gap-1 sm:gap-3">
           <div className="col-start-2 row-start-1 flex justify-center">{playerAt(2) && <SpectatorSeat player={playerAt(2)} state={state} snapshot={snapshot} serverOffsetMs={serverOffsetMs} />}</div>
           <div className="col-start-1 row-start-2 flex items-center justify-center">{playerAt(3) && <SpectatorSeat player={playerAt(3)} state={state} snapshot={snapshot} serverOffsetMs={serverOffsetMs} />}</div>
@@ -275,6 +307,7 @@ export default function SpectatorView({ adminSpectator = false }) {
         </div>
       </div>
       {footer}
+      {privateHands}
     </div>
   );
 }

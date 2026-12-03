@@ -1,0 +1,9 @@
+Release guard: this release keeps paused matches paused (v1.2.0 Phase 2B, match_pause.py). A paused match
+stores no turn, grace, deal or next-round deadline; its remaining time is kept in the match's "pause" field.
+
+Do not delete or rename this file. deploy/scripts/release_compat.py (run by rollback.sh, by deploy.sh before
+its automatic switch back, and by systemd before every start through deploy/systemd/release-guard.conf)
+refuses any release without it while any match in progress is paused, or while maintenance is set to pause
+running matches: an older release would give a paused turn a fresh clock and silently resume the match.
+The backend refuses to place a new pause in a release without this file (MATCH_PAUSE_ENABLED alone is not
+enough). See docs/admin-maintenance.md, "Pausing matches".

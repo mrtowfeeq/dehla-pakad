@@ -21,7 +21,10 @@ export function GlobalNotifications() {
     if (m.type === "match_cancelled") {
       sound.stopAll();
       sound.ambience(false);
-      toast(m.message, { description: `${m.by} exited the match. No points were awarded.`, id: `cancel-${m.game_id}`, duration: 6000 });
+      const description = m.by_admin
+        ? `${m.reason ? `Reason: ${m.reason}. ` : ""}Any entry fee is returned to every player; History shows when the refund is confirmed.`
+        : `${m.by} exited the match. No points were awarded.`;
+      toast(m.message, { description, id: `cancel-${m.game_id}`, duration: m.by_admin ? 10000 : 6000 });
       refreshMe();
       navigate("/home", { replace: true });
       return;

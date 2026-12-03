@@ -169,6 +169,7 @@ def test_admin_cannot_change_own_role_and_denial_is_recorded():
     async def run_case():
         database = fake_database([{"user_id": "admin-1", "env": "preview", "role": "admin"}])
         req = request("/api/users/admin-1/role", method="PATCH")
+        req.state.session_claims = {"fva": [1, -1]}  # signed in a minute ago
         with pytest.raises(HTTPException) as denied:
             await server.set_role("admin-1", server.RoleIn(role="support"), req,
                                   {"user_id": "admin-1", "role": "admin"})
@@ -189,6 +190,7 @@ def test_demoting_an_admin_revokes_their_open_privileged_spectator_sessions():
         ])
         server._health_admin_role_cache["admin-2"] = server.time.monotonic() + server.HEALTH_ADMIN_ROLE_CACHE_TTL
         req = request("/api/users/admin-2/role", method="PATCH")
+        req.state.session_claims = {"fva": [1, -1]}  # signed in a minute ago
         revoke = AsyncMock(return_value=1)
         original_revoke = server.games.revoke_admin_spectators
         server.games.revoke_admin_spectators = revoke

@@ -11,7 +11,14 @@ function newJoinRequestId() {
   catch { return `join-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`; }
 }
 
-export function useVoiceChat({ gameId, roomCode, eligible = true }) {
+/**
+ * startMuted: join listening only; the microphone is captured only when the user turns it on.
+ * micLocked: while true the microphone cannot be turned on, and turning it on is undone at once: the
+ * track is removed from every peer connection (nothing is sent) and the capture is stopped. When the lock
+ * ends, the microphone stays off until the user turns it on again. This is enforced in this browser only:
+ * audio goes peer to peer, so the server cannot stop a modified client from sending it.
+ */
+export function useVoiceChat({ gameId, roomCode, eligible = true, startMuted = false, micLocked = false }) {
   const { me, send, connected } = useApp();
   const [status, setStatus] = useState("not-joined");
   const [participants, setParticipants] = useState([]);
@@ -33,6 +40,8 @@ export function useVoiceChat({ gameId, roomCode, eligible = true }) {
   // Correlates server replies with the join attempt that is currently pending, so a late
   // voice_joined/voice_error from an earlier (cancelled) attempt cannot hijack a newer one.
   const joinRequestRef = useRef(null);
+  const micLockedRef = useRef(micLocked);
+  micLockedRef.current = micLocked;
 
   const stopAnalyzer = useCallback(() => {
     const current = analyzerRef.current;
@@ -136,7 +145,9 @@ export function useVoiceChat({ gameId, roomCode, eligible = true }) {
     setMessage("");
     let stream = null;
     const mediaDevices = globalThis.navigator?.mediaDevices;
-    if (mediaDevices?.getUserMedia) {
+    if (startMuted || micLockedRef.current) {
+      logVoiceDiagnostic("microphone.capture.deferred", { channel_id: gameId || roomCode, audio_track_count: 0 });
+    } else if (mediaDevices?.getUserMedia) {
       try {
         stream = await mediaDevices.getUserMedia({ audio: true, video: false });
       } catch (error) {
@@ -186,10 +197,11 @@ export function useVoiceChat({ gameId, roomCode, eligible = true }) {
         setMessage("Voice did not connect. Check your connection and try again.");
       }
     }, 10000);
-  }, [connected, eligible, gameId, roomCode, send]);
+  }, [connected, eligible, gameId, roomCode, send, startMuted]);
 
   const toggleMic = useCallback(async () => {
     if (!joinedRef.current) return;
+    if (micLockedRef.current && (micMuted || !streamRef.current)) return;  // cannot be turned on now
     if (!streamRef.current) {
       const mediaDevices = globalThis.navigator?.mediaDevices;
       if (!mediaDevices?.getUserMedia) {
@@ -198,7 +210,7 @@ export function useVoiceChat({ gameId, roomCode, eligible = true }) {
       }
       try {
         const stream = await mediaDevices.getUserMedia({ audio: true, video: false });
-        if (!joinedRef.current) { stopStream(stream); return; }
+        if (!joinedRef.current || micLockedRef.current) { stopStream(stream); return; }
         streamRef.current = stream;
         managerRef.current?.setLocalStream(stream);
         stream.getAudioTracks().forEach((track) => { track.enabled = true; });
@@ -233,6 +245,21 @@ export function useVoiceChat({ gameId, roomCode, eligible = true }) {
   }, [gameId, micMuted, roomCode, send, startAnalyzer, stopAnalyzer]);
 
   const toggleSpeaker = useCallback(() => setSpeakerMuted((muted) => !muted), []);
+
+  // The lock turns the microphone off for real: no track on any connection, capture stopped.
+  useEffect(() => {
+    if (!micLocked || !streamRef.current) return;
+    stopAnalyzer();
+    managerRef.current?.setLocalStream(null);
+    stopStream(streamRef.current);
+    streamRef.current = null;
+    setMicMuted(true);
+    logVoiceDiagnostic("microphone.locked", { channel_id: gameId || roomCode, session_id: sessionRef.current });
+    if (sessionRef.current) {
+      send({ type: "voice_mute_changed", session_id: sessionRef.current, muted: true });
+      send({ type: "voice_speaking_changed", session_id: sessionRef.current, speaking: false });
+    }
+  }, [micLocked, gameId, roomCode, send, stopAnalyzer]);
 
   useSocketEvent((event) => {
     if (event.type === "voice_joined") {
@@ -392,6 +419,6 @@ export function useVoiceChat({ gameId, roomCode, eligible = true }) {
 
   return {
     status, participants, remoteStreams, peerStates, micMuted, speakerMuted, message, sessionId: sessionRef.current,
-    join, leave, toggleMic, toggleSpeaker, connected,
+    join, leave, toggleMic, toggleSpeaker, connected, micLocked,
   };
 }

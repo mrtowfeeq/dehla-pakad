@@ -105,6 +105,10 @@ export default function AdminSystemHealth() {
             <p>Implementation: <b className="text-white/85">{data.websocket?.implementation || "Unknown"}</b></p>
             <p>Connected clients: <b className="text-white/85">{data.websocket?.connected_clients ?? "Unknown"}</b></p>
           </HealthCard>
+          {data.staff_roles && <HealthCard title="Staff roles" status={data.staff_roles.status === "ok" ? "healthy" : data.staff_roles.status === "pending" ? "unknown" : "warning"} testId="admin-health-staff-roles">
+            <p>Mode: <b className="text-white/85">{data.staff_roles.mode === "staff" ? "Staff roles" : "Legacy (v1.1.0) roles"}</b></p>
+            <p>{data.staff_roles.message}</p>
+          </HealthCard>}
         </div>
 
         <section className="rounded-2xl border border-white/10 bg-[#071710]/80 p-4 sm:p-5" data-testid="admin-health-indexes">

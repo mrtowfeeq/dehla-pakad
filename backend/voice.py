@@ -32,19 +32,51 @@ MAX_CANDIDATE_CHARS = 2 * 1024
 RATE_WINDOW_SECONDS = 10.0
 RATE_LIMIT = 100
 JOIN_RATE_LIMIT = 5
-HARD_MAX_PARTICIPANTS = 8
+HARD_MAX_PARTICIPANTS = 10  # the absolute limit of one voice mesh, whoever the participants are
+MAX_ADMIN_VOICE = 2  # administrators in one match's voice at most (v1.2.0 decision 13)
 STALE_AFTER_SECONDS = 90.0
 logger = logging.getLogger(__name__)
 
 
+DEFAULT_PARTICIPANTS = 10  # v1.2.0: 8 regular participants plus 2 reserved administrator places
+
+
 def configured_participant_limit(value=None):
-    """Default to four players plus two spectators; never permit an unbounded mesh."""
-    raw = value if value is not None else os.environ.get("VOICE_MAX_PARTICIPANTS", "6")
+    """The whole channel, administrators included (2-10, default 10). Never an unbounded mesh."""
+    raw = value if value is not None else os.environ.get("VOICE_MAX_PARTICIPANTS", str(DEFAULT_PARTICIPANTS))
     try:
         parsed = int(raw)
     except (TypeError, ValueError):
-        return 6
+        return DEFAULT_PARTICIPANTS
     return max(2, min(HARD_MAX_PARTICIPANTS, parsed))
+
+
+def configured_admin_places(value=None):
+    """Places kept for administrators inside the channel limit (0-2, default 2)."""
+    raw = value if value is not None else os.environ.get("VOICE_ADMIN_PLACES", str(MAX_ADMIN_VOICE))
+    try:
+        parsed = int(raw)
+    except (TypeError, ValueError):
+        return MAX_ADMIN_VOICE
+    return max(0, min(MAX_ADMIN_VOICE, parsed))
+
+
+def human_seat_count(room):
+    """Seats held by people. A bot never joins voice, so its seat keeps no place."""
+    bots = room.get("bots") or {}
+    return sum(1 for seat in (room.get("seats") or ()) if seat and seat not in bots)
+
+
+def channel_capacity(participant_limit, admin_places, human_seats):
+    """How one match's voice channel is divided (the frontend shows these numbers as they are):
+    a place for every seated player, then the administrator places, then what is left for spectators.
+    Everything together never exceeds ``participant_limit`` (at most 10); nothing is counted twice."""
+    total = max(0, min(HARD_MAX_PARTICIPANTS, int(participant_limit)))
+    players = max(0, min(total, int(human_seats)))
+    admins = max(0, min(int(admin_places), MAX_ADMIN_VOICE, total - players))
+    return {"total": total, "player_places": players, "admin_places": admins,
+            "spectator_places": max(0, total - players - admins), "max_admins": MAX_ADMIN_VOICE,
+            "absolute_limit": HARD_MAX_PARTICIPANTS}
 
 
 def pair_connection_id(first, second):
@@ -54,15 +86,18 @@ def pair_connection_id(first, second):
 class VoiceService:
     """Tracks only live membership and forwards validated signaling; audio is never handled here."""
 
-    def __init__(self, db, games, *, env, load_user, has_spectate_permission,
-                 participant_limit=None, clock=time.monotonic, wall_clock=time.time,
+    def __init__(self, db, games, *, env, load_user, has_spectate_permission, has_voice_permission=None,
+                 participant_limit=None, admin_places=None, clock=time.monotonic, wall_clock=time.time,
                  stun_urls=None, turn_urls=None, turn_shared_secret=None, turn_ttl=600):
         self.db = db
         self.games = games
         self.env = env
         self.load_user = load_user
-        self.has_spectate_permission = has_spectate_permission
+        self.has_spectate_permission = has_spectate_permission  # called with the stored user document
+        # Admin voice needs admin:voice as well as admin:spectate (both called with the stored user document).
+        self.has_voice_permission = has_voice_permission or has_spectate_permission
         self.participant_limit = configured_participant_limit(participant_limit)
+        self.admin_places = configured_admin_places(admin_places)
         self.clock = clock
         self.wall_clock = wall_clock
         self.stun_urls = self._urls(stun_urls if stun_urls is not None else os.environ.get(
@@ -241,6 +276,8 @@ class VoiceService:
             "avatar_color": member.get("avatar_color"),
             "avatar_icon": member.get("avatar_icon"),
             "role": member["role"],
+            # Everyone in voice can see that an administrator is listening (v1.2.0 decision).
+            "administrator": bool(member.get("admin_spectator")),
             "muted": bool(member["muted"]),
             "speaking": bool(member["speaking"]),
         }
@@ -298,10 +335,9 @@ class VoiceService:
             return None
         is_admin_spectator = self.games.spectators.is_admin(game["id"], uid)
         if is_admin_spectator:
-            if not self.has_spectate_permission(user.get("role")):
-                return None
-            # Privileged spectator views still require the room's existing spectator setting.
-            if not room.get("is_public") and not room.get("spectators_enabled"):
+            # Admin voice (v1.2.0): the permissions and a voice grant for exactly this admin view (given
+            # after a recent sign-in). It does not depend on the room's spectator setting.
+            if not self._admin_voice_allowed(user, uid, game["id"], ws):
                 return None
         else:
             try:
@@ -321,7 +357,7 @@ class VoiceService:
             return False
         room = await self.db.rooms.find_one(
             scoped_query({"code": member["room_code"]}, self.env),
-            {"_id": 0, "code": 1, "status": 1, "seats": 1, "game_id": 1,
+            {"_id": 0, "code": 1, "status": 1, "seats": 1, "game_id": 1, "bots": 1,
              "is_public": 1, "spectators_enabled": 1},
         )
         if not room:
@@ -343,8 +379,7 @@ class VoiceService:
         if not game or game.get("status") != "active":
             return False
         if self.games.spectators.is_admin(game_id, uid):
-            return bool(self.has_spectate_permission(user.get("role")) and
-                        (room.get("is_public") or room.get("spectators_enabled")))
+            return self._admin_voice_allowed(user, uid, game_id, member["ws"])
         try:
             await require_spectator_access(
                 self.db, game, uid, env=self.env,
@@ -397,14 +432,42 @@ class VoiceService:
             return await self._remove_member(
                 room_key, uid, expected_ws, notify=notify, message=message, reason=reason)
 
-    def _spectator_place_free(self, room, session):
-        """Bidding keeps a voice place for each of its six players: spectators may use only the places left
-        over. Dehla Pakad keeps its original rule (any free place)."""
-        if (room.get("game_type") or "dehla_pakad") == "dehla_pakad":
-            return True
-        members = session["members"].values() if session else ()
-        spectators = sum(1 for member in members if member.get("role") != "player")
-        return spectators < self.participant_limit - len(room.get("seats") or ())
+    def _admin_voice_allowed(self, user, uid, game_id, ws):
+        grant_ok = getattr(self.games, "privileged_active", None)
+        return bool(self.has_spectate_permission(user) and self.has_voice_permission(user)
+                    and grant_ok is not None and grant_ok("voice", uid, game_id, ws))
+
+    def capacity_for(self, room):
+        return channel_capacity(self.participant_limit, self.admin_places, human_seat_count(room))
+
+    def _place_problem(self, room, session, context):
+        """Why this person cannot have a voice place now, or None. Nobody is ever removed to make room.
+
+        The channel (``participant_limit``, at most 10, administrators included) keeps a place for every
+        seated player (bots excepted), then ``admin_places`` for administrators; spectators share the rest.
+        So spectators never keep a player out, and players and spectators never use an administrator place.
+        At most two administrators; one beyond the reserved places may use only a free spectator place."""
+        cap = self.capacity_for(room)
+        members = list(session["members"].values()) if session else []
+        if len(members) >= cap["total"]:
+            return "This voice channel is full"
+        admins = sum(1 for m in members if m.get("admin_spectator"))
+        players = sum(1 for m in members if m.get("role") == "player" and not m.get("admin_spectator"))
+        spectators = len(members) - players - admins
+        admins_in_spectator_places = max(0, admins - cap["admin_places"])
+        if context.get("admin_spectator"):
+            if admins >= MAX_ADMIN_VOICE:
+                return "The administrator voice places are full"
+            if admins < cap["admin_places"]:
+                return None
+            if spectators + admins_in_spectator_places >= cap["spectator_places"]:
+                return "This voice channel is full: no administrator place is free"
+            return None
+        if context["role"] == "player":
+            return None  # a seated player's place is always kept
+        if spectators + admins_in_spectator_places >= cap["spectator_places"]:
+            return "This voice channel is full"
+        return None
 
     async def _join(self, uid, ws, msg):
         room_code, game_id = msg.get("room_code"), msg.get("game_id")
@@ -422,7 +485,7 @@ class VoiceService:
             user = await self.load_user(uid)
             room = await self.db.rooms.find_one(
                 scoped_query({"code": room["code"]}, self.env),
-                {"_id": 0, "code": 1, "status": 1, "seats": 1, "game_id": 1, "game_type": 1,
+                {"_id": 0, "code": 1, "status": 1, "seats": 1, "game_id": 1, "game_type": 1, "bots": 1,
                  "is_public": 1, "spectators_enabled": 1},
             )
             if not user or not room:
@@ -446,8 +509,8 @@ class VoiceService:
                     await self._error(ws, "You are not allowed to join voice for this room", request_id=request_id)
                     return None
                 if self.games.spectators.is_admin(game_id, uid):
-                    if not self.has_spectate_permission(user.get("role")) or (
-                            not room.get("is_public") and not room.get("spectators_enabled")):
+                    # Re-checked under the lock: permissions and this view's voice grant (not the room setting).
+                    if not self._admin_voice_allowed(user, uid, game_id, ws):
                         await self._error(ws, "You are not allowed to join voice for this room", request_id=request_id)
                         return None
                 else:
@@ -484,11 +547,9 @@ class VoiceService:
                 await self._remove_member(prior[0], uid, prior[1], message="Voice moved to another room",
                                           reason="same_identity_joined_another_room")
             session = self.sessions.get(room_key)
-            if session and len(session["members"]) >= self.participant_limit:
-                await self._error(ws, "This voice channel is full", request_id=request_id)
-                return None
-            if context["role"] != "player" and not self._spectator_place_free(room, session):
-                await self._error(ws, "This voice channel is full", request_id=request_id)
+            problem = self._place_problem(room, session, context)
+            if problem:
+                await self._error(ws, problem, request_id=request_id)
                 return None
             if not session:
                 session = {"session_id": str(uuid.uuid4()), "room_code": room["code"], "members": {}}
@@ -914,6 +975,29 @@ class VoiceService:
                     removed += await self._remove_member_safely(
                         room_key, uid, member["ws"], message="Spectator voice access was revoked")
         return removed
+
+    async def revoke_admin_member(self, uid, game_id, message="Administrator voice access ended"):
+        """End one administrator's voice in one match (their voice grant ended)."""
+        removed = 0
+        for room_key, session in list(self.sessions.items()):
+            member = session["members"].get(uid)
+            if member and member.get("admin_spectator") and member.get("game_id") == game_id:
+                removed += await self._remove_member_safely(room_key, uid, member["ws"], message=message)
+        return removed
+
+    def capacity_for_game(self, game):
+        """The same division as capacity_for, from a match's players (for the admin view and inspection)."""
+        humans = sum(1 for p in (game or {}).get("players") or () if not p.get("is_bot"))
+        return channel_capacity(self.participant_limit, self.admin_places, humans)
+
+    def participants_of(self, room_code):
+        """Voice participants of a room for the inspection page: names and roles only."""
+        session = self.sessions.get(self._room_key(str(room_code).upper()))
+        if not session:
+            return []
+        return [{"display_name": m.get("display_name"), "role": m.get("role"),
+                 "administrator": bool(m.get("admin_spectator")), "muted": bool(m.get("muted")),
+                 "speaking": bool(m.get("speaking"))} for m in session["members"].values()]
 
     async def revoke_admin_user(self, uid):
         removed = 0

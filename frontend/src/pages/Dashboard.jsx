@@ -3,6 +3,9 @@ import { Link, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { Swords, DoorOpen, KeyRound, Play, Mail, Eye, ChevronRight, Star, Flame, Trophy, Crown, Target, Gamepad2, Skull, Users, Bot, Medal } from "lucide-react";
 import { useApp, useSocketEvent } from "@/context/AppContext";
+import { usePlatform } from "@/context/PlatformContext";
+import { BlockedHint } from "@/components/MaintenanceBanner";
+import { blockMessage } from "@/lib/platform";
 import { errMsg } from "@/lib/api";
 import { PlayerAvatar } from "@/components/PlayerAvatar";
 import { PlayingCard } from "@/components/PlayingCard";
@@ -145,6 +148,7 @@ function ModeTile({ to, testId, Icon, title, desc, tags, cta, hero = false, tone
 
 export default function Dashboard() {
   const { me, api, refreshMe } = useApp();
+  const blocked = blockMessage(usePlatform().status);
   const navigate = useNavigate();
   const [code, setCode] = useState("");
   const [invites, setInvites] = useState([]);
@@ -264,8 +268,9 @@ export default function Dashboard() {
                 <input id="dashboard-join-code" data-testid="join-code-input" value={code} onChange={(e) => setCode(e.target.value.toUpperCase())} maxLength={6}
                   placeholder="ABC123" autoComplete="off" spellCheck={false}
                   className="min-w-0 flex-1 rounded-xl border border-cyan-200/20 bg-black/45 px-3 py-2.5 text-center font-mono text-lg font-bold uppercase tracking-[0.35em] text-amber-100 shadow-[inset_0_2px_6px_rgba(0,0,0,.6)] outline-none placeholder:text-white/20 focus:border-amber-300/60 focus:ring-2 focus:ring-amber-300/30" />
-                <button className="btn-gold !px-4" disabled={code.length !== 6} data-testid="join-room-btn">Join</button>
+                <button className="btn-gold !px-4" disabled={code.length !== 6 || !!blocked} data-testid="join-room-btn">Join</button>
               </div>
+              <BlockedHint message={blocked} />
             </div>
           </form>
         </div>

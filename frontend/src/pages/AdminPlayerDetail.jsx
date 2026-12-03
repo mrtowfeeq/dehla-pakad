@@ -4,6 +4,7 @@ import { Link } from "react-router-dom";
 import { PlayerAvatar } from "@/components/PlayerAvatar";
 import { useApp } from "@/context/AppContext";
 import { errMsg } from "@/lib/api";
+import { can } from "@/lib/adminAccess";
 import { toast } from "sonner";
 
 function dateTime(value) {
@@ -77,9 +78,10 @@ export default function AdminPlayerDetail({ playerId }) {
     return () => { requestVersion.current += 1; };
   }, [load]);
 
-  const isAdmin = me?.role === "admin";
-  const canModerate = isAdmin || me?.role === "moderator";
-  const canWriteNotes = canModerate;
+  // Display only: the server enforces each permission again.
+  const isAdmin = can(me, "player:ban");
+  const canModerate = can(me, "player:moderate");
+  const canWriteNotes = can(me, "player:notes:write");
   const selfTarget = data?.player?.user_id === me?.user_id;
   const status = data?.player?.account_status || "active";
 

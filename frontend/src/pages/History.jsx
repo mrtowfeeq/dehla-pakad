@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import { ChevronDown, Crown, Flame, Flag, History as HistoryIcon, Medal, Sparkles, Trophy, Bot, Clock, Swords } from "lucide-react";
+import { ChevronDown, Crown, Flame, Flag, History as HistoryIcon, Medal, Sparkles, Trophy, Bot, Clock, Swords, Ban } from "lucide-react";
 import { useApp } from "@/context/AppContext";
 import { TEAM_NAME, VICTORY_LABEL } from "@/lib/api";
 import { PlayerAvatar } from "@/components/PlayerAvatar";
@@ -55,6 +55,40 @@ const OUTCOME = {
   lost: { label: "Defeat", Icon: Flag, ribbon: "from-rose-400 to-rose-600", text: "text-rose-300", border: "border-rose-300/25", tint: "from-rose-400/[0.06]" },
   ended: { label: "Ended", Icon: Clock, ribbon: "from-slate-400 to-slate-600", text: "text-slate-300", border: "border-white/10", tint: "from-white/[0.04]" },
 };
+
+export const isAdminCancelled = (m) => m?.kind === "admin_cancelled";
+const playedAt = (m) => (isAdminCancelled(m) ? m.cancelled_at : m.finished_at);
+
+const REFUND_TEXT = {
+  refunded: { text: "Entry refunded", tone: "text-emerald-300" },
+  pending: { text: "Refund pending", tone: "text-amber-200" },
+  under_review: { text: "Refund under review", tone: "text-rose-200" },
+};
+
+/** An administratively cancelled match: informational only, it counts for nothing. */
+export function CancelledRow({ m }) {
+  const when = new Date(m.cancelled_at);
+  const refund = m.refund ? REFUND_TEXT[m.refund.status] || REFUND_TEXT.pending : null;
+  return (
+    <article className="rounded-2xl border border-white/10 bg-gradient-to-r from-white/[0.04] to-transparent p-4" data-testid="history-cancelled-row">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="inline-flex items-center gap-1 rounded-full border border-slate-300/30 bg-slate-300/10 px-2 py-0.5 text-[11px] font-semibold text-slate-200">
+          <Ban size={11} aria-hidden="true" />Cancelled by Administrator
+        </span>
+        <span className="text-sm font-semibold text-white">{gameName(gameTypeOf(m))}</span>
+        <span className="text-xs text-white/50">{Number.isNaN(when.getTime()) ? "" : when.toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}</span>
+      </div>
+      {m.reason && <p className="mt-2 text-sm text-white/75" data-testid="history-cancelled-reason">Reason: {m.reason}</p>}
+      <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+        {m.stake?.entry ? (
+          <span className="inline-flex items-center gap-1 text-white/70"><CoinIcon size={12} /> Entry {formatCoins(m.stake.entry)}</span>
+        ) : <span className="text-white/50">No entry fee</span>}
+        {refund && <span className={refund.tone} data-testid="history-cancelled-refund">{refund.text}{m.refund.amount ? ` (${formatCoins(m.refund.amount)})` : ""}</span>}
+      </div>
+      <p className="mt-2 text-[11px] text-white/45">Not counted in wins, losses, rankings, streaks or XP. Rewards from rounds completed before the cancellation are kept.</p>
+    </article>
+  );
+}
 
 export function MatchRow({ m, meId }) {
   const [open, setOpen] = useState(false);
@@ -211,14 +245,15 @@ export default function History() {
     .filter((m) => game === "all" || gameTypeOf(m) === game)
     .filter((m) => filter === "all" || (filter === "practice" ? m.has_bots : !m.has_bots)), [matches, filter, game]);
   const summary = useMemo(() => {
-    const decided = shown.filter((m) => m.winner_team === 0 || m.winner_team === 1);
+    const counted = shown.filter((m) => !isAdminCancelled(m));  // cancelled matches count for nothing
+    const decided = counted.filter((m) => m.winner_team === 0 || m.winner_team === 1);
     const won = decided.filter((m) => outcomeFor(m, me.user_id).key === "won").length;
-    return { played: shown.length, won, rate: decided.length ? Math.round((won / decided.length) * 100) : null };
+    return { played: counted.length, won, rate: decided.length ? Math.round((won / decided.length) * 100) : null };
   }, [shown, me.user_id]);
   const groups = useMemo(() => {
     const out = [];
     shown.forEach((m) => {
-      const label = dayLabel(m.finished_at);
+      const label = dayLabel(playedAt(m));
       if (!out.length || out[out.length - 1].label !== label) out.push({ label, items: [] });
       out[out.length - 1].items.push(m);
     });
@@ -279,7 +314,9 @@ export default function History() {
             {groups.map((g) => (
               <section key={g.label} aria-label={g.label}>
                 <h2 className="eyebrow mb-2">{g.label}</h2>
-                <div className="space-y-2">{g.items.map((m) => <MatchRow key={m.id} m={m} meId={me.user_id} />)}</div>
+                <div className="space-y-2">{g.items.map((m) => (isAdminCancelled(m)
+                  ? <CancelledRow key={`cancelled-${m.game_id}`} m={m} />
+                  : <MatchRow key={m.id} m={m} meId={me.user_id} />))}</div>
               </section>
             ))}
           </div>

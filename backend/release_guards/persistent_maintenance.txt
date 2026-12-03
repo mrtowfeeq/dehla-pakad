@@ -1,0 +1,7 @@
+Release guard: this release keeps persistent administrative maintenance (admin_state "<env>:maintenance"):
+while it is active, no new room, join, bot, matchmaking or match start is allowed.
+
+Do not delete or rename this file. deploy/scripts/release_compat.py (run by rollback.sh, by deploy.sh
+before its automatic switch back, and by systemd before every start through
+deploy/systemd/release-guard.conf) refuses any release without it while maintenance is active or
+scheduled, because an older release would silently reopen matchmaking. See docs/admin-maintenance.md.

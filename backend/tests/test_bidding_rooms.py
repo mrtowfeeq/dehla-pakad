@@ -214,24 +214,54 @@ def test_dehla_pakad_spectator_projection_is_unchanged():
 
 
 # ---------------- voice ----------------
-def _voice(limit):
+def _voice(limit, admin_places=2):
     return VoiceService(None, None, env="preview", load_user=None, has_spectate_permission=lambda role: False,
-                        participant_limit=limit)
+                        participant_limit=limit, admin_places=admin_places)
 
 
-@pytest.mark.parametrize("limit, spectators, free", [(6, 0, False), (8, 0, True), (8, 1, True), (8, 2, False)])
+@pytest.mark.parametrize("limit, spectators, free", [(6, 0, False), (8, 0, False), (8, 1, False)])
 def test_bidding_keeps_six_voice_places_for_its_players(limit, spectators, free):
+    # 8 = six players + two administrators: no spectator place, whoever is in voice.
     voice = _voice(limit)
     members = {f"s{i}": {"role": "spectator"} for i in range(spectators)}
     members.update({f"p{i}": {"role": "player"} for i in range(3)})
-    session = {"members": members}
-    assert voice._spectator_place_free({"game_type": BIDDING, "seats": SIX}, session) is free
-    if spectators == 0:
-        assert voice._spectator_place_free({"game_type": BIDDING, "seats": SIX}, None) is free
+    room = {"game_type": BIDDING, "seats": SIX}
+    problem = voice._place_problem(room, {"members": members}, {"role": "spectator"})
+    assert (problem is None) is free
+    assert voice._place_problem(room, {"members": members}, {"role": "player"}) is None
 
 
-def test_dehla_pakad_voice_places_are_unchanged():
-    voice = _voice(6)
-    session = {"members": {f"s{i}": {"role": "spectator"} for i in range(4)}}
-    assert voice._spectator_place_free({"seats": ["a", "b", "c", "d"]}, session)
-    assert voice._spectator_place_free({"game_type": DEHLA_PAKAD, "seats": ["a", "b", "c", "d"]}, session)
+def test_bidding_with_no_administrator_places_shares_two_with_spectators():
+    voice = _voice(8, admin_places=0)
+    room = {"game_type": BIDDING, "seats": SIX}
+    assert voice._place_problem(room, {"members": {"s0": {"role": "spectator"}}}, {"role": "spectator"}) is None
+    two = {"members": {f"s{i}": {"role": "spectator"} for i in range(2)}}
+    assert voice._place_problem(room, two, {"role": "spectator"}) == "This voice channel is full"
+
+
+def test_dehla_pakad_voice_places_are_four_players_two_spectators_two_administrators():
+    voice = _voice(8)
+    assert voice.capacity_for({"seats": ["a", "b", "c", "d"]})["spectator_places"] == 2
+    room = {"game_type": DEHLA_PAKAD, "seats": ["a", "b", "c", "d"]}
+    one = {"members": {"s0": {"role": "spectator"}}}
+    assert voice._place_problem(room, one, {"role": "spectator"}) is None
+    two = {"members": {f"s{i}": {"role": "spectator"} for i in range(2)}}
+    assert voice._place_problem(room, two, {"role": "spectator"}) == "This voice channel is full"
+
+
+@pytest.mark.parametrize("game_type, seats, players, spectators", [
+    (DEHLA_PAKAD, ["a", "b", "c", "d"], 4, 4), (BIDDING, SIX, 6, 2)])
+def test_v120_voice_division_is_eight_regular_places_plus_two_reserved_administrator_places(
+        game_type, seats, players, spectators):
+    # v1.2.0 production: VOICE_MAX_PARTICIPANTS=10, VOICE_ADMIN_PLACES=2.
+    voice = _voice(10)
+    room = {"game_type": game_type, "seats": seats}
+    cap = voice.capacity_for(room)
+    assert (cap["total"], cap["player_places"], cap["spectator_places"], cap["admin_places"]) == (
+        10, players, spectators, 2)
+    # With every regular place taken and no administrator present, the two administrator places stay
+    # reserved: another spectator is refused, an administrator is not.
+    full = {"members": {**{f"p{i}": {"role": "player"} for i in range(players)},
+                        **{f"s{i}": {"role": "spectator"} for i in range(spectators)}}}
+    assert voice._place_problem(room, full, {"role": "spectator"}) == "This voice channel is full"
+    assert voice._place_problem(room, full, {"role": "spectator", "admin_spectator": True}) is None

@@ -6,6 +6,8 @@ import AdminLobbies from "./AdminLobbies";
 import AdminSystemHealth from "./AdminSystemHealth";
 import AdminPlayers from "./AdminPlayers";
 import AdminPlayerDetail from "./AdminPlayerDetail";
+import AdminAdministrators from "./AdminAdministrators";
+import AdminAuditLogs from "./AdminAuditLogs";
 
 jest.mock("react-router-dom", () => {
   const ReactModule = jest.requireActual("react");
@@ -22,8 +24,14 @@ jest.mock("@/context/AppContext", () => ({ useApp: () => global.__adminContext }
 jest.mock("@/lib/api", () => ({ errMsg: (error) => error?.message || "Request failed" }));
 jest.mock("@/components/PlayerAvatar", () => ({ PlayerAvatar: ({ user }) => <span>{user.display_name || user.username}</span> }));
 jest.mock("sonner", () => ({ toast: { error: jest.fn(), success: jest.fn() } }));
+jest.mock("@/hooks/useVerifiedRequest", () => ({ useVerifiedRequest: () => global.__verifiedRequest }));
 
 global.IS_REACT_ACT_ENVIRONMENT = true;
+
+// Permissions as the server sends them in /me (backend/admin_ops.py).
+const MODERATOR = ["admin:overview:read", "admin:lobbies:read", "admin:spectate", "player:read", "player:moderate", "player:notes:write"];
+const SUPPORT = ["admin:overview:read", "admin:lobbies:read", "player:read"];
+
 
 let root;
 let container;
@@ -43,11 +51,12 @@ afterEach(() => {
 });
 
 test("admin route renders the overview for a server-provided staff role and redirects ordinary players", async () => {
-  global.__adminContext = { me: { role: "moderator" }, api: { get: jest.fn().mockResolvedValue({ data: { metrics: {}, charts: {}, recent_activity: [] } }) } };
+  global.__adminContext = { me: { role: "moderator", permissions: MODERATOR }, api: { get: jest.fn().mockResolvedValue({ data: { metrics: {}, charts: {}, recent_activity: [] } }) } };
   await act(async () => { root.render(<Admin />); await Promise.resolve(); await Promise.resolve(); });
   expect(container.querySelector('[data-testid="admin-page"]')).not.toBeNull();
   expect(container.textContent).toContain("Live lobbies");
-  expect(container.querySelector('a[href="/admin/access"]')).toBeNull();
+  expect(container.querySelector('a[href="/admin/administrators"]')).toBeNull();
+  expect(container.querySelector('a[href="/admin/audit-logs"]')).toBeNull();
   expect(container.querySelector('a[href="/admin/system-health"]')).toBeNull();
 
   global.__adminContext = { me: { role: "member" } };
@@ -90,7 +99,7 @@ test("system health shows verified operational diagnostics and supports manual r
 
 test("non-admin staff cannot open the detailed system health page", async () => {
   global.__adminLocation = { pathname: "/admin/system-health" };
-  global.__adminContext = { me: { role: "support" }, api: { get: jest.fn() } };
+  global.__adminContext = { me: { role: "support", permissions: SUPPORT }, api: { get: jest.fn() } };
   await act(async () => root.render(<Admin />));
   expect(container.querySelector('[data-testid="navigate"]').getAttribute("data-to")).toBe("/admin");
   expect(global.__adminContext.api.get).not.toHaveBeenCalled();
@@ -128,7 +137,7 @@ test("player detail shows authoritative history and role-appropriate moderation 
     recent_activity: [], internal_notes: [{ id: "note-1", author_name: "Moderator", content: "Internal follow-up", created_at: "2025-02-02T00:00:00Z", env: "preview" }],
   };
   const api = { get: jest.fn().mockResolvedValue({ data: profile }), post: jest.fn() };
-  global.__adminContext = { me: { user_id: "staff_1", role: "moderator" }, api };
+  global.__adminContext = { me: { user_id: "staff_1", role: "moderator", permissions: MODERATOR }, api };
   await act(async () => {
     root.render(<AdminPlayerDetail playerId="player_1" />);
     await Promise.resolve();
@@ -184,4 +193,79 @@ test("live lobby table includes private room details and an admin spectator link
   expect(container.querySelector('[data-testid="admin-lobby-active-game-id"]').textContent).not.toContain("PRIV42");
   expect(container.querySelector('[data-testid="admin-watch-active-game-id"]').getAttribute("href")).toBe("/admin/spectate/active-game-id");
   expect(container.textContent).toContain("Guest");
+});
+
+const SUPER = [...MODERATOR, "admin:administrators:read", "admin:roles:manage", "admin:audit:read", "admin:system-health:read", "player:ban"];
+const flush = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); };
+
+test("super admin navigation shows security pages and the old access page redirects", async () => {
+  global.__adminContext = { me: { role: "admin", staff_role: "super_admin", permissions: SUPER }, api: { get: jest.fn().mockResolvedValue({ data: { metrics: {}, charts: {}, recent_activity: [] } }) } };
+  await act(async () => { root.render(<Admin />); await flush(); });
+  expect(container.querySelector('a[href="/admin/administrators"]')).not.toBeNull();
+  expect(container.querySelector('a[href="/admin/audit-logs"]')).not.toBeNull();
+  expect(container.querySelector('[data-testid="admin-role"]').textContent).toContain("Super Admin");
+
+  global.__adminLocation = { pathname: "/admin/access" };
+  await act(async () => root.render(<Admin />));
+  expect(container.querySelector('[data-testid="navigate"]').getAttribute("data-to")).toBe("/admin/administrators");
+});
+
+test("an account without overview access is sent home", async () => {
+  global.__adminContext = { me: { role: "admin", permissions: [] } };
+  await act(async () => root.render(<Admin />));
+  expect(container.querySelector('[data-testid="navigate"]').getAttribute("data-to")).toBe("/home");
+});
+
+test("role change asks for a reason, sends one verified request and protects the owner", async () => {
+  const users = [
+    { user_id: "owner", username: "owner", role: "super_admin" },
+    { user_id: "mod_1", username: "mod", display_name: "Mod One", role: "moderator" },
+    { user_id: "p_1", username: "asha", role: "member" },
+  ];
+  const api = { get: jest.fn().mockResolvedValue({ data: { mode: "staff", can_manage: true, owner_user_id: "owner", users,
+    roles: ["platform_admin", "wallet_admin", "moderator", "support", "read_only", "member"], role_labels: { moderator: "Moderator", support: "Support" } } }) };
+  let release;
+  global.__verifiedRequest = jest.fn(() => new Promise((resolve) => { release = resolve; }));
+  global.__adminContext = { me: { user_id: "owner", permissions: SUPER }, api };
+  await act(async () => { root.render(<AdminAdministrators />); await flush(); });
+
+  expect(container.querySelector('[data-testid="admin-role-select-owner"]')).toBeNull();
+  expect(container.querySelector('[data-testid="admin-user-p_1"]')).toBeNull();
+  const select = container.querySelector('[data-testid="admin-role-select-mod_1"]');
+  await act(async () => {
+    select.value = "support";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  const submit = document.querySelector('[data-testid="admin-confirm-submit"]');
+  expect(submit.disabled).toBe(true);
+  const reason = document.querySelector('[data-testid="admin-confirm-reason"]');
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(reason, "Moved to the support rota");
+    reason.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => { submit.click(); submit.click(); });
+  expect(global.__verifiedRequest).toHaveBeenCalledTimes(1);
+  expect(global.__verifiedRequest).toHaveBeenCalledWith({ method: "patch", url: "/users/mod_1/role", data: { role: "support", reason: "Moved to the support rota" } });
+  await act(async () => { release({}); await flush(); });
+  delete global.__verifiedRequest;
+});
+
+test("audit log page lists chained records and reports chain verification", async () => {
+  const api = {
+    get: jest.fn().mockResolvedValue({ data: { next_before: null, entries: [
+      { timestamp: "2026-12-03T10:00:00Z", action: "role_changed", actor_name: "Owner", target_name: "Mod One", success: true, reason: "Rota", previous_value: "moderator", new_value: "support", seq: 7, chained: true, request_id: "abcdef1234567890" },
+      { timestamp: "2026-12-01T10:00:00Z", action: "authorization_denied", actor_name: "System", target_id: "/api/users", success: false, chained: false },
+    ] } }),
+    post: jest.fn().mockResolvedValue({ data: { status: "ok", checked: 7, first_seq: 1, last_seq: 7, window_complete: true, unchained_records: 1, problems: [] } }),
+  };
+  global.__adminContext = { api };
+  await act(async () => { root.render(<AdminAuditLogs />); await flush(); });
+  expect(api.get).toHaveBeenCalledWith("/admin/audit-logs", { params: { limit: 50 } });
+  expect(container.querySelectorAll('[data-testid="admin-audit-row"]').length).toBe(2);
+  expect(container.textContent).toContain("moderator → support");
+  expect(container.textContent).toContain("#7");
+  await act(async () => { container.querySelector('[data-testid="admin-audit-verify"]').click(); await flush(); });
+  expect(api.post).toHaveBeenCalledWith("/admin/audit-logs/verify");
+  expect(container.querySelector('[data-testid="admin-audit-verification"]').textContent).toContain("Intact");
 });

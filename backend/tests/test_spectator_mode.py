@@ -321,7 +321,8 @@ def test_admin_spectator_uses_safe_projection_and_audits_private_view_and_sessio
 
         watcher = Socket()
         await service.join_admin_spectator("admin-user", game["id"], watcher)
-        assert spectator_hub.count(game["id"]) == 1
+        # Administrators have their own places: they are not ordinary spectators.
+        assert spectator_hub.count(game["id"]) == 0 and spectator_hub.admin_count(game["id"]) == 1
         assert watcher.messages[-1]["type"] == "spectator_state"
         assert "hands" not in str(watcher.messages[-1]) and "deck" not in str(watcher.messages[-1])
         assert spectator_hub.is_admin(game["id"], "admin-user")
@@ -382,7 +383,7 @@ def test_rotating_private_invite_revokes_live_watchers_and_reconnect_grants():
         db.rooms.documents[0]["spectator_invite_hash"] = spectator_invite_hash(replacement)
         await service.revoke_invited_spectators(game["id"])
         assert watcher.messages[-1] == {"type": "spectator_access_revoked", "game_id": game["id"]}
-        assert service.spectators.count(game["id"]) == 1
+        assert service.spectators.count(game["id"]) == 0 and service.spectators.admin_count(game["id"]) == 1
         assert service.spectators.is_admin(game["id"], "admin-user")
         assert db.spectator_sessions.documents == []
         with pytest.raises(SpectatorAccessError):

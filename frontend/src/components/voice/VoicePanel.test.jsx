@@ -319,4 +319,79 @@ describe("VoicePanel user controls", () => {
       expect(byId("voice-participant-count").textContent).toBe("2");
     });
   });
+
+  describe("administrator voice (v1.2.0)", () => {
+    const makeStream = () => {
+      const track = { enabled: true, stop: jest.fn(), kind: "audio", readyState: "live" };
+      return { track, stream: { getAudioTracks: () => [track], getTracks: () => [track] } };
+    };
+    const renderAdmin = (props) => act(() => root.render(<VoicePanel gameId="game-1" startMuted {...props} />));
+    const joined = () => act(() => global.__voiceEventHandler({ type: "voice_joined", session_id: "s-admin",
+      self_peer_id: "peer-a", participants: [{ peer_id: "peer-b", display_name: "Player Two" }], ice_servers: [] }));
+
+    test("asks for access first, joins listening only and never captures the microphone at the join", async () => {
+      const beforeJoin = jest.fn().mockResolvedValue(true);
+      renderAdmin({ beforeJoin });
+      await click(byId("voice-panel-toggle"));
+      expect(byId("voice-join").textContent).toBe("Join voice (muted)");
+      await click(byId("voice-join"));
+      expect(beforeJoin).toHaveBeenCalledTimes(1);
+      expect(getUserMedia).not.toHaveBeenCalled();
+      joined();
+      expect(send).toHaveBeenCalledWith({ type: "voice_mute_changed", session_id: "s-admin", muted: true });
+      expect(byId("voice-microphone-toggle").getAttribute("aria-label")).toBe("Enable microphone");
+      expect(getUserMedia).not.toHaveBeenCalled();
+    });
+
+    test("no join when access is refused", async () => {
+      renderAdmin({ beforeJoin: jest.fn().mockResolvedValue(false) });
+      await click(byId("voice-panel-toggle"));
+      await click(byId("voice-join"));
+      expect(send.mock.calls.filter(([m]) => m.type === "voice_join")).toHaveLength(0);
+    });
+
+    test("showing cards stops the microphone; hiding them does not turn it back on", async () => {
+      const { track, stream } = makeStream();
+      getUserMedia.mockResolvedValue(stream);
+      renderAdmin({ beforeJoin: jest.fn().mockResolvedValue(true), micLockedNote: "Locked while cards are shown" });
+      await click(byId("voice-panel-toggle"));
+      await click(byId("voice-join"));
+      joined();
+      await click(byId("voice-microphone-toggle"));  // the administrator turns the microphone on
+      expect(getUserMedia).toHaveBeenCalledTimes(1);
+      const pc = MockPeerConnection.instances[0];
+      pc.transceiver.sender.replaceTrack.mockClear();
+
+      renderAdmin({ beforeJoin: jest.fn(), micLocked: true, micLockedNote: "Locked while cards are shown" });
+      await act(async () => { await Promise.resolve(); });
+      expect(track.stop).toHaveBeenCalled();
+      expect(pc.transceiver.sender.replaceTrack).toHaveBeenCalledWith(null);  // nothing is sent any more
+      expect(send).toHaveBeenLastCalledWith({ type: "voice_speaking_changed", session_id: "s-admin", speaking: false });
+      expect(send).toHaveBeenCalledWith({ type: "voice_mute_changed", session_id: "s-admin", muted: true });
+      expect(byId("voice-microphone-toggle").disabled).toBe(true);
+      expect(byId("voice-mic-locked").textContent).toContain("Locked while cards are shown");
+      await click(byId("voice-microphone-toggle"));
+      expect(getUserMedia).toHaveBeenCalledTimes(1);
+
+      renderAdmin({ beforeJoin: jest.fn(), micLocked: false });
+      expect(byId("voice-microphone-toggle").disabled).toBe(false);
+      expect(byId("voice-microphone-toggle").getAttribute("aria-label")).toBe("Enable microphone");
+      expect(getUserMedia).toHaveBeenCalledTimes(1);  // not turned back on by itself
+    });
+
+    test("leaving gives the access back, and administrators are labelled for everyone", async () => {
+      const afterLeave = jest.fn();
+      renderAdmin({ beforeJoin: jest.fn().mockResolvedValue(true), afterLeave });
+      await click(byId("voice-panel-toggle"));
+      await click(byId("voice-join"));
+      joined();
+      act(() => global.__voiceEventHandler({ type: "voice_presence", session_id: "s-admin", participants: [
+        { peer_id: "peer-a", display_name: "Ops", role: "spectator", administrator: true },
+        { peer_id: "peer-b", display_name: "Player Two", role: "player" }] }));
+      expect(byId("voice-participant-peer-a").textContent).toContain("Administrator");
+      expect(byId("voice-participant-peer-b").textContent).toContain("Player");
+      await click(byId("voice-leave"));
+      expect(afterLeave).toHaveBeenCalledTimes(1);
+    });
+  });
 });

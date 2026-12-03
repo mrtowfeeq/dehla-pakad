@@ -21,7 +21,7 @@ jest.mock("sonner", () => ({ toast: { error: jest.fn(), success: jest.fn() } }))
 jest.mock("@/components/ui/dropdown-menu", () => ({ DropdownMenu: () => null, DropdownMenuContent: () => null, DropdownMenuItem: () => null, DropdownMenuSeparator: () => null, DropdownMenuTrigger: () => null }));
 jest.mock("@/components/ui/alert-dialog", () => ({ AlertDialog: () => null, AlertDialogAction: () => null, AlertDialogCancel: () => null, AlertDialogContent: () => null, AlertDialogDescription: () => null, AlertDialogFooter: () => null, AlertDialogHeader: () => null, AlertDialogTitle: () => null }));
 jest.mock("@/components/ui/sheet", () => ({ Sheet: () => null, SheetContent: () => null, SheetHeader: () => null, SheetTitle: () => null }));
-jest.mock("@/context/AppContext", () => ({ useApp: () => global.__app, useSocketEvent: () => {} }));
+jest.mock("@/context/AppContext", () => ({ useApp: () => global.__app, useSocketEvent: (handler) => { global.__socket = handler; } }));
 jest.mock("@/components/voice/VoicePanel", () => ({ VoicePanel: () => null }));
 jest.mock("@/components/Chat", () => ({ ChatPanel: () => null, ReactionBar: () => null }));
 jest.mock("@/components/SoundSettings", () => ({ SoundSettings: () => null }));
@@ -166,4 +166,111 @@ test("the trick shows your just-played card at once", () => {
   const st = state({ phase: "playing", trick: [[5, "AH"]] });
   expect(biddingTrick(st, "QH", null).cards).toEqual([[5, "AH"], [0, "QH"]]);
   expect(biddingTrick({ ...st, trick: [] }, null, { cards: [[1, "2S"]], winner: 1 }).winner).toBe(1);
+});
+
+test("a paused match keeps the cards visible, shows the reason and offers no move until it resumes", async () => {
+  const paused = { source: "administrator", sources: ["admin"], reason: "Checking a reported problem", resuming: false, remaining_seconds: 21 };
+  await load(state(), { paused });
+  expect($("paused-overlay")).not.toBeNull();
+  expect($("paused-reason").textContent).toBe("Checking a reported problem");
+  expect($("fan-hand").querySelectorAll("button")).toHaveLength(8);  // the hand stays on the table
+  expect($("bid-panel")).toBeNull();  // it would be your bid, but nothing can be decided while paused
+  act(() => root.unmount());
+  root = createRoot(container);
+  await load(state({ phase: "playing", bidder: 3, contract: 6, turn: 0, trick: [[5, "AH"]], legal: hand, can_call_trump: true, can_bid: [] }),
+    { paused: { ...paused, resuming: true, resume_at: new Date(Date.now() + 3000).toISOString() } });
+  expect($("paused-countdown")).not.toBeNull();
+  expect($("fan-hand").dataset.myTurn).toBe("false");
+  expect($("call-trump-btn")).toBeNull();  // the server allows it, but not while the match is paused
+  expect(global.__app.send.mock.calls.filter(([m]) => m.type === "game_action")).toEqual([]);
+});
+
+test("a pause between rounds is shown above the round result", async () => {
+  const result = { type: "normal", winner_team: 0, points: 1, bidder: 0, contract: 6, tricks_won: [6, 2] };
+  await load(state({ phase: "round_over", result, rounds: [result] }), { next_round_at: null,
+    paused: { source: "maintenance", sources: ["maintenance"], reason: "Server upgrade in progress", resuming: false } });
+  expect($("paused-overlay")).not.toBeNull();
+  expect($("paused-source").textContent).toBe("Paused for maintenance");
+});
+
+
+// ---------- the game connection drops (restart recovery, step 4a) ----------
+
+const setConnected = async (connected) => {
+  global.__app = { ...global.__app, connected };  // the same api object: no new REST load
+  await act(async () => { root.render(<BiddingTable />); });
+};
+const serverSends = async (message) => { await act(async () => { global.__socket(message); }); };
+const playing = () => state({ phase: "playing", bidder: 3, contract: 6, turn: 0, trick: [[5, "AH"]], legal: hand, can_call_trump: true, can_bid: [] });
+
+test("a dropped connection hides the old countdown, says it is reconnecting and allows no move", async () => {
+  await load(playing());
+  expect($("turn-timer")).not.toBeNull();
+  expect($("fan-hand").dataset.myTurn).toBe("true");
+  await setConnected(false);
+  expect($("reconnecting-notice").textContent).toContain("Reconnecting to server…");
+  expect($("turn-timer")).toBeNull();  // no countdown from the deadline received before the drop
+  expect($("fan-hand").dataset.myTurn).toBe("false");
+  expect($("call-trump-btn")).toBeNull();
+  await act(async () => { $("hand-AS").click(); });
+  expect(global.__app.send.mock.calls.filter(([m]) => m.type === "game_action")).toEqual([]);
+});
+
+test("after reconnecting the timer comes back only with the server's new state, with its deadline", async () => {
+  await load(playing());
+  await setConnected(false);
+  await setConnected(true);
+  // Connected again, but the match state has not arrived yet: still no timer and no move.
+  expect($("reconnecting-notice")).not.toBeNull();
+  expect($("turn-timer")).toBeNull();
+  expect($("fan-hand").dataset.myTurn).toBe("false");
+  const restored = new Date(Date.now() + 11_000).toISOString();
+  await serverSends({ ...snapshot(playing()), turn_deadline: restored, server_time: new Date().toISOString() });
+  expect($("reconnecting-notice")).toBeNull();
+  expect($("turn-timer")).not.toBeNull();
+  expect($("fan-hand").dataset.myTurn).toBe("true");
+  await act(async () => { $("hand-AS").click(); });
+  expect(global.__app.send).toHaveBeenCalledWith({ type: "game_action", game_id: "G1", action: "play", card: "AS" });
+});
+
+test("a state for another match does not end the reconnecting notice", async () => {
+  await load(playing());
+  await setConnected(false);
+  await setConnected(true);
+  await serverSends({ ...snapshot(playing()), game_id: "OTHER" });
+  expect($("reconnecting-notice")).not.toBeNull();
+});
+
+test("the bidding panel is withheld while reconnecting", async () => {
+  await load(state());
+  expect($("bid-panel")).not.toBeNull();
+  await setConnected(false);
+  expect($("bid-panel")).toBeNull();
+  await setConnected(true);
+  await serverSends(snapshot(state()));
+  expect($("bid-panel")).not.toBeNull();
+});
+
+test("a pause notice and its resume countdown stay shown while reconnecting", async () => {
+  const paused = { source: "administrator", sources: ["admin"], reason: "Checking a reported problem", resuming: true,
+    resume_at: new Date(Date.now() + 3000).toISOString() };
+  await load(playing(), { paused });
+  await setConnected(false);
+  expect($("paused-overlay")).not.toBeNull();
+  expect($("paused-countdown")).not.toBeNull();
+  expect($("reconnecting-notice")).not.toBeNull();
+});
+
+test("the next-round countdown is not run from old data while reconnecting", async () => {
+  const result = { type: "normal", winner_team: 0, points: 1, bidder: 0, contract: 6, tricks_won: [6, 2] };
+  await load(state({ phase: "round_over", result, rounds: [result] }), { next_round_at: new Date(Date.now() + 8000).toISOString() });
+  expect($("next-round-countdown")).not.toBeNull();
+  await setConnected(false);
+  expect($("next-round-countdown")).toBeNull();
+});
+
+test("the first load before any connection shows no reconnecting notice", async () => {
+  global.__app = { api: { get: jest.fn().mockResolvedValue({ data: snapshot(playing()) }), post: jest.fn() }, send: jest.fn().mockReturnValue(false), connected: false, me: { user_id: "u0" } };
+  await act(async () => { root.render(<BiddingTable />); });
+  expect($("reconnecting-notice")).toBeNull();
 });

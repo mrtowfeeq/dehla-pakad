@@ -12,6 +12,8 @@ import {
 const Ctx = createContext(null);
 export const useApp = () => useContext(Ctx);
 
+export const RECONNECT_MAX_DELAY_MS = 2000;
+
 export function AppProvider({ children }) {
   const { isSignedIn, getToken, signOut } = useAuth();
   const api = useApi();
@@ -90,6 +92,10 @@ export function AppProvider({ children }) {
       }
     };
 
+    // After a backend restart the match waits for its player; reconnect quickly (0.5 s, 1 s, then every 2 s).
+    // Never overlapping: one timer at a time, and no attempt while a sign-in token is being fetched.
+    const reconnectDelay = (attempt) => Math.min(500 * 2 ** attempt, RECONNECT_MAX_DELAY_MS);
+
     const scheduleReconnect = (delay) => {
       if (stop || timer !== null) return;
       timer = setTimeout(() => {
@@ -122,7 +128,7 @@ export function AppProvider({ children }) {
       try {
         ws = new WebSocket(WS_URL);
       } catch {
-        scheduleReconnect(Math.min(800 * 2 ** retry++, 8000));
+        scheduleReconnect(reconnectDelay(retry++));
         return;
       }
       wsRef.current = ws;
@@ -180,7 +186,7 @@ export function AppProvider({ children }) {
           notifySessionReplaced();
           return;
         }
-        scheduleReconnect(Math.min(800 * 2 ** retry++, 8000));
+        scheduleReconnect(reconnectDelay(retry++));
       };
     };
 

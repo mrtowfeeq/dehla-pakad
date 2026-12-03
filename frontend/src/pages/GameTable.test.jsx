@@ -1,6 +1,6 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
-import { tableTrick, turnState, useLastTrickFlash } from "./GameTable";
+import { PhaseLayer, tableTrick, turnState, useLastTrickFlash } from "./GameTable";
 
 // GameTable pulls in the router, app context, sockets and Clerk; only its small helpers are tested here.
 jest.mock("react-router-dom", () => ({ useNavigate: () => () => {}, useParams: () => ({}) }));
@@ -13,8 +13,8 @@ jest.mock("@/components/voice/VoicePanel", () => ({ VoicePanel: () => null }));
 jest.mock("@/components/Chat", () => ({ ChatPanel: () => null, ReactionBar: () => null }));
 jest.mock("@/components/game/TableLayout", () => ({ Hud: () => null, SeatPanel: () => null, TrickSlots: () => null, FanHand: () => null }));
 jest.mock("@/components/game/Effects", () => ({ DealLayer: () => null, TenFlights: () => null, TrickWinBurst: () => null, Announcement: () => null }));
-jest.mock("@/components/game/Overlays", () => ({ Banner: () => null, TrumpSelector: () => null, KothPrompt: () => null, GrandSlamPrompt: () => null, MatchOver: () => null }));
-jest.mock("@/components/game/RoundResultScreen", () => ({ RoundResultScreen: () => null }));
+jest.mock("@/components/game/Overlays", () => ({ Banner: () => null, TrumpSelector: () => <div data-testid="trump-selector" />, KothPrompt: () => <div data-testid="koth-prompt" />, GrandSlamPrompt: () => <div data-testid="gs-prompt" />, MatchOver: () => null }));
+jest.mock("@/components/game/RoundResultScreen", () => ({ RoundResultScreen: () => <div data-testid="round-result" /> }));
 jest.mock("@/components/PlayingCard", () => ({ PlayingCard: () => null }));
 jest.mock("@/components/SoundSettings", () => ({ SoundSettings: () => null }));
 jest.mock("@/hooks/useTableEffects", () => ({ useTableEffects: () => ({}) }));
@@ -99,5 +99,49 @@ describe("useLastTrickFlash", () => {
     seen.forEach((f) => expect(f).toEqual(lastTrick));
     await act(async () => { jest.advanceTimersByTime(1500); });
     expect(seen[seen.length - 1]).toBeNull();
+  });
+});
+
+
+describe("PhaseLayer while paused (Phase 2B)", () => {
+  let root;
+  let container;
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+  const g = { players: [], next_round_at: null };
+  const render = (st, paused, center = false) => act(() => {
+    root.render(<PhaseLayer g={g} st={st} act={() => {}} nameOf={() => ""} dealing={false} center={center} paused={paused} />);
+  });
+  const $ = (id) => container.querySelector(`[data-testid="${id}"]`);
+
+  test("between rounds the pause notice is drawn above the round result, also during the resume countdown", () => {
+    render(st({ phase: "round_over" }), { source: "administrator", sources: ["admin"], reason: "Checking a report" });
+    expect($("round-result")).not.toBeNull();
+    expect($("paused-overlay").className).toContain("z-[60]");
+    expect($("round-result").compareDocumentPosition($("paused-overlay")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    render(st({ phase: "round_over" }), { sources: [], resuming: true, resume_at: new Date(Date.now() + 3000).toISOString() });
+    expect($("paused-countdown")).not.toBeNull();
+    render(st({ phase: "round_over" }), null);
+    expect($("paused-overlay")).toBeNull();
+  });
+
+  test("the trump, Koth and Grand Slam prompts give way to the pause notice", () => {
+    render(st({ phase: "trump_select", trump_selector: 0 }), { sources: ["admin"] }, true);
+    expect($("trump-selector")).toBeNull();
+    render(st({ phase: "trump_select", trump_selector: 0 }), null, true);
+    expect($("trump-selector")).not.toBeNull();
+    render(st({ phase: "koth_decision", koth_decision: 0 }), { sources: ["maintenance"] });
+    expect($("koth-prompt")).toBeNull();
+    render(st({ phase: "gs_decision", gs_eligible: 0 }), { sources: ["admin"] });
+    expect($("gs-prompt")).toBeNull();
+    render(st({ phase: "gs_decision", gs_eligible: 0 }), null);
+    expect($("gs-prompt")).not.toBeNull();
   });
 });

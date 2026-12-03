@@ -2,7 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { Loader2, Swords, Users, Shuffle, Trophy, Timer, UserPlus, LayoutGrid, CheckCircle2, X, Lock } from "lucide-react";
-import { useApp } from "@/context/AppContext";
+import { useApp, useSocketEvent } from "@/context/AppContext";
+import { usePlatform } from "@/context/PlatformContext";
+import { BlockedHint } from "@/components/MaintenanceBanner";
+import { blockMessage } from "@/lib/platform";
 import { errMsg } from "@/lib/api";
 import { CoinIcon, formatCoins } from "@/components/coins/Coins";
 import { BIDDING, DEHLA_PAKAD, GAME_META } from "@/lib/games";
@@ -133,6 +136,7 @@ function QueueTable({ queued, found }) {
 
 export default function Matchmaking() {
   const { api } = useApp();
+  const blocked = blockMessage(usePlatform().status);
   const navigate = useNavigate();
   const [status, setStatus] = useState({ queued: false, waiting: 0 });
   const [searchingSince, setSearchingSince] = useState(null);
@@ -187,6 +191,13 @@ export default function Matchmaking() {
       apply(res.data);
     } catch (e) { toast.error(errMsg(e)); }
   };
+  // Maintenance began while queued: the server emptied the queue and says why.
+  useSocketEvent((m) => {
+    if (m.type === "matchmaking_closed") {
+      apply({ queued: false, waiting: 0 });
+      toast(m.message || "Matchmaking is paused.", { id: "matchmaking-closed" });
+    }
+  });
   const stake = status.stake || tiers.find((t) => t.id === selected) || null;
   const queuedStake = status.queued ? status.stake : null;
   const leave = async () => {
@@ -253,9 +264,10 @@ export default function Matchmaking() {
             </div>
           ) : (
             <div className="mt-12">
-              <button className="btn-gold px-10 py-3.5 text-base shadow-[0_12px_30px_-10px_rgba(251,191,36,.6)]" onClick={join} data-testid="join-queue-btn">
+              <button className="btn-gold px-10 py-3.5 text-base shadow-[0_12px_30px_-10px_rgba(251,191,36,.6)]" onClick={join} disabled={!!blocked} data-testid="join-queue-btn">
                 <Swords size={18} aria-hidden="true" /> {selected !== "free" && stake ? `Join for ${formatCoins(stake.entry)} coins` : "Join queue"}
               </button>
+              <BlockedHint message={blocked} />
               <p className="mt-3 text-xs text-white/50" data-testid="queue-waiting-now">
                 {othersWaiting ? `${othersWaiting} player${othersWaiting === 1 ? "" : "s"} waiting right now` : "Be the first at the table"}
               </p>

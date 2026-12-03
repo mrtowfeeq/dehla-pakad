@@ -18,3 +18,34 @@ BACKEND = str(Path(__file__).resolve().parents[1])
 if BACKEND not in sys.path:
     sys.path.insert(0, BACKEND)
 sys.modules["backend"] = None
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _maintenance_state_loaded():
+    """Tests that drive server.py without its startup see maintenance as read and operational (as after a
+    normal startup). Tests of the fail-closed behaviour set MAINTENANCE themselves."""
+    server = sys.modules.get("server")
+    state = getattr(server, "MAINTENANCE", None)
+    if state is None:
+        yield
+        return
+    saved = dict(state)
+    state.update(loaded=True, doc=server.maintenance.blank(), closing=False, announced=(0, "operational"),
+                 read_failures=0)
+    # Most of these tests use small database fakes without an admin_state collection: the check after a
+    # room claim uses the copy in memory there. tests/test_maintenance.py tests the real read.
+    real_check = server.maintenance_refusal_after_claim
+
+    async def in_memory_check():
+        return server.maintenance_block_message()
+
+    server.maintenance_refusal_after_claim = in_memory_check
+    server.maintenance_refusal_after_claim.real = real_check
+    try:
+        yield
+    finally:
+        server.maintenance_refusal_after_claim = real_check
+        state.clear()
+        state.update(saved)

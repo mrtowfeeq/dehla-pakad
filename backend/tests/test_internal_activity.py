@@ -37,8 +37,12 @@ def test_activity_counts_queues_games_and_players_and_refuses_everyone_else(monk
     monkeypatch.setattr(server.games, "games", {"g1": {"status": "active"}, "g2": {"status": "finished"}})
     monkeypatch.setattr(server.hub, "sockets", {"u1": {object()}, "u2": set(), "u3": {object(), object()}})
     body = asyncio.run(server.internal_activity(request("127.0.0.1")))
-    assert body == {"queued_players": 3, "active_games": 1, "connected_players": 2, "draining": False,
-                    "drain_id": None}
+    # The v1.1.0 fields deploy.sh reads keep their names and meaning; v1.2.0 only adds fields.
+    assert {k: body[k] for k in ("queued_players", "active_games", "connected_players", "draining", "drain_id")} == {
+        "queued_players": 3, "active_games": 1, "connected_players": 2, "draining": False, "drain_id": None}
+    assert set(body) - {"queued_players", "active_games", "connected_players", "draining", "drain_id"} == {
+        "maintenance_state", "matchmaking_open", "starting_rooms", "pending_settlements"}
+    assert body["maintenance_state"] == "operational" and body["matchmaking_open"] is True
     with pytest.raises(HTTPException) as err:
         asyncio.run(server.internal_activity(request("127.0.0.1", {"X-Forwarded-For": "198.51.100.7"})))
     assert err.value.status_code == 404

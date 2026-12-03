@@ -13,16 +13,104 @@ DEFAULT_ROLE = "member"
 ROLE_RANK = {role: len(ROLES) - index for index, role in enumerate(ROLES)}
 ROLE_PERMISSIONS = {
     "admin": frozenset({
-        "admin:overview:read", "admin:lobbies:read", "admin:spectate",
+        "admin:overview:read", "admin:lobbies:read", "admin:spectate", "admin:voice",
         "admin:players:read", "admin:roles:manage", "admin:audit:read",
         "admin:system-health:read",
         "player:read", "player:moderate", "player:ban", "player:notes:write",
     }),
-    "moderator": frozenset({"admin:overview:read", "admin:lobbies:read", "admin:spectate",
+    # admin:voice keeps v1.1.0 behaviour (admin spectators could join voice); private cards are never legacy.
+    "moderator": frozenset({"admin:overview:read", "admin:lobbies:read", "admin:spectate", "admin:voice",
                              "player:read", "player:moderate", "player:notes:write"}),
     "support": frozenset({"admin:overview:read", "admin:lobbies:read", "player:read"}),
     "member": frozenset(),
 }
+
+
+# ---- v1.2.0 staff roles ----
+# Staff roles replace the legacy roles once the owner (SUPER_ADMIN_USER_ID) is confirmed and the
+# one-time migration has run. Every staff role is written together with a legacy `role` value
+# (LEGACY_ROLE_FOR_STAFF), so v1.1.0 keeps working after a rollback: it reads `role` only.
+STAFF_ROLES = ("super_admin", "platform_admin", "wallet_admin", "moderator", "support", "read_only")
+# Super Admin is never assigned through the API: it follows the configured owner identity.
+ASSIGNABLE_STAFF_ROLES = ("platform_admin", "wallet_admin", "moderator", "support", "read_only", "member")
+LEGACY_ROLE_FOR_STAFF = {
+    "super_admin": "admin", "platform_admin": "admin", "moderator": "moderator", "support": "support",
+    # No v1.1.0 role is narrow enough: these accounts have no staff access after a rollback.
+    "wallet_admin": "member", "read_only": "member", "member": "member",
+}
+STAFF_FOR_LEGACY = {"admin": "platform_admin", "moderator": "moderator", "support": "support", "member": "member"}
+STAFF_ROLE_LABELS = {
+    "super_admin": "Super Admin", "platform_admin": "Platform Admin", "wallet_admin": "Wallet Admin",
+    "moderator": "Moderator", "support": "Support", "read_only": "Read-only", "member": "Player",
+}
+# Permissions marked "later" are declared now so the matrix is reviewed once; no endpoint grants
+# them until their phase ships.
+ALL_STAFF_PERMISSIONS = frozenset({
+    "admin:overview:read", "admin:lobbies:read", "admin:spectate", "admin:players:read",
+    "admin:administrators:read", "admin:roles:manage", "admin:audit:read", "admin:system-health:read",
+    "player:read", "player:moderate", "player:ban", "player:notes:write",
+    # later phases
+    "admin:maintenance:manage", "admin:matches:cancel", "admin:matches:pause", "admin:voice", "admin:cards:view",
+    "player:pii:read", "player:sessions:manage",
+    "wallet:read", "wallet:adjust", "settlements:read", "settlements:retry",
+})
+STAFF_ROLE_PERMISSIONS = {
+    "super_admin": ALL_STAFF_PERMISSIONS,
+    "platform_admin": ALL_STAFF_PERMISSIONS - {"admin:roles:manage", "wallet:adjust"},
+    "wallet_admin": frozenset({"admin:overview:read", "admin:lobbies:read", "player:read",
+                               "wallet:read", "wallet:adjust", "settlements:read", "settlements:retry"}),
+    "moderator": frozenset({"admin:overview:read", "admin:lobbies:read", "admin:spectate", "admin:voice",
+                            "player:read", "player:moderate", "player:notes:write"}),
+    "support": frozenset({"admin:overview:read", "admin:lobbies:read", "player:read",
+                          "player:pii:read", "player:sessions:manage", "wallet:read"}),
+    "read_only": frozenset({"admin:overview:read", "admin:lobbies:read", "settlements:read",
+                            "admin:system-health:read"}),
+    "member": frozenset(),
+}
+# Legacy mode (before the migration) keeps the v1.1.0 permissions, plus the read-only
+# Administrators and Audit Logs pages for the legacy admin role.
+LEGACY_EXTRA_PERMISSIONS = {"admin": frozenset({"admin:administrators:read"})}
+
+
+def resolve_staff_role(user, *, migrated, owner_user_id):
+    """The staff role a stored user document grants, or None in legacy mode.
+
+    A staff role counts only while its legacy `role` still matches; otherwise the record was changed
+    by an older release (rollback) and the legacy role wins. Super Admin also requires the owner identity.
+    """
+    if not migrated:
+        return None
+    user = user or {}
+    legacy = effective_admin_role(user.get("role"))
+    staff = user.get("staff_role")
+    if staff in STAFF_ROLE_PERMISSIONS and LEGACY_ROLE_FOR_STAFF[staff] == legacy:
+        if staff != "super_admin" or (owner_user_id and user.get("user_id") == owner_user_id):
+            return staff
+        return "platform_admin"
+    return STAFF_FOR_LEGACY[legacy]
+
+
+def staff_permissions(user, *, migrated, owner_user_id):
+    staff = resolve_staff_role(user, migrated=migrated, owner_user_id=owner_user_id)
+    if staff is not None:
+        return STAFF_ROLE_PERMISSIONS[staff]
+    legacy = effective_admin_role((user or {}).get("role"))
+    return ROLE_PERMISSIONS[legacy] | LEGACY_EXTRA_PERMISSIONS.get(legacy, frozenset())
+
+
+def staff_role_change_denial(actor_id, target_id, actor_permissions, current_staff, new_staff):
+    """Denial reason for a role change after the migration, or None when permitted."""
+    if "admin:roles:manage" not in actor_permissions:
+        return "Not allowed"
+    if target_id == actor_id:
+        return "Administrators cannot change their own role"
+    if new_staff == "super_admin":
+        return "Super Admin follows the configured owner account and cannot be assigned here"
+    if new_staff not in ASSIGNABLE_STAFF_ROLES:
+        return "Invalid role"
+    if current_staff == "super_admin":
+        return "The Super Admin role cannot be changed here"
+    return None
 
 
 def effective_admin_role(role):

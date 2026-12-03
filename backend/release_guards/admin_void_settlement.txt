@@ -1,0 +1,12 @@
+Release guard: this release settles administrative match cancellations ("admin_void": every person's
+entry back once proven, no fee, no forfeit) and shows their informational "Cancelled by Administrator"
+history rows.
+
+Do not delete or rename this file. Before ADMIN_CANCEL_ENABLED=true is set in production, the backend
+service gets
+
+    AssertPathExists=/opt/dehla-pakad/current/backend/release_guards/admin_void_settlement.txt
+
+next to the settlement and Bidding guards (deploy/systemd/admin-void-guard.conf), so that systemd refuses
+to start any release without it. The backend also refuses administrative cancellation in a release
+without this file. See deploy/README.md, section 10, and docs/admin-maintenance.md.

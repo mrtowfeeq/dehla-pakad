@@ -397,10 +397,12 @@ class Collection:
 UNIQUE = {
     "users": ("env", "user_id"), "games": ("env", "id"), "matches": ("env", "game_id"), "rooms": ("env", "code"),
     "coin_ledger": ("env", "user_id", "key"), "medal_awards": ("env", "user_id", "key"),
-    "progression_events": ("env", "user_id", "id"),
+    "progression_events": ("env", "user_id", "id"), "cancelled_matches": ("env", "game_id"),
+    "admin_state": ("_id",), "match_pause_requests": ("env", "id"),
 }
 NAMES = ("users", "games", "matches", "rooms", "game_events", "coin_ledger", "medal_awards", "progression_events",
-         "spectator_sessions", "invitations", "chat_messages", "admin_audit_logs")
+         "spectator_sessions", "invitations", "chat_messages", "admin_audit_logs", "cancelled_matches", "admin_state",
+         "match_pause_requests")
 
 
 class Database:

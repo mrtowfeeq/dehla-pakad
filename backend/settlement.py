@@ -50,7 +50,7 @@ RETRY_SECONDS = (5, 15, 60, 300, 900)
 RECOVERY_INTERVAL = 30
 RECEIPT_DAYS = 7
 CAS_ATTEMPTS = 20
-STEPS = ("coins", "round_stats", "medals", "history", "profiles", "room")
+STEPS = ("coins", "round_stats", "medals", "history", "profiles", "cancellation", "room")
 
 
 class EarlierMatchPending(Exception):
@@ -119,8 +119,10 @@ def coin_summary(game_type, terms, players, outcome):
 def build_settlement(game, outcome, now, *, exited_by=None, hold_coins=False):
     """The immutable plan stored together with the final state.
 
-    outcome: "winner" or "draw_refund" (finished), "exit_refund" (a player exited) or "start_refund" (the
-    match never started). hold_coins: coins need a person's decision (older matches without proof).
+    outcome: "winner" or "draw_refund" (finished), "exit_refund" (a player exited), "start_refund" (the
+    match never started) or "admin_void" (an administrator cancelled it: every person's entry back, no fee,
+    no forfeit, and an informational "Cancelled by Administrator" history row that counts for nothing).
+    hold_coins: coins need a person's decision (older matches without proof).
 
     A forfeited Bidding match (outcome "winner" with ``state.forfeited_by``) is paid per player: the exiting
     player nothing, their teammates their entry, each winner their entry plus an equal share of the exiting
@@ -157,6 +159,8 @@ def build_settlement(game, outcome, now, *, exited_by=None, hold_coins=False):
         "outcome": outcome, "winner_team": winner_team, "forfeit": shared,
         "stake": terms, "coins": coin_summary(game_type, terms, players, outcome),
         "players": players, "history": finished,
+        # Informational only (cancelled_matches): never the competitive history, totals or rankings.
+        "cancellation_history": outcome == "admin_void",
         # Totals, XP, streaks and achievements: only matches without bots whose seats are all taken by people.
         "profiles": finished and competitive(game),
         # A Bidding match with a bot: shown in history as a practice match.
@@ -198,6 +202,27 @@ def history_row(game, env):
             row["coins"] = {**plan["coins"], "players": {
                 p["user_id"]: p["coin_amount"] if p["coin_action"] else 0 for p in plan["players"] if p["is_human"]}}
     return row
+
+
+def cancellation_row(game, env):
+    """The informational history row of an administratively cancelled match (cancelled_matches). It is
+    never read by statistics, rankings, streaks or achievements."""
+    s, plan = game.get("state") or {}, game["settlement"]
+    stake = game.get("stake") or None
+    return {
+        "env": env or game.get("env"), "game_id": game["id"], "game_type": game_type_of(game),
+        "kind": "admin_cancelled", "room_code": game.get("room_code"),
+        "is_public": game.get("is_public", False), "has_bots": game.get("has_bots", False),
+        "players": game.get("players") or [],
+        "player_ids": [p["user_id"] for p in game.get("players") or [] if not p.get("is_bot")],
+        "cancelled_at": game.get("cancelled_at"), "reason": game.get("cancel_reason"),
+        "started_at": game.get("created_at"), "scores": s.get("scores"), "target": s.get("target"),
+        "rounds_completed": len(s.get("rounds") or []),
+        "stake": {key: stake.get(key) for key in ("tier", "name", "entry")} if stake else None,
+        "refunds": {p["user_id"]: p["coin_amount"] for p in plan["players"] if p["coin_action"] == "refund"},
+        "medals": match_medal_summary(game),
+        "plan_id": plan["plan_id"],
+    }
 
 
 class Settlements:
@@ -438,6 +463,22 @@ class Settlements:
         if saved.get("medals") != row["medals"]:  # stored before every medal change was known
             await matches.update_one(query, {"$set": {"medals": row["medals"]}})
 
+    async def _cancellation(self, game):
+        """Store the informational history row once (upsert on the unique (env, game_id) index)."""
+        if not game["settlement"].get("cancellation_history"):
+            return
+        rows, query = self._collection("cancelled_matches"), self._scope({"game_id": game["id"]})
+        row = cancellation_row(game, self.games.env)
+        try:
+            await rows.update_one(query, {"$setOnInsert": row}, upsert=True)
+        except DuplicateKeyError:
+            pass  # another attempt stored it first: checked below
+        saved = await rows.find_one(query, {"_id": 0, "plan_id": 1})
+        if saved is None:
+            raise RuntimeError("cancellation history not stored")
+        if saved.get("plan_id") != row["plan_id"]:
+            raise NeedsReview("cancellation_history_mismatch")
+
     async def _profiles(self, game):
         plan = game["settlement"]
         if not plan["profiles"]:
@@ -584,6 +625,9 @@ class Settlements:
                 self._scope({"game_id": gid}), {"_id": 0, "winner_team": 1, "profile_pending": 1})
             if row is None or row.get("winner_team") != game["state"]["winner_team"] or row.get("profile_pending"):
                 missing.append("history")
+        if plan.get("cancellation_history") and await self._collection("cancelled_matches").find_one(
+                self._scope({"game_id": gid}), {"_id": 0, "game_id": 1}) is None:
+            missing.append("cancellation")
         room = await self._collection("rooms").find_one(
             self._scope({"code": game["room_code"]}), {"_id": 0, "game_id": 1, "status": 1})
         if game["status"] != "void" and room and room.get("game_id") == gid and room.get("status") in ("playing", "starting"):

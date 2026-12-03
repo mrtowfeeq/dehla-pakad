@@ -327,3 +327,32 @@ test("closes the socket and removes reconnect listeners when the provider unmoun
   expect(getToken).toHaveBeenCalledTimes(tokenCalls);
   expect(MockWebSocket.instances).toHaveLength(1);
 });
+
+test("after a backend restart it reconnects quickly: 0.5 s, 1 s, then every 2 s, one attempt at a time", async () => {
+  jest.useFakeTimers();
+  await waitForSocket();
+  const flush = async () => { await act(async () => { await Promise.resolve(); await Promise.resolve(); }); };
+  const waitsBeforeNextSocket = async () => {
+    const count = MockWebSocket.instances.length;
+    const tokens = getToken.mock.calls.length;
+    act(() => MockWebSocket.instances[count - 1].serverClose());  // the backend is down: refused
+    let waited = 0;
+    while (MockWebSocket.instances.length === count && waited < 10000) {
+      await act(async () => { jest.advanceTimersByTime(100); });
+      await flush();
+      waited += 100;
+    }
+    expect(MockWebSocket.instances).toHaveLength(count + 1);  // exactly one new attempt
+    expect(getToken.mock.calls.length).toBe(tokens + 1);  // one sign-in token per attempt
+    return waited;
+  };
+  const delays = [];
+  for (let i = 0; i < 6; i += 1) delays.push(await waitsBeforeNextSocket());
+  expect(delays).toEqual([500, 1000, 2000, 2000, 2000, 2000]);
+
+  // back up: the next drop starts from 0.5 s again
+  const ws = MockWebSocket.instances[MockWebSocket.instances.length - 1];
+  act(() => { ws.open(); ws.message({ type: "hello" }); });
+  expect(currentApp.connected).toBe(true);
+  expect(await waitsBeforeNextSocket()).toBe(500);
+});

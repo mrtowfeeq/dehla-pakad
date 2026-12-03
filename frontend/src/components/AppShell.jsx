@@ -2,9 +2,11 @@ import { Link, NavLink } from "react-router-dom";
 import { UserButton } from "@clerk/react";
 import { Home, Swords, Users, History, Trophy, Settings, Shield, UserRound } from "lucide-react";
 import { useApp } from "@/context/AppContext";
+import { isStaff } from "@/lib/adminAccess";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { CoinBadge } from "@/components/coins/CoinBadge";
 import { LeagueChip } from "@/components/leagues/LeagueChip";
+import { MaintenanceBanner } from "@/components/MaintenanceBanner";
 
 const NAV = [
   { to: "/home", label: "Home", icon: Home, id: "home" },
@@ -19,7 +21,7 @@ export function AppShell({ children }) {
   const profileItem = { to: `/profile/${encodeURIComponent(me?.username || "")}`, label: "Profile", icon: UserRound, id: "profile" };
   const primaryItems = [...NAV, profileItem];
   const items = [...primaryItems, { to: "/settings", label: "Settings", icon: Settings, id: "settings" }];
-  if (["admin", "moderator", "support"].includes(me?.role)) items.push({ to: "/admin", label: "Admin", icon: Shield, id: "admin" });
+  if (isStaff(me)) items.push({ to: "/admin", label: "Admin", icon: Shield, id: "admin" });
   return (
     <div className="min-h-screen pb-20 md:pb-0">
       <header className="sticky top-0 z-40 border-b border-border bg-background/80 backdrop-blur-xl">
@@ -47,6 +49,7 @@ export function AppShell({ children }) {
           </div>
         </div>
       </header>
+      <MaintenanceBanner />
       <main className="max-w-6xl mx-auto px-4 py-8 md:py-12">{children}</main>
       <nav className="md:hidden fixed bottom-0 inset-x-0 z-40 border-t border-border bg-background/90 backdrop-blur-xl grid grid-cols-6">
         {primaryItems.map((n) => (

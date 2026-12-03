@@ -3,6 +3,9 @@ import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { Check, LockKeyhole, Users } from "lucide-react";
 import { useApp } from "@/context/AppContext";
+import { usePlatform } from "@/context/PlatformContext";
+import { BlockedHint } from "@/components/MaintenanceBanner";
+import { blockMessage } from "@/lib/platform";
 import { errMsg } from "@/lib/api";
 import { TargetPicker } from "@/components/TargetPicker";
 import { BIDDING, BIDDING_TARGETS, DEHLA_PAKAD, GAME_META } from "@/lib/games";
@@ -40,6 +43,7 @@ function GameCard({ type, selected, available, devOnly, onSelect }) {
 
 export default function CreateRoom() {
   const { api } = useApp();
+  const blocked = blockMessage(usePlatform().status);
   const navigate = useNavigate();
   const [gameType, setGameType] = useState(DEHLA_PAKAD);
   const [games, setGames] = useState(null);
@@ -109,9 +113,10 @@ export default function CreateRoom() {
           {bidding ? "Time for each card, plus 5 extra seconds. Bidding and choosing trump have 15 seconds each." : "All players will share the same server-timed turn deadline."}
         </p>
       </div>
-      <button className="btn-gold mt-10 px-8 py-3" onClick={create} disabled={busy || !available(gameType)} data-testid="create-room-submit-btn">
+      <button className="btn-gold mt-10 px-8 py-3" onClick={create} disabled={busy || !available(gameType) || !!blocked} data-testid="create-room-submit-btn">
         {busy ? "Creating…" : `Create ${GAME_META[gameType].name} room`}
       </button>
+      <BlockedHint message={blocked} />
     </div>
   );
 }

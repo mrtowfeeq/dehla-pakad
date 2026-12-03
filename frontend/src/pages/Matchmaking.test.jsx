@@ -5,7 +5,7 @@ import Matchmaking from "./Matchmaking";
 jest.mock("react-router-dom", () => ({ useNavigate: () => global.__navigate }));
 jest.mock("sonner", () => ({ toast: { error: jest.fn() } }));
 jest.mock("@/lib/api", () => ({ errMsg: (e) => e?.message || "Something went wrong" }));
-jest.mock("@/context/AppContext", () => ({ useApp: () => global.__app }));
+jest.mock("@/context/AppContext", () => ({ useApp: () => global.__app, useSocketEvent: () => {} }));
 
 global.IS_REACT_ACT_ENVIRONMENT = true;
 

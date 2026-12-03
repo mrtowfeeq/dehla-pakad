@@ -58,9 +58,28 @@ function RemoteAudio({ stream, muted, peerId, channelId, register, onPlaybackBlo
 
 // variant "pill" (default) is the compact header button used at the game table; "fab" is a round
 // floating button (lobby table corner) whose controls open upward from the button's left edge.
-export function VoicePanel({ gameId, roomCode, eligible = true, className = "", variant = "pill" }) {
+// Administrator views pass: startMuted (join listening only), micLocked with micLockedNote (the
+// microphone cannot be on), beforeJoin (async; resolves true once voice access was granted) and
+// afterLeave (gives the access back).
+export function VoicePanel({ gameId, roomCode, eligible = true, className = "", variant = "pill",
+  startMuted = false, micLocked = false, micLockedNote = "", beforeJoin = null, afterLeave = null, note = "" }) {
   const fab = variant === "fab";
-  const voice = useVoiceChat({ gameId, roomCode, eligible });
+  const voice = useVoiceChat({ gameId, roomCode, eligible, startMuted, micLocked });
+  const [preparing, setPreparing] = useState(false);
+  const join = async () => {
+    if (preparing) return;
+    if (beforeJoin) {
+      setPreparing(true);
+      let allowed = false;
+      try { allowed = await beforeJoin(); } finally { setPreparing(false); }
+      if (!allowed) return;
+    }
+    voice.join();
+  };
+  const leave = () => {
+    voice.leave();
+    afterLeave?.();
+  };
   const channelId = gameId || roomCode;
   const [expanded, setExpanded] = useState(false);
   const [playbackBlocked, setPlaybackBlocked] = useState(false);
@@ -143,20 +162,23 @@ export function VoicePanel({ gameId, roomCode, eligible = true, className = "", 
             className="rounded-full p-1 text-white/55 hover:bg-white/10 hover:text-white"><X size={15} /></button>
         </header>
 
+        {note && <p className="mt-2 text-[11px] leading-relaxed text-white/55" data-testid="voice-note">{note}</p>}
+        {micLocked && inVoice && micLockedNote && <p className="mt-2 rounded-lg border border-rose-200/15 bg-rose-200/5 px-2.5 py-2 text-xs text-rose-100/85" data-testid="voice-mic-locked">{micLockedNote}</p>}
         {voice.message && <p className="mt-2 rounded-lg border border-amber-200/15 bg-amber-200/5 px-2.5 py-2 text-xs leading-relaxed text-amber-100/85" data-testid="voice-message">{voice.message}</p>}
 
         {!inVoice ? (
-          <button type="button" onClick={voice.join} disabled={!eligible || !voice.connected}
+          <button type="button" onClick={join} disabled={!eligible || !voice.connected || preparing}
             className="mt-3 w-full rounded-xl bg-amber-300 px-3 py-2.5 text-sm font-bold text-slate-950 transition hover:bg-amber-200 disabled:cursor-not-allowed disabled:opacity-45"
             data-testid={voice.status === "reconnecting" ? "voice-rejoin" : "voice-join"}>
-            {voice.status === "reconnecting" ? "Rejoin voice" : "Join voice"}
+            {preparing ? "Checking access…" : voice.status === "reconnecting" ? "Rejoin voice" : startMuted ? "Join voice (muted)" : "Join voice"}
           </button>
         ) : voice.status === "connected" ? (
           <>
             <div className="mt-3 grid grid-cols-3 gap-1.5">
               <button type="button" onClick={voice.toggleMic} aria-pressed={!voice.micMuted}
-                aria-label={voice.micMuted ? "Enable microphone" : "Mute microphone"}
-                className={`inline-flex min-h-10 items-center justify-center gap-1 rounded-lg border px-2 text-[11px] font-semibold ${voice.micMuted ? "border-rose-200/20 bg-rose-300/10 text-rose-100" : "border-emerald-200/20 bg-emerald-300/10 text-emerald-100"}`}
+                disabled={micLocked && voice.micMuted}
+                aria-label={micLocked && voice.micMuted ? "Microphone unavailable" : voice.micMuted ? "Enable microphone" : "Mute microphone"}
+                className={`inline-flex min-h-10 items-center justify-center gap-1 rounded-lg border px-2 text-[11px] font-semibold disabled:cursor-not-allowed disabled:opacity-45 ${voice.micMuted ? "border-rose-200/20 bg-rose-300/10 text-rose-100" : "border-emerald-200/20 bg-emerald-300/10 text-emerald-100"}`}
                 data-testid="voice-microphone-toggle">
                 {voice.micMuted ? <MicOff size={14} /> : <Mic size={14} />}{voice.micMuted ? "Mic off" : "Mic on"}
               </button>
@@ -166,7 +188,7 @@ export function VoicePanel({ gameId, roomCode, eligible = true, className = "", 
                 data-testid="voice-speaker-toggle">
                 {voice.speakerMuted ? <VolumeX size={14} /> : <Volume2 size={14} />}{voice.speakerMuted ? "Sound off" : playbackBlocked ? "Enable sound" : "Sound on"}
               </button>
-              <button type="button" onClick={voice.leave}
+              <button type="button" onClick={leave}
                 className="inline-flex min-h-10 items-center justify-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2 text-[11px] font-semibold text-white/85 hover:border-rose-200/25 hover:text-rose-100"
                 data-testid="voice-leave">Leave</button>
             </div>
@@ -182,7 +204,7 @@ export function VoicePanel({ gameId, roomCode, eligible = true, className = "", 
                     className={participant.speaking ? "rounded-full ring-2 ring-emerald-300" : ""} />
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-xs font-semibold text-white/90">{participant.display_name}{participant.self ? " · You" : ""}</div>
-                    <div className="text-[10px] text-white/45">{participant.role === "spectator" ? "Spectator" : "Player"} · {participant.self ? "You" : state === "connected" ? "Connected" : state === "failed" || state === "disconnected" ? "Connection issue" : "Connecting"}</div>
+                    <div className="text-[10px] text-white/45">{participant.administrator ? "Administrator" : participant.role === "spectator" ? "Spectator" : "Player"} · {participant.self ? "You" : state === "connected" ? "Connected" : state === "failed" || state === "disconnected" ? "Connection issue" : "Connecting"}</div>
                   </div>
                   <span className={participant.speaking ? "text-emerald-200" : "text-white/40"} title={participant.speaking ? "Speaking" : participant.muted ? "Microphone muted" : "Microphone ready"}>
                     {participant.muted ? <MicOff size={14} /> : participant.speaking ? <Radio size={14} /> : <Mic size={14} />}
@@ -194,7 +216,7 @@ export function VoicePanel({ gameId, roomCode, eligible = true, className = "", 
           </>
         ) : <div className="mt-3 flex items-center justify-between gap-3">
           <p className="text-xs text-white/60">Opening the voice channel…</p>
-          <button type="button" onClick={voice.leave} className="rounded-lg border border-white/10 px-3 py-1.5 text-xs font-semibold text-white/75 hover:border-rose-200/25 hover:text-rose-100" data-testid="voice-cancel">Cancel</button>
+          <button type="button" onClick={leave} className="rounded-lg border border-white/10 px-3 py-1.5 text-xs font-semibold text-white/75 hover:border-rose-200/25 hover:text-rose-100" data-testid="voice-cancel">Cancel</button>
         </div>}
       </section>}
     </div>

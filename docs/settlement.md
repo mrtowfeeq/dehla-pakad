@@ -143,4 +143,7 @@ start. They cannot prove real indexes, write concerns, separate processes or a c
 databases it created. The step-down test also needs `SETTLEMENT_TEST_STEP_DOWN=1` and a replica set that exists
 only for these tests. **`tests/test_bidding_mongo.py`** (same variable and safeguards) does the same for
 Bidding: six entries taken once, normal and forfeit settlement with coins conserved, a process killed at
-every write, the leaderboards and the audit.
+every write, the leaderboards and the audit. **`tests/test_admin_cancel_mongo.py`** (v1.2.0, same variable and
+safeguards) covers administrative cancellation of both games (a process killed before and after every write,
+and processes racing the cancellation against the last card and an exit) and stake rooms starting while
+another client stores maintenance.

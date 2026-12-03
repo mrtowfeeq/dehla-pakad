@@ -118,6 +118,25 @@ fi
 usable "$TARGET" || { describe "$TARGET" >&2; fail "that release was never live, is incomplete or failed; pick one marked 'was live' (--list)"; }
 [[ "$TARGET" != "$CURRENT" ]] || fail "that release is already current"
 
+# Refuse a target that would mishandle the database as it is now (release_compat.py): an older release
+# while administrative maintenance is active or scheduled (it would silently reopen matchmaking), or once an
+# administrative cancellation exists. Checked first and again right before switching. Never overridden:
+# reopen maintenance first, or pick a newer target. (systemd's release-guard.conf refuses such a start too,
+# however it is started.)
+compat_gate() {
+  local state
+  [[ -f "$SCRIPTS/release_compat.py" ]] || fail "release_compat.py is missing from $SCRIPTS; run the rollback from a checkout of the current release"
+  set +e
+  "$TARGET/venv/bin/python" "$SCRIPTS/release_compat.py" "$SHARED/backend.env" "$TARGET"
+  state=$?
+  set -e
+  case $state in
+    0) return 0 ;;
+    6) fail "the target release cannot run against the data as it is now (see above); nothing was switched" ;;
+    *) fail "it could not be checked whether the target release is compatible (database check failed); nothing was switched" ;;
+  esac
+}
+
 activity_gate() {
   local state
   set +e
@@ -231,6 +250,8 @@ undrain_backend() {  # an aborted run lifts the drain at once (it would also exp
 }
 trap undrain_backend EXIT
 
+echo "== is the target compatible with the data? (maintenance, administrative cancellations)"
+compat_gate
 echo "== matches in progress?"
 activity_gate
 echo "Current: $(describe "${CURRENT:-<none>}")"
@@ -241,6 +262,7 @@ echo "== draining: new queue joins and game starts are refused until the restart
 drain_backend
 echo "== matches in progress? (right before switching)"
 activity_gate
+compat_gate
 
 confirm_drain_held
 switch_to "$TARGET"

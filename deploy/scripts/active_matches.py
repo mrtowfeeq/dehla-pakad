@@ -79,7 +79,10 @@ def database_counts(cfg):
                                            maxTimeMS=QUERY_MS)
         starting = db.rooms.count_documents({"env": env, "status": "starting"}, maxTimeMS=QUERY_MS)
         games = db.games.count_documents({"env": env, "status": "active"}, maxTimeMS=QUERY_MS)
-    return env, games, lobbies, starting
+        # Paused matches are included in active_matches (they are still in progress) and shown again on their
+        # own. A restart is never treated as safe because every remaining match is paused.
+        paused = db.games.count_documents({"env": env, "status": "active", "pause": {"$ne": None}}, maxTimeMS=QUERY_MS)
+    return env, games, lobbies, starting, paused
 
 
 def backend_activity(port):
@@ -106,7 +109,7 @@ def main(env_file, port=8000, expect_drain=None):
     # gap, so anything that moves while the database is being read is seen by one of the three reads.
     before = backend_activity(port)
     try:
-        env, games, lobbies, starting = database_counts(dotenv_values(env_file, interpolate=False))
+        env, games, lobbies, starting, paused = database_counts(dotenv_values(env_file, interpolate=False))
     except Exception as exc:  # never print the exception text: it can contain the connection string
         print(f"could not check the database: {type(exc).__name__}", file=sys.stderr)
         return 2
@@ -119,7 +122,8 @@ def main(env_file, port=8000, expect_drain=None):
                   file=sys.stderr)
             return 5
     shown = "unknown" if queued is None else queued
-    print(f"scope={env} active_matches={games} public_lobbies={lobbies} starting_rooms={starting} backend_in_memory={shown}")
+    print(f"scope={env} active_matches={games} paused_matches={paused} public_lobbies={lobbies} "
+          f"starting_rooms={starting} backend_in_memory={shown}")
     if games or lobbies or starting or queued:
         return 3
     if queued is None:

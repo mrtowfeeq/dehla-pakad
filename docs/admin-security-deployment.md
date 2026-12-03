@@ -131,3 +131,7 @@ disable email-based bootstrap; an existing authorized administrator can then
 assign staff roles through the protected role-management API. Configure this
 setting independently for each Clerk environment and do not put secret values
 in this document or source control.
+
+From v1.2.0, once the owner in `SUPER_ADMIN_USER_ID` is confirmed and the staff
+roles are migrated, `ADMIN_EMAIL` no longer grants any role. See
+`docs/admin-roles.md`.

@@ -3,8 +3,13 @@ import * as DialogPrimitive from "@radix-ui/react-dialog"
 import { X } from "lucide-react"
 
 import { cn } from "@/lib/utils"
+import { useDialogsSuspended } from "@/lib/dialogSuspension"
 
-const Dialog = DialogPrimitive.Root
+// Controlled dialogs render closed while Clerk's re-verification dialog is shown (lib/dialogSuspension).
+function Dialog({ open, ...props }) {
+  const suspended = useDialogsSuspended()
+  return <DialogPrimitive.Root open={open === undefined ? undefined : open && !suspended} {...props} />
+}
 
 const DialogTrigger = DialogPrimitive.Trigger
 

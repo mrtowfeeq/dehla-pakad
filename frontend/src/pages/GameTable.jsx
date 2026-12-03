@@ -19,7 +19,10 @@ import { RoundResultScreen } from "@/components/game/RoundResultScreen";
 import { ChatPanel, ReactionBar } from "@/components/Chat";
 import { PlayingCard } from "@/components/PlayingCard";
 import { VoicePanel } from "@/components/voice/VoicePanel";
+import { PausedOverlay } from "@/components/game/PausedOverlay";
 import { useGameSync } from "@/hooks/useGameSync";
+import { useReconnectGate } from "@/hooks/useReconnectGate";
+import { ReconnectingNotice } from "@/components/game/ReconnectingNotice";
 import { useDealConfirmation } from "@/hooks/useDealConfirmation";
 import { useTableDensity } from "@/hooks/useTableDensity";
 import { isGameSnapshot, mergeGameSnapshot } from "@/lib/gameSnapshot";
@@ -47,10 +50,13 @@ export function turnState(g) {
   return g.turn_phase === "dealing" ? { ...g.state, turn: null } : g.state;
 }
 
-function PhaseLayer({ g, st, act, nameOf, dealing, center, serverOffsetMs = 0 }) {
+export function PhaseLayer({ g, st, act, nameOf, dealing, center, serverOffsetMs = 0, paused = null, reconnecting = false }) {
   const my = st.my_seat;
   const myTeam = my % 2;
   if (dealing && st.phase === "trump_select") return null;
+  // Paused: no decision can be made, so the prompts give way to the pause notice on the board.
+  // Reconnecting: the state shown may be stale, so no decision is offered until the server's state arrives.
+  if ((paused || reconnecting) && ["trump_select", "koth_decision", "gs_decision"].includes(st.phase)) return null;
   const inCenter = st.phase === "trump_select" || (st.phase === "koth_decision" && st.koth_decision !== myTeam) || (st.phase === "gs_decision" && st.gs_eligible !== myTeam);
   if (!!center !== inCenter) return null;
   if (st.phase === "trump_select")
@@ -64,9 +70,13 @@ function PhaseLayer({ g, st, act, nameOf, dealing, center, serverOffsetMs = 0 })
       onDecide={(d) => act({ action: "grand_slam", declare: d })} />
       : <Banner testId="waiting-grand-slam-banner">{TEAM_NAME[st.gs_eligible]} won the first seven tricks and is deciding on Grand Slam…</Banner>;
   if (st.phase === "round_over")
-    return <RoundResultScreen key={st.round_no} result={st.result} round={st.round_no} scores={st.scores} target={st.target}
-      mySeat={my} players={g.players} nextRoundAt={g.next_round_at} serverOffsetMs={serverOffsetMs}
-      medals={g.round_medals} medalsEligible={g.medals_eligible} />;
+    return <>
+      <RoundResultScreen key={st.round_no} result={st.result} round={st.round_no} scores={st.scores} target={st.target}
+        mySeat={my} players={g.players} nextRoundAt={reconnecting ? null : g.next_round_at} serverOffsetMs={serverOffsetMs}
+        medals={g.round_medals} medalsEligible={g.medals_eligible} />
+      {/* The result screen covers the board, so the pause notice is shown above it. */}
+      <PausedOverlay paused={paused} serverOffsetMs={serverOffsetMs} layer="z-[60]" />
+    </>;
   if (st.phase === "match_over") return <MatchOver st={st} players={g.players} mySeat={my} game={g} />;
   return null;
 }
@@ -98,6 +108,8 @@ export default function GameTable() {
   const { resolvedTheme, setTheme } = useTheme();
   const fx = useTableEffects(g, (pl) => (pl.online ? toast.success(`${pl.username} reconnected`) : toast(`${pl.username} disconnected — waiting for them to return`)), { localPlays: true });
   useGameSync(gameId, connected, send);
+  // From a dropped connection until the server's state arrives again: no countdown from the old deadline, no moves.
+  const [reconnecting, markSynced] = useReconnectGate(connected);
   useDealConfirmation(g, fx.dealtRound, connected, send);
   const { density, narrow } = useTableDensity();
 
@@ -141,6 +153,7 @@ export default function GameTable() {
     }
     else if (m.type === "game_state" && m.game_id === gameId) {
       if (!isGameSnapshot(m, gameId)) return;
+      markSynced();
       const serverTime = Date.parse(m.server_time || "");
       if (Number.isFinite(serverTime) && serverTime >= lastServerTimeMs.current) {
         lastServerTimeMs.current = serverTime;
@@ -179,7 +192,11 @@ export default function GameTable() {
     setExiting(true);
     try { await api.post(`/games/${gameId}/exit`); } catch (e) { toast.error(errMsg(e)); setExiting(false); }
   };
+  // Paused (or counting down to resume): every game control is off; the server refuses them anyway.
+  const paused = g.status === "active" ? g.paused || null : null;
   const act = (payload) => {
+    if (paused) { toast.error(paused.resuming ? "The match is resuming. Play continues in a moment." : "The match is paused."); return false; }
+    if (reconnecting) { toast.error("Reconnecting to server… try again in a moment"); return false; }
     if (!send({ type: "game_action", game_id: gameId, ...payload })) { toast.error("Reconnecting… try again in a moment"); return false; }
     setPending(true);
     return true;
@@ -206,7 +223,7 @@ export default function GameTable() {
   };
   const nameOf = (seat) => g.players.find((p) => p.seat === seat)?.username;
   const turnSt = turnState(g);
-  const myTurn = st.phase === "playing" && turnSt.turn === st.my_seat;
+  const myTurn = !paused && !reconnecting && st.phase === "playing" && turnSt.turn === st.my_seat;
   const { mine, trickCards, winner } = tableTrick(st, optimistic, flash);
   // Short screens (phones ≤ 700px high) slim the partner's panel; landscape phones (≤ 500px high) slim every
   // panel and move the bottom row ("You" panel and turn pill) beside the hand. Desktop is unchanged.
@@ -216,7 +233,7 @@ export default function GameTable() {
     const p = g.players.find((x) => (x.seat - st.my_seat + 4) % 4 === rel);
     return <SeatPanel player={p} st={turnSt} mySeat={st.my_seat} reaction={reactions[p.user_id]} pending={fx.pending[p.seat] + (mine && p.seat === st.my_seat ? 1 : 0)}
       dealing={fx.dealing} highlight={winner !== null && winner === p.seat} horizontal={horizontal} compact={compact} mini={mini}
-      turnDeadline={g.status === "active" ? g.turn_deadline : null} turnPhase={g.turn_phase}
+      turnDeadline={g.status === "active" && !reconnecting ? g.turn_deadline : null} turnPhase={g.turn_phase}
       turnGraceDeadline={g.turn_grace_deadline} turnDuration={g.turn_duration} serverOffsetMs={serverOffsetMs.current}
       turnSeat={g.turn_seat} />;
   };
@@ -260,8 +277,8 @@ export default function GameTable() {
               {st.phase !== "match_over" && (
                 <>
                   <DropdownMenuSeparator />
-                  <DropdownMenuItem onSelect={() => { if (window.confirm("Forfeit this match? Your team will lose.")) act({ action: "forfeit" }); }} data-testid="menu-forfeit"><Flag size={15} className="mr-2" /> Forfeit (your team loses)</DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => setExitOpen(true)} className="text-rose-500 focus:text-rose-500 font-semibold" data-testid="menu-exit-match"><LogOut size={15} className="mr-2" /> Exit Match</DropdownMenuItem>
+                  <DropdownMenuItem disabled={!!paused} onSelect={() => { if (window.confirm("Forfeit this match? Your team will lose.")) act({ action: "forfeit" }); }} data-testid="menu-forfeit"><Flag size={15} className="mr-2" /> Forfeit (your team loses)</DropdownMenuItem>
+                  <DropdownMenuItem disabled={!!paused} onSelect={() => setExitOpen(true)} className="text-rose-500 focus:text-rose-500 font-semibold" data-testid="menu-exit-match"><LogOut size={15} className="mr-2" /> {paused ? "Exit Match (not while paused)" : "Exit Match"}</DropdownMenuItem>
                 </>
               )}
             </DropdownMenuContent>
@@ -290,8 +307,9 @@ export default function GameTable() {
                 <DealLayer flying={fx.flying} mySeat={st.my_seat} dealing={fx.dealing} />
               </TrickSlots>
             </div>
-            <PhaseLayer g={g} st={st} act={act} nameOf={nameOf} dealing={fx.dealing} center />
+            <PhaseLayer g={g} st={st} act={act} nameOf={nameOf} dealing={fx.dealing} center paused={paused} reconnecting={reconnecting} />
             {fx.dealing && <div className="absolute bottom-[8%] inset-x-0 text-center z-20 text-[10px] sm:text-xs text-white/75 tracking-[0.3em] uppercase" data-testid="dealing-banner">Dealing…</div>}
+            <PausedOverlay paused={paused} serverOffsetMs={serverOffsetMs.current} />
           </div>
           {!tiny && (
             // Equal side columns keep "You" exactly centred under the table, whatever the widths of the
@@ -320,7 +338,8 @@ export default function GameTable() {
       <TrickWinBurst win={fx.trickWin} />
       <TenFlights flights={fx.tenFlights} />
       <Announcement a={fx.announce} />
-      <PhaseLayer g={g} st={st} act={act} nameOf={nameOf} dealing={fx.dealing} serverOffsetMs={serverOffsetMs.current} />
+      <PhaseLayer g={g} st={st} act={act} nameOf={nameOf} dealing={fx.dealing} serverOffsetMs={serverOffsetMs.current} paused={paused} reconnecting={reconnecting} />
+      <ReconnectingNotice show={reconnecting && g.status === "active"} />
 
       <Sheet open={soundOpen} onOpenChange={(o) => { setSoundOpen(o); sound.play(o ? "menu_open" : "menu_close"); }}>
         <SheetContent side="left" className="w-[92vw] sm:max-w-sm" data-testid="sound-settings-drawer">
@@ -364,7 +383,7 @@ export default function GameTable() {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel data-testid="exit-match-cancel-btn">Cancel</AlertDialogCancel>
-            <AlertDialogAction data-testid="exit-match-confirm-btn" disabled={exiting} onClick={(e) => { e.preventDefault(); exitMatch(); }}
+            <AlertDialogAction data-testid="exit-match-confirm-btn" disabled={exiting || !!paused} onClick={(e) => { e.preventDefault(); exitMatch(); }}
               className="bg-rose-600 hover:bg-rose-500 text-white">{exiting ? "Exiting…" : "Exit Match"}</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

@@ -8,11 +8,11 @@ here from game_service.py as it was, so the match service can run more than one 
 # raised here is the one the match service catches.
 try:
     import bots
-    from engine import GameError, Match, legal_cards
+    from engine import GameError, Match, legal_cards, sort_hand
     from game_types.base import GameRules
 except ModuleNotFoundError:  # pragma: no cover - imported as the backend package
     from backend import bots
-    from backend.engine import GameError, Match, legal_cards
+    from backend.engine import GameError, Match, legal_cards, sort_hand
     from backend.game_types.base import GameRules
 
 SEATS = 4
@@ -113,6 +113,13 @@ class DehlaPakadRules(GameRules):
 
     def cancel(self, state, seat):
         Match(state).cancel(seat)
+
+    def admin_void(self, state):
+        Match(state).admin_void()
+
+    def admin_hands(self, state):
+        hands = state.get("hands") if isinstance(state.get("hands"), list) else []
+        return [sort_hand(list(h)) if isinstance(h, list) else [] for h in hands[:4]], None
 
     def next_round(self, state):
         Match(state).next_round()

@@ -221,6 +221,16 @@ trap undrain_backend EXIT
 # Point "current" back at the release that was live and start it again (used when the new release cannot
 # be started or is unhealthy). On a first deploy there is nothing to go back to: stop the service.
 restore_previous() {
+  # Never switch back to a release that would mishandle the data as it is now (release_compat.py): for
+  # example an older release while administrative maintenance is active or scheduled, which would silently
+  # reopen matchmaking. Then the service is stopped instead and a person decides.
+  if [[ -n "$PREVIOUS" && -d "$PREVIOUS" ]] &&
+     ! "$PREVIOUS/venv/bin/python" "$SCRIPTS/release_compat.py" "$SHARED/backend.env" "$PREVIOUS"; then
+    sudo -n "$SYSTEMCTL" stop "$SERVICE" || true
+    echo "WARNING: the previous release ($PREVIOUS) was NOT restarted: it is not compatible with the data as it is now (see above)." >&2
+    echo "The site is down. Fix forward, or reopen maintenance (backend/maintenance_recovery.py) and run rollback.sh." >&2
+    return 0
+  fi
   if [[ -n "$PREVIOUS" && -d "$PREVIOUS" ]]; then
     switch_to "$PREVIOUS"
     restart_service || true
@@ -381,15 +391,26 @@ if [[ "$ok" != "1" ]]; then
   fail "deploy of $REF failed health check (see: journalctl -u $SERVICE -n 200)"
 fi
 date -u +%Y-%m-%dT%H:%M:%SZ > "$RELEASE/DEPLOYED"
+# The systemd start guard (release-guard.conf) runs a root-owned copy of release_compat.py: say when it
+# differs from this release's copy (updating it needs root, deploy/README.md, section 10).
+if [[ -f "$SHARED/guards/release_compat.py" ]]; then
+  cmp -s "$RELEASE/deploy/scripts/release_compat.py" "$SHARED/guards/release_compat.py" ||
+    warn "the start guard copy $SHARED/guards/release_compat.py differs from this release's; update it (deploy/README.md, section 10)"
+else
+  warn "the systemd start guard (deploy/systemd/release-guard.conf) is not installed; see deploy/README.md, section 10"
+fi
 # Graceful reload; refuses to touch Nginx if any site's configuration is invalid.
 if sudo -n "$NGINX" -t; then sudo -n "$SYSTEMCTL" reload nginx; else warn "nginx -t failed; Nginx was not reloaded"; fi
 
-echo "== prune old releases (keeping $KEEP)"
+echo "== prune old releases (keeping $KEEP, every rollback target among the newest $KEEP live ones, and the previous release)"
+# The new release is live and healthy at this point: a pruning problem is reported, never a failed deploy.
 CURRENT="$(readlink -e "$BASE/current" || true)"
-find "$BASE/releases" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | sort -rn | cut -d' ' -f2- |
-  tail -n +$((KEEP + 1)) | while read -r old; do
-    [[ "$old" == "$CURRENT" || "$old" == "$PREVIOUS" ]] || rm -rf -- "$old"
-  done
+if [[ -n "$CURRENT" ]]; then
+  bash "$SCRIPTS/prune_releases.sh" "$BASE/releases" "$KEEP" "$CURRENT" "${PREVIOUS:-}" ||
+    warn "old releases were not pruned (the deploy itself succeeded)"
+else
+  warn "the current release link could not be read; old releases were not pruned"
+fi
 
 echo "Deployed $REF ($COMMIT) -> $RELEASE"
 echo "Next: open https://dehlapakad.tech, sign in, check Admin > System health (indexes healthy)."

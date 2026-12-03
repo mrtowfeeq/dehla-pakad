@@ -4,7 +4,7 @@
 
 Voice uses browser-native WebRTC audio with a bounded, full-mesh peer connection for each participant pair. The existing authenticated `/api/ws` connection carries only membership, presence, SDP offer/answer, and ICE signaling. Microphone audio travels directly between browsers; this application does not record it, store it, or send it through FastAPI or MongoDB.
 
-The current repository has no SFU or media relay service. The default channel limit is six participants (four seated players plus two spectators). `VOICE_MAX_PARTICIPANTS` may lower or raise this limit, but the backend clamps it to 2–8. At eight participants, a browser maintains up to seven peer connections and uploads its audio to seven peers. This is intended for small game rooms only; it is not an unlimited group-call design.
+The current repository has no SFU or media relay service. The default channel limit is ten participants: eight regular places plus two places reserved for administrators (v1.2.0; see Capacity below). `VOICE_MAX_PARTICIPANTS` may lower it, but the backend clamps it to 2–10. At ten participants, a browser maintains up to nine peer connections and uploads its audio to nine peers. This is intended for small game rooms only; it is not an unlimited group-call design.
 
 Players must be seated in the room or active game. A spectator must first pass the existing spectator join checks on the same authenticated WebSocket. Private spectator invitations and administrator spectator permissions continue to be checked by the existing backend rules. Voice presence is ephemeral, environment-scoped, and contains only display name, avatar presentation, player/spectator role, mute state, and speaking state. Closing/finishing a game, deleting/closing a room, leaving, suspension, WebSocket disconnect, or spectator-access revocation removes voice membership.
 
@@ -26,7 +26,8 @@ Configure these values in the backend's local/deployment environment. No product
 
 | Variable | Purpose |
 | --- | --- |
-| `VOICE_MAX_PARTICIPANTS` | Optional total participant cap; defaults to `6`, backend hard maximum `8`. |
+| `VOICE_MAX_PARTICIPANTS` | The whole channel, administrators included; defaults to `10`, clamped to 2–10. |
+| `VOICE_ADMIN_PLACES` | Places reserved for administrators **within** `VOICE_MAX_PARTICIPANTS`, `0`-`2`; defaults to `2`. Reserved even while no administrator uses them. |
 | `VOICE_STUN_URLS` | Optional comma-separated STUN URLs. Defaults to `stun:stun.l.google.com:19302`. |
 | `VOICE_TURN_URLS` | Optional comma-separated TURN/TURNS URLs. |
 | `VOICE_TURN_SHARED_SECRET` | Server-only coturn REST shared secret. Never put this in frontend configuration or source control. |
@@ -35,6 +36,44 @@ Configure these values in the backend's local/deployment environment. No product
 When TURN URLs and the backend shared secret are both configured, the backend creates a short-lived coturn REST username and HMAC-SHA1 credential and returns it only to that authenticated voice participant. Static credentials embedded in ICE URLs are rejected. If either value is missing, TURN is omitted. The secret itself is never sent to the browser. Do not expose the coturn shared secret in `REACT_APP_*` variables.
 
 STUN-only connectivity is not universal. Symmetric NATs, carrier networks, enterprise firewalls, and restrictive mobile networks may require TURN. Deployments that need reliable cross-network/mobile connectivity must provision and test an authorized TURN service, configure its URLs and server-only secret, and open the TURN service's configured UDP/TCP/TLS ports. No TURN service or credentials are bundled here.
+
+## Capacity: eight regular places plus two administrator places (v1.2.0, owner decision 2026-12-03)
+
+One match's voice channel has `VOICE_MAX_PARTICIPANTS` places (default and maximum 10), divided in this order
+(`channel_capacity` in `backend/voice.py`):
+
+1. **Player places**: one for every seat held by a person. A bot seat keeps no place (bots never join voice).
+2. **Administrator places** (`VOICE_ADMIN_PLACES`, default 2): inside the total, never added on top of it,
+   so they are never counted twice. Players and spectators never use them, even while no administrator is
+   in voice: an unused administrator place stays reserved.
+3. **Spectator places**: whatever is left.
+
+| Match | Players | Spectators | Administrators | Total |
+| --- | --- | --- | --- | --- |
+| Dehla Pakad | 4 | 4 | 2 | 10 |
+| Bidding | 6 | 2 | 2 | 10 |
+| Bidding with two bots | 4 | 4 | 2 | 10 |
+
+- Spectators can never keep a seated player out, even when the player joins voice last.
+- At most two administrators. An administrator beyond the reserved places may use only a free spectator place.
+- Nobody is ever removed to make room: a full channel answers "This voice channel is full".
+- The server sends the division (`total`, `player_places`, `spectator_places`, `admin_places`) to the admin
+  spectator view and the inspection page, which show those numbers as they are, so both always agree.
+
+This (`VOICE_MAX_PARTICIPANTS=10`, `VOICE_ADMIN_PLACES=2`) is the intended v1.2.0 production configuration,
+**subject to a ten-participant voice test on mobile devices passing before it is enabled in production** (docs/release-checklist-v1.2.0.md, section 5).
+
+## Administrator microphone: what is enforced where
+
+Administrators join muted and the browser does not capture the microphone until they turn it on. While they
+show private cards, the browser removes the microphone track from every peer connection
+(`RTCRtpSender.replaceTrack(null)`), stops the capture and disables the control; hiding the cards leaves it
+off. This is enforced **in the administrator's browser only**. Audio travels peer to peer (there is no media
+server), so the server never sees the audio and cannot stop a modified browser from sending it. The server
+does enforce who may be in voice at all (permission, recent sign-in, a grant for that admin view, capacity),
+and it records the mute state it is told, but it cannot verify it. Making the microphone lock a server
+guarantee would need an SFU (media server) that drops the administrator's audio while cards are shown; see
+"Scaling and future SFU migration".
 
 ## Browser requirements
 

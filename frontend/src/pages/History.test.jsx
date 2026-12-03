@@ -194,3 +194,20 @@ test("the game filter is only offered when there are Bidding matches", async () 
   await render();
   expect(tid("history-game-filter")).toBeNull();
 });
+
+test("a match cancelled by an administrator is shown for information only, with its refund status", async () => {
+  const cancelled = (status) => ({
+    kind: "admin_cancelled", game_id: `c-${status}`, game_type: "dehla_pakad", cancelled_at: today,
+    reason: "Server issue affecting this table", players: players(false), stake: { tier: "chai", name: "Chai", entry: 100 },
+    refund: { amount: 100, status },
+  });
+  await render([...matches, cancelled("refunded"), cancelled("pending"), cancelled("under_review")]);
+  const rows = container.querySelectorAll('[data-testid="history-cancelled-row"]');
+  expect(rows).toHaveLength(3);
+  expect(rows[0].textContent).toContain("Cancelled by Administrator");
+  expect(rows[0].textContent).toContain("Reason: Server issue affecting this table");
+  const refunds = [...container.querySelectorAll('[data-testid="history-cancelled-refund"]')].map((n) => n.textContent);
+  expect(refunds).toEqual(expect.arrayContaining(["Entry refunded (100)", "Refund pending (100)", "Refund under review (100)"]));
+  // Never counted: played and won only include the two real matches.
+  expect(tid("history-summary").textContent).toContain("2Played");
+});

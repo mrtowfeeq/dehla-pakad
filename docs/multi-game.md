@@ -71,8 +71,8 @@ site or when the environment is unknown. Leave it unset in production.
   asked to refresh.
 - Spectators of a Bidding match receive only public facts: bids, contract, Hath Band, trump, the cards
   played, card counts and scores. A hand is never sent to a spectator.
-- Voice keeps a place for each of Bidding's six players: spectators may use only the places left over
-  (`VOICE_MAX_PARTICIPANTS`, at most 8). Dehla Pakad keeps its original rule.
+- Voice keeps a place for each of Bidding's six players and two for administrators, so with eight places
+  (the v1.2.0 default) a Bidding match has no spectator place; see docs/voice-chat.md, "Capacity".
 
 ## Records
 

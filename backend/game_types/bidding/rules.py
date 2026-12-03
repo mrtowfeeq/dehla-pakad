@@ -6,11 +6,11 @@ import secrets
 try:
     from game_types.base import GameError, GameRules
     from game_types.bidding import bots
-    from game_types.bidding.engine import PUBLIC_TARGET, SEATS, Bidding, legal_cards, longest_suit
+    from game_types.bidding.engine import PUBLIC_TARGET, SEATS, Bidding, legal_cards, longest_suit, sort_hand
 except ModuleNotFoundError:  # pragma: no cover - imported as the backend package
     from backend.game_types.base import GameError, GameRules
     from backend.game_types.bidding import bots
-    from backend.game_types.bidding.engine import PUBLIC_TARGET, SEATS, Bidding, legal_cards, longest_suit
+    from backend.game_types.bidding.engine import PUBLIC_TARGET, SEATS, Bidding, legal_cards, longest_suit, sort_hand
 
 BID_SECONDS = 15           # a bidding turn: no extra time
 TRUMP_CHOICE_SECONDS = 15  # the bidder choosing trump: no extra time
@@ -98,6 +98,14 @@ class BiddingRules(GameRules):
 
     def cancel(self, state, seat):
         raise GameError("A Bidding match is never cancelled: the exiting player's team forfeits")
+
+    def admin_void(self, state):
+        Bidding(state).admin_void()  # only an administrator: Exit Match still forfeits
+
+    def admin_hands(self, state):
+        hands = state.get("hands") if isinstance(state.get("hands"), list) else []
+        active = [s for s in (state.get("active_seats") or []) if isinstance(s, int)]
+        return [sort_hand(list(h)) if isinstance(h, list) else [] for h in hands[:SEATS]], active
 
     def next_round(self, state):
         Bidding(state).next_round()

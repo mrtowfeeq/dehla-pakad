@@ -109,7 +109,8 @@ Keep every line plain `NAME=value` (systemd does not allow comments after a valu
 | `MONGO_URL` | Atlas connection string for the production cluster |
 | `DB_NAME` | the production database name (letters, digits, `_`, `-`; not the development one) |
 | `CLERK_PUBLISHABLE_KEY` / `CLERK_SECRET_KEY` | **live** keys (`pk_live_…`, `sk_live_…`); live keys put the app in the `live` data scope |
-| `ADMIN_EMAIL` | verified email(s) that become admin on first sign-in |
+| `ADMIN_EMAIL` | verified email(s) that become admin on first sign-in (ignored once staff roles are migrated) |
+| `SUPER_ADMIN_USER_ID` | the owner's Clerk user ID (`user_...`), an existing admin; empty keeps the v1.1.0 roles. Read `docs/admin-roles.md` first |
 | `CORS_ORIGINS` | leave empty (site and API share one domain) or `https://dehlapakad.tech` |
 | `TRUSTED_PROXY_CIDRS` | `127.0.0.1/32` (Nginx connects over loopback) |
 | `VOICE_TURN_URLS`, `VOICE_TURN_SHARED_SECRET` | from section 8 |
@@ -257,6 +258,13 @@ folder** and answers on `/api/`. Only then is the release marked `DEPLOYED`. If 
 new release is unhealthy, it is marked `FAILED`, `current` is switched back **and the previous release is
 started again** (on the very first deploy the service is stopped instead).
 
+After that, old release folders are pruned (`deploy/scripts/prune_releases.sh`). It always keeps the current
+and previous release, the newest 5 folders and the newest 5 `DEPLOYED` ones (the rollback targets). A folder
+it cannot remove (for example files owned by another user) is listed as a warning and left in place, with
+its `DEPLOYED` marker removed first so `rollback.sh` never offers a half-removed folder. A pruning problem
+never makes a finished, healthy deploy exit with an error. Look at the ownership of a folder it reports
+before removing it by hand; do not change permissions recursively.
+
 A backend that is not running at all counts as "no queue and nothing to drain" (no process holds one);
 active matches and lobbies are still checked in the database. A running backend that cannot report its
 queue or cannot be drained (for example the release before this kit, which has neither endpoint) is
@@ -389,6 +397,31 @@ To list the release folders the first warning applies to (whether or not they we
 ```bash
 grep -L DEAL_CONFIRM_LIMIT /opt/dehla-pakad/releases/*/backend/game_service.py
 ```
+
+> **Rolling back past the administrative maintenance release (v1.2.0).** Older releases do not know about
+> persistent maintenance (they would silently reopen matchmaking) or administrative cancellations (they
+> cannot show or settle them). `deploy/scripts/release_compat.py` refuses such a target, with nothing
+> switched, while maintenance is **active or scheduled** (reopen it first), while **any match is paused or
+> maintenance is set to pause matches** (resume them first; needs `backend/release_guards/paused_matches.txt`),
+> and once **any administrative cancellation exists** (pick a release with `backend/release_guards/admin_void_settlement.txt`). It runs:
+>
+> - in `rollback.sh`, before draining and again right before switching (never overridden);
+> - in `deploy.sh`, before its automatic switch back to the previous release: if that release is refused,
+>   the service is stopped instead and a person decides (fix forward, or reopen maintenance and roll back);
+> - in systemd before **every** start, once `deploy/systemd/release-guard.conf` is installed. This is the
+>   only check an older `deploy.sh`/`rollback.sh` (from an older checkout), a symlink changed by hand or a
+>   reboot cannot skip. Its copy of the script lives in `/opt/dehla-pakad/shared/guards/` (root-owned,
+>   installation steps in the file); `deploy.sh` warns when that copy differs from the release's.
+>
+> Install **and verify** both service guards (separate approval) **before** `ADMIN_CANCEL_ENABLED=true` or
+> `MATCH_PAUSE_ENABLED=true` is set in production **and before persistent maintenance is scheduled or activated** there:
+> `release-guard.conf` and `admin-void-guard.conf` (`AssertPathExists` on
+> `release_guards/admin_void_settlement.txt`, next to the settlement and Bidding guards). The verification
+> steps are in `docs/release-checklist-v1.2.0.md`, section 3.
+>
+> Not covered by any guard: running an older backend by hand outside systemd, restoring a database backup
+> taken before maintenance began (the maintenance state goes back with it), or removing the drop-ins.
+> See `docs/admin-maintenance.md`.
 
 Database recovery (only for confirmed corruption): stop the backend; take a fresh dump of the current state
 (`backup.sh`); restore the chosen archive into a scratch database and check it; then restore into

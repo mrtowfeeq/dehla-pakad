@@ -33,7 +33,8 @@ try:
     from backend.session_guard import (SESSION_REPLACED_CODE, SESSION_REPLACED_MESSAGE, SessionGuard,
                                        SessionInvalid, SessionReplaced, SessionUnavailable)
     from backend.game_service import (Hub, GameService, EMOJIS, now_iso, DEFAULT_TURN_DURATION,
-                                      PUBLIC_TURN_DURATION, TurnDuration, SpectatorHub)
+                                      PUBLIC_TURN_DURATION, TurnDuration, SpectatorHub, MatchNotLive,
+                              SeatedAdministrator, require_supervisable, MatchPaused)
     from backend.spectator import spectator_invite_hash, public_game_card, SpectatorAccessError
     from backend.progression import achievement_cards, bidding_view, ensure_streak_history, public_progression
     from backend.lobby_chat import (
@@ -44,8 +45,11 @@ try:
         send_private_lobby_message,
     )
     from backend.bots import BOT_NAMES
-    from backend.admin_ops import (ROLES, ROLE_RANK, admin_audit_activity_visible, has_admin_permission,
-                                   admin_lobby_projection, is_bootstrap_admin, role_change_denial)
+    from backend.admin_ops import (ROLES, ROLE_RANK, ASSIGNABLE_STAFF_ROLES, LEGACY_ROLE_FOR_STAFF, STAFF_ROLE_LABELS,
+                                   has_admin_permission, admin_lobby_projection, is_bootstrap_admin,
+                                   resolve_staff_role, role_change_denial, staff_permissions,
+                                   staff_role_change_denial)
+    from backend import staff_roles
     from backend.durable import durable
     from backend.env_scope import scoped_query
     from backend.settlement import RECOVERY_INTERVAL
@@ -66,11 +70,15 @@ except ModuleNotFoundError:
     from session_guard import (SESSION_REPLACED_CODE, SESSION_REPLACED_MESSAGE, SessionGuard,
                                SessionInvalid, SessionReplaced, SessionUnavailable)
     from game_service import (Hub, GameService, EMOJIS, now_iso, DEFAULT_TURN_DURATION,
-                              PUBLIC_TURN_DURATION, TurnDuration, SpectatorHub)
+                              PUBLIC_TURN_DURATION, TurnDuration, SpectatorHub, MatchNotLive,
+                              SeatedAdministrator, require_supervisable, MatchPaused)
     from spectator import spectator_invite_hash, public_game_card, SpectatorAccessError
     from progression import achievement_cards, bidding_view, ensure_streak_history, public_progression
-    from admin_ops import (ROLES, ROLE_RANK, admin_audit_activity_visible, has_admin_permission,
-                           admin_lobby_projection, is_bootstrap_admin, role_change_denial)
+    from admin_ops import (ROLES, ROLE_RANK, ASSIGNABLE_STAFF_ROLES, LEGACY_ROLE_FOR_STAFF, STAFF_ROLE_LABELS,
+                           has_admin_permission, admin_lobby_projection, is_bootstrap_admin,
+                           resolve_staff_role, role_change_denial, staff_permissions,
+                           staff_role_change_denial)
+    import staff_roles
     from durable import durable
     from env_scope import scoped_query
     from settlement import RECOVERY_INTERVAL
@@ -86,6 +94,13 @@ except ModuleNotFoundError:
         load_private_lobby_history,
         send_private_lobby_message,
     )
+
+import audit_chain  # noqa: E402 - the same module instance game_service.py uses
+import maintenance  # noqa: E402
+import match_pause  # noqa: E402
+import server_heartbeat  # noqa: E402
+import admin_supervision  # noqa: E402
+from engine import GameError  # noqa: E402 - the same module instance game_service.py uses
 
 client = AsyncIOMotorClient(os.environ['MONGO_URL'])
 db = client[os.environ['DB_NAME']]
@@ -138,8 +153,14 @@ INDEXES: dict[str, list[IndexModel]] = {
               IndexModel([("env", ASCENDING), ("status", ASCENDING), ("updated_at", DESCENDING)], name="env_status_updated"),
               # Settlements to retry (see settlement.py).
               IndexModel([("env", ASCENDING), ("settlement.status", ASCENDING), ("settlement.next_attempt_at", ASCENDING)],
-                         name="env_settlement_due")],
+                         name="env_settlement_due"),
+              # Administrative cancellations, newest first (Admin > Live matches > Cancellations).
+              IndexModel([("env", ASCENDING), ("cancel_kind", ASCENDING), ("cancelled_at", DESCENDING)],
+                         name="env_cancel_kind_cancelled", partialFilterExpression={"cancel_kind": {"$exists": True}})],
     "admin_audit_logs": [IndexModel([("env", ASCENDING), ("timestamp", DESCENDING)], name="env_timestamp_desc"),
+                         # One record per chain position (audit_chain.py); v1.1.0 records have no seq.
+                         IndexModel([("env", ASCENDING), ("seq", DESCENDING)], name="env_seq_unique", unique=True,
+                                    partialFilterExpression={"seq": {"$exists": True}}),
                          IndexModel([("env", ASCENDING), ("admin_id", ASCENDING), ("timestamp", DESCENDING)], name="env_admin_timestamp")],
     "spectator_sessions": [IndexModel([("env", ASCENDING), ("game_id", ASCENDING), ("user_id", ASCENDING)], name="env_game_user_unique", unique=True),
                            # MongoDB TTL indexes must be single-field. Expiry applies to each session independently.
@@ -148,6 +169,14 @@ INDEXES: dict[str, list[IndexModel]] = {
     "matches": [IndexModel([("env", ASCENDING), ("player_ids", ASCENDING), ("finished_at", DESCENDING)], name="env_player_finished"),
                 IndexModel([("env", ASCENDING), ("finished_at", DESCENDING)], name="env_finished_at_desc"),
                 IndexModel([("env", ASCENDING), ("game_id", ASCENDING)], name="env_game_id_unique", unique=True)],
+    # Informational history rows of administratively cancelled matches (settlement.py, "cancellation" step).
+    # Phase 2B: an administrator's pause request, stored before the match is paused (see apply_pause_requests).
+    "match_pause_requests": [IndexModel([("env", ASCENDING), ("id", ASCENDING)], name="env_id_unique", unique=True),
+                             IndexModel([("env", ASCENDING), ("status", ASCENDING), ("game_id", ASCENDING)],
+                                        name="env_status_game")],
+    "cancelled_matches": [IndexModel([("env", ASCENDING), ("game_id", ASCENDING)], name="env_game_id_unique", unique=True),
+                          IndexModel([("env", ASCENDING), ("player_ids", ASCENDING), ("cancelled_at", DESCENDING)],
+                                     name="env_player_cancelled")],
     "chat_messages": [
         IndexModel([("env", ASCENDING), ("room_code", ASCENDING), ("ts", DESCENDING)], name="env_room_ts"),
         IndexModel(
@@ -184,6 +213,7 @@ SETTLEMENT_UNIQUE_INDEXES = {
     "users": ("env", "user_id"), "games": ("env", "id"), "matches": ("env", "game_id"),
     "coin_ledger": ("env", "user_id", "key"), "medal_awards": ("env", "user_id", "key"),
     "progression_events": ("env", "user_id", "id"),
+    "cancelled_matches": ("env", "game_id"),
 }
 
 
@@ -373,7 +403,12 @@ try:
     SPECTATOR_LIMIT = max(1, int(os.environ.get("SPECTATOR_LIMIT", "100")))
 except ValueError:
     SPECTATOR_LIMIT = 100
-spectator_hub = SpectatorHub(max_per_game=SPECTATOR_LIMIT)
+try:
+    ADMIN_SPECTATOR_LIMIT = max(1, int(os.environ.get("ADMIN_SPECTATOR_LIMIT", "5")))
+except ValueError:
+    ADMIN_SPECTATOR_LIMIT = 5
+# Administrators watching have their own limit and never use or block an ordinary spectator place.
+spectator_hub = SpectatorHub(max_per_game=SPECTATOR_LIMIT, max_admins_per_game=ADMIN_SPECTATOR_LIMIT)
 games = GameService(db, hub, spectator_hub=spectator_hub, env=ENV)
 wallet = Wallet(db, hub, env=ENV)
 games.wallet = wallet
@@ -385,8 +420,8 @@ lobby_chat_limiter = LobbyChatRateLimiter()
 async def _voice_load_user(user_id):
     """Return only the profile fields needed for presence after rechecking account access."""
     user = await db.users.find_one({"user_id": user_id, **IN_ENV}, {
-        "_id": 0, "username": 1, "display_name": 1, "avatar_color": 1, "avatar_icon": 1,
-        "role": 1, "account_status": 1, "account_restriction": 1,
+        "_id": 0, "user_id": 1, "username": 1, "display_name": 1, "avatar_color": 1, "avatar_icon": 1,
+        "role": 1, "staff_role": 1, "account_status": 1, "account_restriction": 1,
     })
     if not user or not user.get("username"):
         return None
@@ -397,9 +432,20 @@ async def _voice_load_user(user_id):
 
 voice_service = VoiceService(
     db, games, env=ENV, load_user=_voice_load_user,
-    has_spectate_permission=lambda role: has_admin_permission(role, "admin:spectate"),
+    has_spectate_permission=lambda user: member_can(user or {}, "admin:spectate"),
+    has_voice_permission=lambda user: member_can(user or {}, "admin:voice"),
 )
 games.on_game_end = voice_service.close_game
+games.new_match_hold = lambda: _maintenance_hold_for_new_match()  # Phase 2B: see run_pause_pass
+
+
+async def _privileged_grant_ended(kind, uid, grant):
+    """An admin voice grant ended (hidden, left, revoked, match over): that administrator leaves voice."""
+    if kind == "voice":
+        await voice_service.revoke_admin_member(uid, grant["game_id"])
+
+
+games.on_privileged_end = _privileged_grant_ended
 
 # ---------------- one active session per account ----------------
 WS_SESSION_REPLACED_CLOSE = 4409
@@ -565,6 +611,68 @@ async def audit_denied_admin_access(request: Request, call_next):
     return response
 
 
+@app.middleware("http")
+async def attach_request_id(request: Request, call_next):
+    # Server-generated only: a client-supplied ID could be used to forge links between audit records.
+    request_id = uuid.uuid4().hex
+    request.state.request_id = request_id
+    token = audit_chain.request_id_var.set(request_id)
+    try:
+        response = await call_next(request)
+    finally:
+        audit_chain.request_id_var.reset(token)
+    response.headers["X-Request-ID"] = request_id
+    return response
+
+
+# ---------------- recent authentication ----------------
+# Sensitive administrative actions need a sign-in confirmed within the last RECENT_AUTH_MINUTES,
+# read from the Clerk session token's fva claim ([first factor age, second factor age] in minutes,
+# -1 = never). The 403 body is Clerk's reverification hint, which useReverification() in the
+# frontend turns into Clerk's own "confirm it's you" dialog before it retries the request.
+RECENT_AUTH_MINUTES = 10
+
+
+class RecentAuthRequired(Exception):
+    pass
+
+
+def recent_auth_problem(claims) -> Optional[str]:
+    fva = (claims or {}).get("fva")
+    if (not isinstance(fva, (list, tuple)) or len(fva) != 2
+            or not all(isinstance(age, int) and not isinstance(age, bool) for age in fva)):
+        # Fail closed: without the claim the session's age cannot be proven.
+        return "Session verification age is unavailable"
+    first, second = fva
+    if first < 0 or second < -1:
+        # A session always has a verified first factor; -1 is the only "never" value.
+        return "Session verification age is invalid"
+    # Clerk's second_factor level: with a second factor (MFA) on the session it must be recent;
+    # without one (-1) the first factor must be recent.
+    age = first if second == -1 else second
+    if age >= RECENT_AUTH_MINUTES:
+        return "Recent verification required"
+    return None
+
+
+async def require_recent_auth(request: Request, actor_id: str, *, target_type="admin_api", target_id=None):
+    problem = recent_auth_problem(getattr(request.state, "session_claims", None))
+    if problem:
+        await audit_admin_denial(request, actor_id, target_type=target_type, target_id=target_id,
+                                 reason=problem, action="recent_auth_required")
+        raise RecentAuthRequired(problem)
+
+
+@app.exception_handler(RecentAuthRequired)
+async def recent_auth_required_response(_request: Request, exc: RecentAuthRequired):
+    return JSONResponse(status_code=403, content={
+        "detail": "Confirm your identity to continue",
+        "clerk_error": {"type": "forbidden", "reason": "reverification-error",
+                        "metadata": {"reverification": {"level": "second_factor",
+                                                        "afterMinutes": RECENT_AUTH_MINUTES}}},
+    })
+
+
 # ---------------- users & roles ----------------
 ROLES = list(ROLES)
 DEFAULT_ROLE = "member"
@@ -579,6 +687,28 @@ EMPTY_STATS = {"games_played": 0, "wins": 0, "losses": 0, "draws": 0, "rounds_wo
 def effective_role(role) -> str:
     role = RETIRED_ROLES.get(role, role)
     return role if role in ROLES else DEFAULT_ROLE
+
+
+# Staff role mode, loaded from MongoDB and reconciled at startup (staff_roles.py). Until the owner
+# in SUPER_ADMIN_USER_ID is confirmed, the platform keeps the v1.1.0 legacy roles.
+STAFF_STATE = {"migrated": False, "owner_user_id": None, "mode": "legacy", "status": "pending",
+               "message": "Owner check has not run yet"}
+
+
+def staff_role_of(user) -> Optional[str]:
+    return resolve_staff_role(user, migrated=STAFF_STATE["migrated"], owner_user_id=STAFF_STATE["owner_user_id"])
+
+
+def permissions_of(user) -> frozenset:
+    return staff_permissions(user, migrated=STAFF_STATE["migrated"], owner_user_id=STAFF_STATE["owner_user_id"])
+
+
+def member_can(member, permission) -> bool:
+    """Permission check for a member from current_member (or a stored user document)."""
+    permissions = member.get("permissions")
+    if permissions is None:
+        permissions = permissions_of(member)
+    return permission in permissions
 
 
 def _clerk_identity(user_id: str):
@@ -678,7 +808,9 @@ async def current_member(request: Request, user: dict = Depends(require_active_s
     member = await db.users.find_one({"user_id": uid, **IN_ENV}, {"_id": 0})
     if member is None or not member.get("role"):
         email, is_admin = await run_in_threadpool(_clerk_identity, uid)
-        role = "admin" if is_admin else DEFAULT_ROLE
+        # After the staff migration, administrators are appointed by the Super Admin only; the
+        # mutable ADMIN_EMAIL allowlist no longer grants access.
+        role = "admin" if is_admin and not STAFF_STATE["migrated"] else DEFAULT_ROLE
         await db.users.update_one({"user_id": uid, **IN_ENV, "role": {"$in": [None, ""]}},
                                    {"$set": {"role": role}})
         member = await db.users.find_one_and_update(
@@ -691,12 +823,14 @@ async def current_member(request: Request, user: dict = Depends(require_active_s
     if restriction:
         _health_admin_role_cache.pop(uid, None)
         raise HTTPException(status_code=403, detail=_restriction_message(restriction))
+    request.state.session_claims = user.get("claims")
     role = effective_role(member["role"])
-    if role == "admin":
+    permissions = permissions_of(member)
+    if "admin:system-health:read" in permissions:
         _health_admin_role_cache[uid] = time.monotonic() + HEALTH_ADMIN_ROLE_CACHE_TTL
     else:
         _health_admin_role_cache.pop(uid, None)
-    return {**member, "env": ENV, "role": role}
+    return {**member, "env": ENV, "role": role, "staff_role": staff_role_of(member), "permissions": permissions}
 
 
 def require_system_health_admin():
@@ -709,12 +843,14 @@ def require_system_health_admin():
         except PyMongoError as exc:
             cached_until = _health_admin_role_cache.get(uid, 0)
             if cached_until > time.monotonic():
-                return {"user_id": uid, "env": ENV, "role": "admin"}
+                # Only the permission that was verified recently, nothing else.
+                return {"user_id": uid, "env": ENV, "role": "admin",
+                        "permissions": frozenset({"admin:system-health:read"})}
             logger.warning("System health request denied for user %s because admin role cannot be verified (%s)",
                            uid, type(exc).__name__)
             raise HTTPException(status_code=503, detail="System diagnostics are unavailable") from None
 
-        if not has_admin_permission(member.get("role"), "admin:system-health:read"):
+        if not member_can(member, "admin:system-health:read"):
             await audit_admin_denial(request, uid, reason="Missing required permission")
             raise HTTPException(status_code=403, detail="Not allowed")
         return member
@@ -744,7 +880,7 @@ def require_permission(*permissions: str):
     async def check(request: Request, member: dict = Depends(current_member)) -> dict:
         if not allow_admin_request(member["user_id"]):
             raise HTTPException(status_code=429, detail="Too many administrative requests")
-        if not all(has_admin_permission(member.get("role"), permission) for permission in permissions):
+        if not all(member_can(member, permission) for permission in permissions):
             await audit_admin_denial(request, member["user_id"], reason="Missing required permission")
             raise HTTPException(status_code=403, detail="Not allowed")
         return member
@@ -762,7 +898,7 @@ def require_player_permission(permission: str):
                     action="player_moderation_denied",
                 )
             raise HTTPException(status_code=429, detail="Too many administrative requests")
-        if not has_admin_permission(member.get("role"), permission):
+        if not member_can(member, permission):
             await audit_admin_denial(
                 request, member["user_id"], target_type="player",
                 target_id=request.path_params.get("player_id"), reason="Missing required player permission",
@@ -809,6 +945,8 @@ async def me(member: dict = Depends(current_member)):
     # Every signed-in player gets a numeric medal balance (0 if none yet), which keeps ranking exact.
     await medals.ensure(member["user_id"])
     return {**public_user(member), "email": member.get("email"), "role": member["role"],
+            "staff_role": member.get("staff_role"), "staff_mode": STAFF_STATE["mode"],
+            "permissions": sorted(member.get("permissions") or ()),
             "active_game_id": g["id"] if g else None, "lobby_code": room["code"] if room else None,
             "coins": await wallet.ensure(member["user_id"]),
             # Your own full league progress (with the highest league ever reached).
@@ -946,7 +1084,7 @@ async def update_me(body: ProfileIn, member: dict = Depends(current_member)):
 
 async def current_member_by_id(uid):
     m = await db.users.find_one({"user_id": uid, **IN_ENV}, {"_id": 0})
-    return {**m, "role": effective_role(m.get("role"))}
+    return {**m, "role": effective_role(m.get("role")), "staff_role": staff_role_of(m), "permissions": permissions_of(m)}
 
 
 @api_router.get("/users/search")
@@ -1185,6 +1323,7 @@ async def create_room(body: RoomCreateIn, member: dict = Depends(player)):
     uid = member["user_id"]
     game = _room_game(body.game_type or DEFAULT_GAME_TYPE, is_public=False, stake=None)
     _check_target(game.id, body.target)
+    refuse_new_play()
     await ensure_free(uid)
     await leave_all_lobbies(uid)
     room = {"env": ENV, "code": await new_code(), "game_type": game.id, "host_id": uid, "is_public": False,
@@ -1239,6 +1378,7 @@ async def join_room(code: str, body: Optional[RoomJoinIn] = None, member: dict =
     _room_allowed(room)
     if room["status"] != "lobby":
         raise HTTPException(409, "That game has already started")
+    refuse_new_play()
     await ensure_free(uid)
     await leave_all_lobbies(uid)
     room = await db.rooms.find_one_and_update(
@@ -1271,11 +1411,16 @@ async def _dissolve_public(room, removed):
         tier = room.get("stake_tier") or "free"
         game_type = game_type_of(room)
         queue = _queue_for(tier, game_type)
-        for u in reversed(keep):
+        closed = maintenance_block_message()  # maintenance: nobody goes back to a queue
+        for u in reversed(keep if not closed else ()):
             if _queued_key(u) is None:
                 queue.insert(0, u)
     finally:
         mm_forming -= transit  # no await since the queue insert: the players are always counted
+    if closed:
+        await hub.send_many(keep, {"type": "matchmaking_closed", "code": room["code"], "message": closed})
+        await hub.send_many(list(removed), {"type": "room_left", "code": room["code"]})
+        return
     await hub.send_many(keep, {"type": "requeued", "code": room["code"]})
     await hub.send_many(list(removed), {"type": "room_left", "code": room["code"]})
     await _try_match(tier=tier, game_type=game_type)
@@ -1482,7 +1627,7 @@ async def _start(room):
 
 
 async def _start_claimed(room):
-    refuse_if_draining()
+    refuse_new_play()
     # A player can still be in an unfinished match of a game this release does not load (active_game_for
     # cannot see it). Checked before the claim, so an error here never leaves the room "starting".
     for uid in room.get("seats") or ():
@@ -1500,6 +1645,12 @@ async def _start_claimed(room):
     if drain_seconds_left() > 0:
         await _release_start_claim(room["code"])
         raise HTTPException(503, DRAIN_MESSAGE)
+    # The same for maintenance, which can also be switched on by the server-console tool in another
+    # process: read the stored state now, after the claim. Unreadable: refused (fail closed).
+    refusal = await maintenance_refusal_after_claim()
+    if refusal:
+        await _release_start_claim(room["code"])
+        raise HTTPException(503, refusal)
     # The readiness check before the claim can be stale: a player may have left or a bot may have been
     # removed in between. Re-validate the claimed snapshot, which no lobby edit can change any more.
     if not _all_ready(room):
@@ -1653,6 +1804,7 @@ async def add_bot(code: str, member: dict = Depends(player)):
         raise HTTPException(409, "Bots can't join stake tables")
     if None not in room["seats"]:
         raise HTTPException(409, "Room is full")
+    refuse_new_play()
     bots = room.get("bots") or {}
     taken = {b["username"] for b in bots.values()}
     name = next(f"Bot {n}" for n in BOT_NAMES if f"Bot {n}" not in taken)
@@ -1770,6 +1922,393 @@ def refuse_if_draining():
         raise HTTPException(503, DRAIN_MESSAGE)
 
 
+# ---------------- persistent administrative maintenance (maintenance.py) ----------------
+# Separate from the restart drain above: the drain is in memory, set by deploy.sh and lapses on its own;
+# maintenance is stored in MongoDB, set by an administrator and only ever ended by one. Neither changes
+# the other. While either is in force no new match can begin; matches already running are never touched.
+MAINTENANCE = {
+    "doc": None,          # the last document read (maintenance.normalize)
+    "loaded": False,      # False until it was read once: new matches are refused (fail closed)
+    "closing": False,     # an administrator's activation is being stored right now
+    "announced": None,    # (rev, effective state) last broadcast to players
+    "read_failures": 0,   # consecutive failed background reads
+    "last_read_at": None,
+}
+MAINTENANCE_POLL_SECONDS = 2
+MAINTENANCE_UNKNOWN_MESSAGE = "New matches are briefly unavailable. Please try again in a moment."
+maintenance_lock = asyncio.Lock()
+
+
+def maintenance_block_message():
+    """The maintenance reason new matches are refused now, or None. Uses the copy in memory."""
+    if not MAINTENANCE["loaded"]:
+        return MAINTENANCE_UNKNOWN_MESSAGE
+    doc = MAINTENANCE["doc"]
+    if MAINTENANCE["closing"] or maintenance.effective(doc) == "active":
+        return maintenance.player_message(doc)
+    return None
+
+
+def new_play_block():
+    """Why no new match can begin now (maintenance first, then the restart drain), or None."""
+    return maintenance_block_message() or (DRAIN_MESSAGE if drain_seconds_left() > 0 else None)
+
+
+def refuse_new_play():
+    """For every entry point that leads to a new match: room creation, joining, bots, matchmaking, starts."""
+    message = maintenance_block_message()
+    if message:
+        raise HTTPException(503, message)
+    refuse_if_draining()
+
+
+async def maintenance_refusal_after_claim():
+    """The authoritative check after a start has stored its room claim: the activation flag in this
+    process, then the stored document itself (so a change made by the server-console tool counts at once).
+    If the document cannot be read the start is refused (fail closed). Returns the refusal or None.
+
+    A start that passes here had stored its claim before any activation began, so it is one of the
+    matches already in progress, which maintenance never stops."""
+    message = maintenance_block_message()
+    if message:
+        return message
+    try:
+        doc = await maintenance.load(db.admin_state, ENV)
+    except Exception as exc:  # noqa: BLE001 - fail closed for new matches only
+        logger.warning("maintenance state unreadable: a match start was refused (%s)", type(exc).__name__)
+        return MAINTENANCE_UNKNOWN_MESSAGE
+    if maintenance.effective(doc) == "active":
+        return maintenance.player_message(doc)
+    return maintenance_block_message()
+
+
+def platform_status():
+    """Public: whether new matches can begin, and why not. Never anything about a particular player."""
+    block = new_play_block()
+    if MAINTENANCE["loaded"]:
+        view = maintenance.public_view(MAINTENANCE["doc"])
+        if MAINTENANCE["closing"] and view["state"] != "active":
+            view = {**view, "state": "active"}
+    else:
+        view = {"state": "unknown", "reason": None, "starts_at": None, "expected_end": None}
+    return {"maintenance": view, "draining": drain_seconds_left() > 0, "matchmaking_open": block is None,
+            "message": block, "server_time": maintenance.now_iso()}
+
+
+async def broadcast_platform_state():
+    message = {"type": "platform_state", **platform_status()}
+    await hub.send_many([uid for uid, sockets in list(hub.sockets.items()) if sockets], message)
+
+
+async def close_matchmaking_for_maintenance():
+    """Maintenance began: empty every matchmaking queue (no coins are held while queued) and close the
+    public lobbies that have not started, telling the players why. Their seats are not requeued."""
+    message = maintenance_block_message() or maintenance.player_message(MAINTENANCE["doc"])
+    async with mm_lock:
+        queued = []
+        for _game_type, _tier, queue in _all_queues():
+            queued.extend(queue)
+            queue.clear()
+    if queued:
+        await hub.send_many(queued, {"type": "matchmaking_closed", "message": message})
+    async for room in db.rooms.find(scoped_query({"status": "lobby", "is_public": True}, ENV), {"_id": 0}):
+        try:
+            await _dissolve_public(room, set())
+        except Exception as exc:  # noqa: BLE001 - the ready deadline closes it later anyway
+            logger.warning("a public lobby could not be closed for maintenance (%s)", type(exc).__name__)
+
+
+async def apply_maintenance_doc(doc):
+    """Use ``doc`` from now on; tell every connected player when what they see changes."""
+    MAINTENANCE.update(doc=doc, loaded=True, read_failures=0, last_read_at=maintenance.now_iso())
+    _start_pause_pass()  # the running matches follow the stored mode (drain or pause)
+    state = maintenance.effective(doc)
+    key = (doc["rev"], state)
+    previous = MAINTENANCE["announced"]
+    if key == previous:
+        return
+    MAINTENANCE["announced"] = key
+    try:
+        await broadcast_platform_state()
+    except Exception as exc:  # noqa: BLE001 - players also read /platform/status
+        logger.warning("maintenance notice could not be sent (%s)", type(exc).__name__)
+    if state == "active" and (previous is None or previous[1] != "active"):
+        await close_matchmaking_for_maintenance()
+    elif state == "operational" and previous is not None and previous[1] == "active" and not drain_seconds_left():
+        task = asyncio.create_task(_rematch_queues())
+        _drain_tasks.add(task)
+        task.add_done_callback(_drain_tasks.discard)
+
+
+def _maintenance_actor(admin):
+    if admin is None:
+        return {"user_id": None, "username": None, "source": "server"}
+    return {"user_id": admin["user_id"], "username": admin.get("username"), "source": "admin"}
+
+
+def _maintenance_audit_value(doc):
+    return {key: doc.get(key) for key in ("state", "rev", "reason", "starts_at", "expected_end", "mode")}
+
+
+async def change_maintenance(action, admin, *, expected_rev=None, reason=None, starts_at=None, expected_end=None,
+                             mode=None):
+    """One administrator change, audited first, stored by compare-and-set. Returns the new document."""
+    async with maintenance_lock:
+        try:
+            doc = await maintenance.load(db.admin_state, ENV)
+        except Exception:
+            raise HTTPException(503, "The maintenance state cannot be read right now. Nothing was changed.")
+        if expected_rev is not None and expected_rev != doc["rev"]:
+            raise HTTPException(409, "The maintenance state was changed meanwhile. Reload and try again.")
+        try:
+            fields = maintenance.planned(doc, action, reason=reason, starts_at=starts_at, expected_end=expected_end,
+                                         actor=_maintenance_actor(admin), mode=mode)
+        except maintenance.InvalidChange as exc:
+            raise HTTPException(409 if "already" in str(exc) or "not scheduled" in str(exc) else 400, str(exc))
+        admin_id = admin["user_id"] if admin else None
+        # Audit first: if the record cannot be written, nothing changes.
+        await games.audit_admin(admin_id, "maintenance_change_requested", target_type="maintenance", target_id=ENV,
+                                reason=reason, previous_value=_maintenance_audit_value(doc),
+                                new_value={"action": action, **{k: fields.get(k) for k in ("state", "starts_at", "expected_end", "mode")}})
+        closing = fields.get("state") == "active"
+        if closing:
+            MAINTENANCE["closing"] = True  # before the write: see maintenance_refusal_after_claim
+        try:
+            new = await maintenance.store(db.admin_state, ENV, doc["rev"], fields)
+        except maintenance.StaleRevision:
+            MAINTENANCE["closing"] = False
+            raise HTTPException(409, "The maintenance state was changed meanwhile. Reload and try again.")
+        except Exception:
+            # Unknown whether it was stored: read it back before letting new matches through again.
+            try:
+                await apply_maintenance_doc(await maintenance.load(db.admin_state, ENV))
+            except Exception:
+                MAINTENANCE["loaded"] = MAINTENANCE["loaded"] and not closing
+            MAINTENANCE["closing"] = False
+            await _audit_quietly(admin_id, "maintenance_change_failed", reason="The change could not be confirmed")
+            raise HTTPException(503, "The change could not be confirmed. Reload to see the current state.")
+        await apply_maintenance_doc(new)
+        MAINTENANCE["closing"] = False
+    names = {"schedule": "maintenance_scheduled", "activate": "maintenance_activated", "update": "maintenance_updated",
+             "pause_all": "maintenance_pause_all", "resume_all": "maintenance_resume_all",
+             "reopen": "maintenance_reopened" if doc["state"] == "active" or maintenance.effective(doc) == "active"
+             else "maintenance_schedule_cancelled"}
+    await _audit_quietly(admin_id, names[action], previous_value=_maintenance_audit_value(doc),
+                         new_value=_maintenance_audit_value(new), reason=reason)
+    return new
+
+
+async def _audit_quietly(admin_id, action, **fields):
+    try:
+        await games.audit_admin(admin_id, action, target_type="maintenance", target_id=ENV, **fields)
+    except Exception:
+        logger.exception("failed to record %s", action)
+
+
+async def maintenance_worker():
+    """Reads the stored state every few seconds (changes made by the server-console tool, or by another
+    process) and stores that a scheduled window has begun. The start time is enforced by
+    maintenance.effective whether or not this has run yet."""
+    while True:
+        try:
+            doc = await maintenance.load(db.admin_state, ENV)
+            if doc["state"] == "scheduled" and maintenance.effective(doc) == "active":
+                async with maintenance_lock:
+                    doc = await maintenance.load(db.admin_state, ENV)
+                    if doc["state"] == "scheduled" and maintenance.effective(doc) == "active":
+                        try:
+                            doc = await maintenance.store(db.admin_state, ENV, doc["rev"],
+                                                          maintenance.planned(doc, "start_due", actor=_maintenance_actor(None)))
+                            await _audit_quietly(None, "maintenance_started", new_value=_maintenance_audit_value(doc),
+                                                 reason="Scheduled start reached")
+                        except maintenance.StaleRevision:
+                            doc = await maintenance.load(db.admin_state, ENV)
+            await apply_maintenance_doc(doc)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the copy in memory stays; match starts read the database
+            MAINTENANCE["read_failures"] += 1
+            if MAINTENANCE["read_failures"] in (1, 30):
+                logger.warning("maintenance state could not be read (%s)", type(exc).__name__)
+        try:
+            await games.retry_pause_writes()
+            if STARTUP["matches_loaded"]:
+                await apply_pause_requests()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - tried again on the next round
+            logger.warning("pause repair could not run (%s)", type(exc).__name__)
+        await asyncio.sleep(MAINTENANCE_POLL_SECONDS)
+
+
+# ---------------- maintenance pause of running matches (Phase 2B) ----------------
+# The stored maintenance document says what running matches must do (maintenance.desired_mode). A pass makes
+# every loaded match follow it, one match at a time under that match's lock; it runs after every change and on
+# every worker round, so an interrupted pass (a crash, a restart) is completed by the next one. Each change is
+# checked against the newest document just before it is written, so a pass begun before maintenance switched
+# back to drain or operational never applies. Until the document has been read once, nothing is changed:
+# matches stored as paused stay paused (fail closed).
+PAUSE_PROGRESS = {"desired": "drain", "rev": None, "eligible": 0, "paused": [], "pending": [], "failed": [],
+                  "held": [], "recovering": [], "complete": True, "updated_at": None}
+STARTUP = {"matches_loaded": False}
+
+# ---------------- shared server heartbeat (restart recovery, server_heartbeat.py) ----------------
+# One document per environment, never one per match. Until the previous backend's document has been read, this
+# backend writes none of its own and every match stays held (fail closed).
+HEARTBEAT = {"boot_id": str(uuid.uuid4()), "known": False, "owned": False, "ref": None, "why": None,
+             "carried": 0, "failures": 0, "last_ok": None}
+
+
+async def read_previous_heartbeat():
+    """Read the previous backend's heartbeat, tell the game service when it stopped, then write ours.
+    Raises when the previous document cannot be read (nothing is written then)."""
+    hb_id = server_heartbeat.key(ENV)
+    doc = await db.admin_state.find_one({"_id": hb_id})
+    ref, carried, why = server_heartbeat.previous_stop(doc, games.clock())
+    # Every match in progress is held at this start and measured from its reference: our first document lists
+    # them all (also those not loaded yet), so a crash before they are recovered reuses the same references.
+    ids = [d["id"] async for d in db.games.find(scoped_query({"status": "active"}, ENV), {"_id": 0, "id": 1})]
+    carry = {gid: carried.get(gid, ref) for gid in ids if carried.get(gid, ref) is not None}
+    carry.update(games.held_references())
+    games.resolve_restart(ref, carried)
+    HEARTBEAT.update(known=True, ref=ref, why=why, carried=len(carried))
+    logger.info("restart recovery: previous backend %s (%s)", "stopped at " + server_heartbeat.iso(ref) if ref else "unknown", why)
+    await write_own_heartbeat(carry)
+
+
+async def write_own_heartbeat(carry=None):
+    """Replace the previous document with this backend's (only after it was read)."""
+    hb_id = server_heartbeat.key(ENV)
+    if carry is None:
+        carry = games.held_references()
+    doc = server_heartbeat.fresh(ENV, HEARTBEAT["boot_id"], games.clock(), carry)
+    # Every field is set: the previous backend's document is fully replaced (it was read first).
+    await db.admin_state.update_one({"_id": hb_id}, {"$set": doc}, upsert=True)
+    HEARTBEAT.update(owned=True, failures=0, last_ok=server_heartbeat.iso(games.clock()))
+
+
+async def beat(**extra):
+    """One heartbeat: this backend is alive now, and which matches it still holds after its restart."""
+    now = server_heartbeat.iso(games.clock())
+    result = await db.admin_state.update_one(
+        {"_id": server_heartbeat.key(ENV), "boot_id": HEARTBEAT["boot_id"]},
+        {"$set": {"alive_at": now, "carry": server_heartbeat.carry_of(games.held_references()), **extra}})
+    if not result.matched_count:
+        HEARTBEAT["owned"] = False  # replaced meanwhile (only one backend may run): written again next round
+        raise RuntimeError("the heartbeat belongs to another backend")
+    HEARTBEAT.update(failures=0, last_ok=now)
+
+
+async def stop_gracefully():
+    """Hold every match (nothing moves after this), then store the shutdown time. If it cannot be stored, the
+    last beat is used at the next start (the credit is then slightly smaller, never larger)."""
+    carry = games.held_references()
+    try:
+        await games.halt_all()
+        if HEARTBEAT["owned"]:
+            stopped = server_heartbeat.iso(games.clock())
+            await db.admin_state.update_one(
+                {"_id": server_heartbeat.key(ENV), "boot_id": HEARTBEAT["boot_id"]},
+                {"$set": {"stopped_at": stopped, "alive_at": stopped, "carry": server_heartbeat.carry_of(carry)}})
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("shutdown time not stored (%s): the last heartbeat is used", type(exc).__name__)
+
+
+async def heartbeat_worker():
+    while True:
+        try:
+            if not HEARTBEAT["known"]:
+                await read_previous_heartbeat()
+            elif not HEARTBEAT["owned"]:
+                await write_own_heartbeat()
+            else:
+                await beat()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the last confirmed beat stays (the next start credits less)
+            HEARTBEAT["failures"] += 1
+            if HEARTBEAT["failures"] in (1, 30):
+                logger.warning("server heartbeat not stored (%s)", type(exc).__name__)
+        await asyncio.sleep(server_heartbeat.INTERVAL)
+_pause_pass_lock = asyncio.Lock()
+_pause_pass_tasks = set()
+_last_pause_failures = set()
+
+
+def _desired_pause():
+    """(mode, rev, hold) from the document in memory, or None while it is unknown."""
+    if not MAINTENANCE["loaded"] or MAINTENANCE["doc"] is None:
+        return None
+    doc = MAINTENANCE["doc"]
+    mode = maintenance.desired_mode(doc)
+    hold = {"reason": doc.get("reason") or maintenance.DEFAULT_REASON, "maintenance_rev": doc["rev"]} if mode == "pause" else None
+    return mode, doc["rev"], hold
+
+
+def _maintenance_hold_for_new_match():
+    wanted = _desired_pause()
+    return wanted[2] if wanted and wanted[0] == "pause" else None
+
+
+def _start_pause_pass():
+    if _pause_pass_lock.locked():
+        return  # the running pass re-reads the document before each match; the worker runs it again
+    try:
+        task = asyncio.create_task(run_pause_pass())
+    except RuntimeError:
+        return
+    _pause_pass_tasks.add(task)
+    task.add_done_callback(_pause_pass_tasks.discard)
+
+
+async def run_pause_pass():
+    global _last_pause_failures
+    async with _pause_pass_lock:
+        wanted = _desired_pause()
+        if wanted is None:
+            return PAUSE_PROGRESS
+        mode, rev, hold = wanted
+
+        def still_wanted():
+            now = _desired_pause()
+            return now is not None and now[0] == mode
+
+        progress = await games.reconcile_maintenance(hold, still_wanted)
+        # Matches held since the restart continue only now that the maintenance state is applied: in pause mode
+        # once their maintenance hold is placed (stored, or frozen in memory and retried), in drain mode at once.
+        for gid in sorted(gid for gid, g in games.games.items() if match_pause.recovering(g)):
+            if not still_wanted():
+                break
+            game = games.games.get(gid)
+            if mode == "pause" and game and game.get("status") == "active" and "maintenance" not in match_pause.holds(game):
+                continue  # not paused yet: stays held, the next pass tries again
+            try:
+                await games.end_recovery(gid)
+            except Exception as exc:  # noqa: BLE001 - still held; the next pass tries again
+                logger.warning("match %s stays held after the restart (%s)", gid, type(exc).__name__)
+        active = [g for g in games.games.values() if g.get("status") == "active"]
+        held = sorted(g["id"] for g in active if "maintenance" in match_pause.holds(g))
+        confirmed = [gid for gid in held if gid not in games.pause_unsaved]
+        failed = sorted(set(progress["failed"]))
+        pending = sorted({g["id"] for g in active} - set(confirmed) - set(failed)) if mode == "pause" else sorted(progress["pending"])
+        complete = (not pending and not failed and len(confirmed) == len(active)) if mode == "pause" else not held
+        recovering = sorted(g["id"] for g in active if match_pause.recovering(g))
+        complete = complete and not recovering
+        PAUSE_PROGRESS.update(desired=mode, rev=rev, eligible=len(active), paused=confirmed, pending=pending,
+                              failed=failed, held=held, recovering=recovering, complete=complete,
+                              updated_at=maintenance.now_iso())
+        if progress["changed"]:
+            await _audit_quietly(None, "maintenance_matches_paused" if mode == "pause" else "maintenance_matches_resumed",
+                                 new_value={"rev": rev, "affected": progress["changed"], "failed": failed,
+                                            "pending": len(pending)},
+                                 reason="Maintenance pause mode" if mode == "pause" else "Maintenance pause ended")
+        if failed and set(failed) != _last_pause_failures:
+            await _audit_quietly(None, "maintenance_pause_failures", new_value={"rev": rev, "mode": mode, "failed": failed},
+                                 reason="Some matches could not be changed yet; retried automatically")
+        _last_pause_failures = set(failed)
+        return PAUSE_PROGRESS
+
+
 def _queue_for(tier, game_type=DEFAULT_GAME_TYPE):
     tier = tier if tier in mm_stake_queues else "free"
     if game_type != DEFAULT_GAME_TYPE:
@@ -1820,16 +2359,18 @@ async def mm_join(body: Optional[MatchmakingJoinIn] = None, member: dict = Depen
     game_type = (body.game_type if body else None) or DEFAULT_GAME_TYPE
     if not matchmaking_open(game_type, ENV):
         _playable_game(game_type)  # raises 409
+    refuse_new_play()
     if await games.is_busy(uid):
         raise HTTPException(409, "You are already in an active game")
     if tier != "free":
         await _require_stake_seat(member, tier, game_type)
-    refuse_if_draining()
+    refuse_new_play()
     await leave_all_lobbies(uid)
     async with mm_lock:
         # Checked again under the lock with no await before the append, so a join can never land in a
-        # queue after the drain was switched on.
-        refuse_if_draining()
+        # queue after the drain or maintenance was switched on (maintenance empties the queues under
+        # this lock).
+        refuse_new_play()
         if _queued_key(uid) != (game_type, tier):
             _remove_from_queues(uid)
             _queue_for(tier, game_type).append(uid)
@@ -1852,7 +2393,7 @@ async def _try_match(uid=None, tier="free", game_type=DEFAULT_GAME_TYPE):
         # While draining no public lobby is formed: requeued players stay in the queue, where the deploy
         # activity check counts them (a restart drops the in-memory queue anyway). A game that was switched
         # off meanwhile forms no new table either.
-        if len(queue) < game.seats or drain_seconds_left() > 0 or not matchmaking_open(game.id, ENV):
+        if len(queue) < game.seats or new_play_block() or not matchmaking_open(game.id, ENV):
             return None
         group = [queue.pop(0) for _ in range(game.seats)]
         mm_forming += len(group)
@@ -1940,7 +2481,10 @@ async def exit_game(game_id: str, member: dict = Depends(player)):
     game = await games.get(game_id)
     if not game or games.seat_of(game, member["user_id"]) is None:
         raise HTTPException(404, "Game not found")
-    await games.cancel(game_id, member["user_id"])
+    try:
+        await games.cancel(game_id, member["user_id"])
+    except MatchPaused as exc:
+        raise HTTPException(409, {"code": "match_paused", "message": str(exc)}) from None
     return {"ok": True, "status": "cancelled"}
 
 
@@ -1955,7 +2499,35 @@ async def match_history(username: Optional[str] = None, member: dict = Depends(p
         uid = u["user_id"]
     rows = await (db.matches.find({"player_ids": uid, **IN_ENV}, {"_id": 0, "profile_pending": 0})
                   .sort("finished_at", -1).limit(50).to_list(50))
+    if uid == member["user_id"]:
+        # Your own history also lists matches an administrator cancelled: informational only, never counted.
+        rows += await cancelled_history_rows(uid)
+        rows.sort(key=lambda row: row.get("finished_at") or row.get("cancelled_at") or "", reverse=True)
+        rows = rows[:50]
     return [hide_medal_balances(row, member["user_id"]) for row in rows]
+
+
+async def cancelled_history_rows(uid, limit=50):
+    """The player's informational "Cancelled by Administrator" rows, with their own refund and its
+    verified status (pending, refunded or under review). Other players' amounts are not included."""
+    rows = await (db.cancelled_matches.find({"player_ids": uid, **IN_ENV}, {"_id": 0, "plan_id": 0})
+                  .sort("cancelled_at", -1).limit(limit).to_list(limit))
+    if not rows:
+        return []
+    plans = {g["id"]: g.get("settlement") or {} async for g in db.games.find(
+        {"id": {"$in": [r["game_id"] for r in rows]}, **IN_ENV},
+        {"_id": 0, "id": 1, "settlement.status": 1, "settlement.players": 1})}
+    for row in rows:
+        plan = plans.get(row["game_id"]) or {}
+        amount = (row.pop("refunds", None) or {}).get(uid)
+        mine = next((p for p in plan.get("players") or [] if p.get("user_id") == uid), None)
+        if not amount:
+            row["refund"] = None
+        elif mine and mine.get("coin_action") == "refund":
+            row["refund"] = {"amount": amount, "status": refund_status(plan)}
+        else:
+            row["refund"] = {"amount": amount, "status": "under_review"}
+    return rows
 
 
 def hide_medal_balances(row, viewer_id):
@@ -2074,19 +2646,116 @@ async def wins_leaderboard(member: dict):
 class RoleIn(BaseModel):
     model_config = {"extra": "forbid"}
     role: str = Field(min_length=1, max_length=20)
+    # Optional for API compatibility; the admin interface always asks for one.
+    reason: Optional[str] = Field(None, max_length=300)
+
+
+def require_role_manager():
+    """Role changes: the role-management permission and a tight rate limit (recent sign-in is checked next)."""
+    async def check(request: Request, member: dict = Depends(current_member)) -> dict:
+        if not allow_admin_request(member["user_id"], "role-change", limit=10):
+            raise HTTPException(status_code=429, detail="Too many administrative requests")
+        if not member_can(member, "admin:roles:manage"):
+            await audit_admin_denial(request, member["user_id"], reason="Missing required permission")
+            raise HTTPException(status_code=403, detail="Not allowed")
+        return member
+    return check
+
+
+def _role_view(user):
+    staff = staff_role_of(user)
+    return staff if staff is not None else effective_role(user.get("role"))
 
 
 @api_router.get("/users")
-async def list_users(admin: dict = Depends(require_role("admin"))):
+async def list_users(admin: dict = Depends(require_permission("admin:administrators:read"))):
     people = await db.users.find(IN_ENV, {"_id": 0}).to_list(1000)
-    return {"roles": [r for r in ROLES if RANK[r] <= RANK[admin["role"]]],
-            "users": [{**public_user(p), "role": effective_role(p.get("role"))} for p in people]}
+    can_manage = member_can(admin, "admin:roles:manage")
+    if STAFF_STATE["migrated"]:
+        roles = list(ASSIGNABLE_STAFF_ROLES) if can_manage else []
+    else:
+        roles = [r for r in ROLES if RANK[r] <= RANK[admin["role"]]] if can_manage else []
+    return {"mode": STAFF_STATE["mode"], "can_manage": can_manage, "roles": roles,
+            "role_labels": STAFF_ROLE_LABELS if STAFF_STATE["migrated"] else {},
+            "owner_user_id": STAFF_STATE["owner_user_id"] if STAFF_STATE["migrated"] else None,
+            "users": [{**public_user(p), "role": _role_view(p)} for p in people]}
 
 
 @api_router.patch("/users/{user_id}/role")
-async def set_role(user_id: str, body: RoleIn, request: Request, admin: dict = Depends(require_role("admin"))):
+async def set_role(user_id: str, body: RoleIn, request: Request, admin: dict = Depends(require_role_manager())):
+    await require_recent_auth(request, admin["user_id"], target_type="player", target_id=user_id)
     async with admin_role_update_lock():
+        if STAFF_STATE["migrated"]:
+            return await _set_staff_role_locked(user_id, body, request, admin)
         return await _set_role_locked(user_id, body, request, admin)
+
+
+async def _revoke_lost_privileges(user_id, before, after):
+    _health_admin_role_cache.pop(user_id, None)
+    if "admin:spectate" in before and "admin:spectate" not in after:
+        await games.revoke_admin_spectators(user_id)
+        await voice_service.revoke_admin_user(user_id)
+        return
+    await _end_unpermitted_grants(user_id, after)
+
+
+async def _end_unpermitted_grants(user_id, permissions):
+    """End private-card and admin-voice access the account no longer has permission for."""
+    if "admin:cards:view" not in permissions:
+        await games._end_privileged(games.privileged.matching(uid=user_id, kind="cards"), "permission revoked")
+    if "admin:voice" not in permissions:
+        await games._end_privileged(games.privileged.matching(uid=user_id, kind="voice"), "permission revoked")
+        await voice_service.revoke_admin_user(user_id)
+
+
+async def _set_staff_role_locked(user_id: str, body: RoleIn, request: Request, admin: dict):
+    target = await db.users.find_one({"user_id": user_id, **IN_ENV}, {"_id": 0})
+    if target is None:
+        await audit_admin_denial(request, admin["user_id"], target_type="player", target_id=user_id,
+                                 reason="Role target not found", action="role_change_denied")
+        raise HTTPException(status_code=404, detail="Not found")
+    current = staff_role_of(target)
+    actor_permissions = admin.get("permissions")
+    if actor_permissions is None:
+        actor_permissions = permissions_of(admin)
+    denial = staff_role_change_denial(admin["user_id"], user_id, actor_permissions, current, body.role)
+    if denial:
+        await audit_admin_denial(request, admin["user_id"], target_type="player", target_id=user_id,
+                                 reason=denial, action="role_change_denied")
+        raise HTTPException(status_code=403, detail=denial)
+    legacy = LEGACY_ROLE_FOR_STAFF[body.role]
+    stamp = staff_roles.now_iso()
+    update = ({"$set": {"role": legacy, "staff_role_updated_at": stamp}, "$unset": {"staff_role": ""}}
+              if body.role == "member"
+              else {"$set": {"role": legacy, "staff_role": body.role, "staff_role_updated_at": stamp}})
+    reason = (body.reason or "").strip() or "Administrative role update"
+    await _audit_role_change_requested(admin, user_id, reason, current, body.role)
+    # Compare-and-set on what was read, so a concurrent change (another release) is never overwritten.
+    result = await db.users.update_one({"user_id": user_id, **IN_ENV, "role": target.get("role"),
+                                        "staff_role": target.get("staff_role")}, update)
+    if result.matched_count == 0:
+        await audit_admin_denial(request, admin["user_id"], target_type="player", target_id=user_id,
+                                 reason="Role changed concurrently", action="role_change_denied")
+        raise HTTPException(status_code=409, detail="The role changed meanwhile; reload and try again")
+    after_doc = {**target, "role": legacy, "staff_role": None if body.role == "member" else body.role}
+    await _revoke_lost_privileges(user_id, permissions_of(target), permissions_of(after_doc))
+    await _audit_role_changed(admin, user_id, reason, current, body.role)
+    return {"user_id": user_id, "role": body.role}
+
+
+async def _audit_role_change_requested(admin, user_id, reason, previous, new):
+    # Written before the change. If it cannot be written the change is not made (the error propagates).
+    await games.audit_admin(admin["user_id"], "role_change_requested", target_type="player", target_id=user_id,
+                            reason=reason, previous_value=previous, new_value=new)
+
+
+async def _audit_role_changed(admin, user_id, reason, previous, new):
+    # The change is already stored and the request record exists; a failure here is logged, not raised.
+    try:
+        await games.audit_admin(admin["user_id"], "role_changed", target_type="player", target_id=user_id,
+                                reason=reason, previous_value=previous, new_value=new)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("role change stored; completion audit record failed (%s)", type(exc).__name__)
 
 
 async def _set_role_locked(user_id: str, body: RoleIn, request: Request, admin: dict):
@@ -2103,19 +2772,15 @@ async def _set_role_locked(user_id: str, body: RoleIn, request: Request, admin: 
         await audit_admin_denial(request, admin["user_id"], target_type="player", target_id=user_id,
                                  reason=denial, action="role_change_denied")
         raise HTTPException(status_code=409 if denial == "Keep at least one admin" else 403, detail=denial)
+    reason = (body.reason or "").strip() or "Administrative role update"
+    await _audit_role_change_requested(admin, user_id, reason, current_role, body.role)
     result = await db.users.update_one({"user_id": user_id, **IN_ENV}, {"$set": {"role": body.role}})
     if result.matched_count == 0:
         await audit_admin_denial(request, admin["user_id"], target_type="player", target_id=user_id,
                                  reason="Role target not found", action="role_change_denied")
         raise HTTPException(status_code=404, detail="Not found")
-    _health_admin_role_cache.pop(user_id, None)
-    if (has_admin_permission(current_role, "admin:spectate")
-            and not has_admin_permission(body.role, "admin:spectate")):
-        await games.revoke_admin_spectators(user_id)
-        await voice_service.revoke_admin_user(user_id)
-    await games.audit_admin(admin["user_id"], "role_changed", target_type="player", target_id=user_id,
-                            reason="Administrative role update", previous_value=current_role,
-                            new_value=body.role)
+    await _revoke_lost_privileges(user_id, permissions_of(target), permissions_of({**target, "role": body.role}))
+    await _audit_role_changed(admin, user_id, reason, current_role, body.role)
     return {"user_id": user_id, "role": body.role}
 
 
@@ -2407,14 +3072,14 @@ async def admin_player_detail(player_id: str, admin: dict = Depends(require_play
             and math.isfinite(duration_total) and duration_total >= 0):
         average_duration = duration_total / duration_count
 
-    can_view_moderation = has_admin_permission(admin.get("role"), "player:moderate")
+    can_view_moderation = member_can(admin, "player:moderate")
     moderation_history = [
         event for event in user.get("moderation_history", ())
         if can_view_moderation and isinstance(event, dict) and event.get("env") == ENV
     ]
     moderation_history.sort(key=lambda event: event.get("timestamp") or "", reverse=True)
     notes = []
-    if has_admin_permission(admin.get("role"), "player:notes:write"):
+    if member_can(admin, "player:notes:write"):
         notes = await db.admin_player_notes.find(
             {"target_user_id": player_id, **IN_ENV}, {"_id": 0, "id": 1, "target_user_id": 1,
              "author_id": 1, "content": 1, "created_at": 1, "env": 1},
@@ -2650,7 +3315,67 @@ async def admin_system_health(
             "implementation": "in_process_hub",
             "connected_clients": connected_clients,
         },
+        # Legacy mode means SUPER_ADMIN_USER_ID has not been confirmed yet (docs/admin-roles.md).
+        "staff_roles": {"mode": STAFF_STATE["mode"], "status": STAFF_STATE["status"],
+                        "message": STAFF_STATE["message"]},
     }
+
+
+AUDIT_FIELDS = ("timestamp", "action", "admin_id", "target_type", "target_id", "success", "reason",
+                "previous_value", "new_value", "request_id", "seq", "chain_error")
+_AUDIT_TEXT = re.compile(r"[A-Za-z0-9_:./@-]{1,128}")
+
+
+@api_router.get("/admin/audit-logs")
+async def admin_audit_logs(
+    admin: dict = Depends(require_permission("admin:audit:read")),
+    limit: int = Query(50, ge=1, le=200),
+    before: Optional[str] = Query(None, max_length=40),
+    action: Optional[str] = Query(None, max_length=128),
+    actor_id: Optional[str] = Query(None, max_length=128),
+    target_id: Optional[str] = Query(None, max_length=128),
+    success: Optional[bool] = None,
+):
+    """Newest first. Page with ``before`` = the last row's timestamp."""
+    query = dict(IN_ENV)
+    for field, value in (("action", action), ("admin_id", actor_id), ("target_id", target_id)):
+        if value:
+            if not _AUDIT_TEXT.fullmatch(value):
+                raise HTTPException(status_code=400, detail=f"Invalid {field} filter")
+            query[field] = value
+    if success is not None:
+        query["success"] = success
+    if before:
+        if _as_utc_datetime(before) is None:
+            raise HTTPException(status_code=400, detail="Invalid page cursor")
+        query["timestamp"] = {"$lt": before}
+    rows = await db.admin_audit_logs.find(query, {"_id": 0, **{field: 1 for field in AUDIT_FIELDS}}) \
+        .sort("timestamp", -1).limit(limit + 1).to_list(limit + 1)
+    more = len(rows) > limit
+    rows = rows[:limit]
+    actors = await users_by_ids({row.get("admin_id") for row in rows} | {row.get("target_id") for row in rows})
+    def name(uid):
+        user = actors.get(uid) or {}
+        return user.get("display_name") or user.get("username")
+    entries = [{
+        **{field: row.get(field) for field in AUDIT_FIELDS if field in row},
+        "actor_name": name(row.get("admin_id")) if row.get("admin_id") else "System",
+        "target_name": name(row.get("target_id")) if row.get("target_type") == "player" else None,
+        "chained": isinstance(row.get("seq"), int),
+    } for row in rows]
+    return {"entries": entries, "next_before": rows[-1]["timestamp"] if more and rows else None}
+
+
+@api_router.post("/admin/audit-logs/verify")
+async def verify_admin_audit_chain(admin: dict = Depends(require_permission("admin:audit:read"))):
+    if not allow_admin_request(admin["user_id"], "audit-verify", limit=6):
+        raise HTTPException(status_code=429, detail="Too many verification requests")
+    result = await audit_chain.verify(db.admin_audit_logs, ENV)
+    await games.audit_admin(admin["user_id"], "audit_chain_verified", target_type="admin_audit_logs",
+                            success=result["status"] == "ok",
+                            new_value={key: result[key] for key in ("status", "checked", "first_seq", "last_seq",
+                                                                     "unchained_records")})
+    return result
 
 
 @api_router.get("/admin/overview")
@@ -2690,7 +3415,7 @@ async def admin_overview(admin: dict = Depends(require_permission("admin:overvie
         db.rooms.find(IN_ENV, {"_id": 0, "is_public": 1, "status": 1, "created_at": 1}).sort("created_at", -1).limit(5).to_list(5),
         (db.admin_audit_logs.find(IN_ENV, {"_id": 0, "action": 1, "target_type": 1, "target_id": 1,
                                        "timestamp": 1, "success": 1, "reason": 1}).sort("timestamp", -1).limit(5).to_list(5)
-         if admin_audit_activity_visible(admin.get("role")) else asyncio.sleep(0, result=[])),
+         if member_can(admin, "admin:audit:read") else asyncio.sleep(0, result=[])),
     )
     days = [(chart_start.date() + timedelta(days=i)).isoformat() for i in range(14)]
     registrations = {row["_id"]: row["count"] for row in registration_rows}
@@ -2818,7 +3543,7 @@ async def admin_lobbies(
         items.sort(key=lambda item: item.get("created_at") or "", reverse=True)
     return {"items": items[offset:offset + limit], "total": len(items), "offset": offset, "limit": limit,
             "truncated": truncated,
-            "can_spectate": has_admin_permission(admin.get("role"), "admin:spectate")}
+            "can_spectate": member_can(admin, "admin:spectate")}
 
 
 @api_router.post("/admin/games/{game_id}/spectator-state")
@@ -2858,13 +3583,545 @@ async def internal_activity(request: Request):
     (Nginx also blocks /api/internal/)."""
     if not is_direct_loopback(request):
         raise HTTPException(404, "Not Found")
+    readiness = await deployment_readiness()
     return {
         "queued_players": _queued_players() + mm_forming,
         "active_games": sum(1 for g in games.games.values() if g.get("status") == "active"),
         "connected_players": sum(1 for sockets in hub.sockets.values() if sockets),
         "draining": drain_seconds_left() > 0,
         "drain_id": current_drain_id(),
+        # Added in v1.2.0 (deploy.sh reads only the fields above).
+        "maintenance_state": readiness["maintenance_state"],
+        "matchmaking_open": readiness["matchmaking_open"],
+        "starting_rooms": readiness["starting_rooms"],
+        "pending_settlements": readiness["pending_settlements"],
     }
+
+
+async def _count_or_none(name, query):
+    try:
+        return await getattr(db, name).count_documents(scoped_query(query, ENV))
+    except Exception:  # noqa: BLE001 - shown as unknown, never as zero
+        return None
+
+
+async def deployment_readiness():
+    """Everything that says whether a restart now would interrupt anybody. Counts only."""
+    active = [g for g in games.games.values() if g.get("status") == "active"]
+    by_game = {}
+    for g in active:
+        by_game[game_type_of(g)] = by_game.get(game_type_of(g), 0) + 1
+    starting = await _count_or_none("rooms", {"status": "starting"})
+    pending = await _count_or_none("games", {"settlement.status": "pending"})
+    review = await _count_or_none("games", {"settlement.status": "needs_review"})
+    state = maintenance.effective(MAINTENANCE["doc"]) if MAINTENANCE["loaded"] else "unknown"
+    queued = _queued_players() + mm_forming
+    quiet = not active and starting == 0 and queued == 0 and pending == 0
+    return {
+        "maintenance_state": state,
+        "matchmaking_open": new_play_block() is None,
+        "draining": drain_seconds_left() > 0,
+        "drain_seconds_left": drain_seconds_left(),
+        "active_games": len(active),
+        "active_games_by_game": by_game,
+        # Paused matches are still in progress: a restart never counts as safe because of a pause.
+        "paused_games": sum(1 for g in active if match_pause.frozen(g)),
+        "starting_rooms": starting,
+        "queued_players": queued,
+        "connected_players": sum(1 for sockets in hub.sockets.values() if sockets),
+        "pending_settlements": pending,
+        "settlements_in_review": review,
+        # Ready: new matches are held back by maintenance and nothing is in progress any more.
+        "ready_for_deployment": state == "active" and quiet,
+        "quiet": quiet,
+    }
+
+
+@api_router.get("/platform/status")
+async def get_platform_status():
+    """Public (no sign-in): whether new matches can begin, the maintenance notice and its countdown."""
+    return platform_status()
+
+
+class MaintenanceChangeIn(BaseModel):
+    action: Literal["schedule", "activate", "update", "reopen", "pause_all", "resume_all"]
+    mode: Optional[Literal["drain", "pause"]] = None
+    rev: int = Field(ge=0)
+    reason: Optional[str] = Field(default=None, max_length=maintenance.REASON_MAX)
+    starts_at: Optional[str] = Field(default=None, max_length=40)
+    expected_end: Optional[str] = Field(default=None, max_length=40)
+
+
+async def _maintenance_history(limit=50):
+    actions = ["maintenance_change_requested", "maintenance_scheduled", "maintenance_activated", "maintenance_updated",
+               "maintenance_reopened", "maintenance_schedule_cancelled", "maintenance_started",
+               "maintenance_change_failed"]
+    rows = await (db.admin_audit_logs.find({"env": ENV, "action": {"$in": actions[1:]}},
+                                           {"_id": 0, "action": 1, "admin_id": 1, "timestamp": 1, "reason": 1,
+                                            "new_value": 1, "previous_value": 1, "source": 1, "operator": 1})
+                  .sort("timestamp", -1).limit(limit).to_list(limit))
+    names = await users_by_ids([r["admin_id"] for r in rows if r.get("admin_id")])
+    for row in rows:
+        row["admin_username"] = (names.get(row.get("admin_id")) or {}).get("username")
+    return rows
+
+
+async def maintenance_admin_view():
+    try:
+        doc = await maintenance.load(db.admin_state, ENV)
+        readable = True
+    except Exception:  # noqa: BLE001
+        doc, readable = MAINTENANCE["doc"] or maintenance.blank(), False
+    return {
+        "maintenance": {**doc, "effective": maintenance.effective(doc)},
+        "readable": readable,
+        "process": {"loaded": MAINTENANCE["loaded"], "read_failures": MAINTENANCE["read_failures"],
+                    "last_read_at": MAINTENANCE["last_read_at"]},
+        "platform": platform_status(),
+        "readiness": await deployment_readiness(),
+        "history": await _maintenance_history(),
+        "can_manage": False,
+        "pause_progress": dict(PAUSE_PROGRESS),
+        "pause_enabled": match_pause_enabled(),
+    }
+
+
+@api_router.get("/admin/maintenance")
+async def admin_maintenance(admin: dict = Depends(require_permission("admin:overview:read"))):
+    view = await maintenance_admin_view()
+    view["can_manage"] = member_can(admin, "admin:maintenance:manage")
+    return view
+
+
+@api_router.post("/admin/maintenance")
+async def admin_change_maintenance(body: MaintenanceChangeIn, request: Request,
+                                   admin: dict = Depends(require_permission("admin:maintenance:manage"))):
+    pausing = body.action == "pause_all" or (body.action in ("schedule", "activate") and body.mode == "pause")
+    if pausing or body.action == "resume_all":
+        # Freezing or unfreezing every running match: the same permission and recent sign-in as one match.
+        if not member_can(admin, "admin:matches:pause"):
+            raise HTTPException(403, "Pausing and resuming matches needs the Super Admin or Platform Admin role")
+        if pausing and not match_pause_enabled():
+            raise HTTPException(409, "Match pause is switched off on this server")
+        await require_recent_auth(request, admin["user_id"], target_type="maintenance", target_id=ENV)
+    await change_maintenance(body.action, admin, expected_rev=body.rev, reason=body.reason,
+                             starts_at=body.starts_at, expected_end=body.expected_end, mode=body.mode)
+    await run_pause_pass()  # the first pass at once, so the page shows real progress
+    view = await maintenance_admin_view()
+    view["can_manage"] = True
+    return view
+
+
+
+# ---------------- live matches and administrative cancellation ----------------
+# Off unless ADMIN_CANCEL_ENABLED=true, and only in a release that carries the admin_void guard file. In
+# production it stays off until the service's admin_void rollback guard is installed (deploy/README.md).
+ADMIN_VOID_GUARD = ROOT_DIR / "release_guards" / "admin_void_settlement.txt"
+# Phase 2B: placing a new pause needs MATCH_PAUSE_ENABLED=true and this release's guard file. Switching it off
+# never resumes anything: resuming and cancelling paused matches stay available whatever the switch says.
+MATCH_PAUSE_GUARD = ROOT_DIR / "release_guards" / "paused_matches.txt"
+
+
+def match_pause_enabled():
+    return os.environ.get("MATCH_PAUSE_ENABLED", "").strip().lower() == "true" and MATCH_PAUSE_GUARD.is_file()
+CANCEL_REASON_MIN, CANCEL_REASON_MAX = 10, 500
+
+
+def admin_cancel_enabled():
+    return os.environ.get("ADMIN_CANCEL_ENABLED", "").strip().lower() == "true" and ADMIN_VOID_GUARD.is_file()
+
+
+def _seconds_since(stamp):
+    when = maintenance.parse_time(stamp)
+    return None if when is None else max(0, int((datetime.now(timezone.utc) - when).total_seconds()))
+
+
+def live_match_view(game):
+    """One running match for Admin > Live matches. Never any hidden card."""
+    state = game.get("state") or {}
+    stake = game.get("stake") or None
+    try:
+        turn_seat = games._rules(game).turn_seat(game)
+    except Exception:  # noqa: BLE001 - informational only
+        turn_seat = None
+    return {
+        "game_id": game["id"], "room_code": game.get("room_code"), "game_type": game_type_of(game),
+        "is_public": bool(game.get("is_public")), "has_bots": bool(game.get("has_bots")),
+        "stake": {key: stake.get(key) for key in ("tier", "name", "entry", "payout")} if stake else None,
+        "players": [{"user_id": p["user_id"], "username": p.get("username"), "seat": p.get("seat"),
+                     "team": p.get("team"), "is_bot": bool(p.get("is_bot")),
+                     "connected": bool(p.get("is_bot")) or hub.online(p["user_id"])}
+                    for p in game.get("players") or []],
+        "scores": state.get("scores"), "target": state.get("target"), "phase": state.get("phase"),
+        "round": len(state.get("rounds") or []) + 1, "turn_seat": turn_seat,
+        "turn_phase": game.get("turn_phase"), "turn_deadline": game.get("turn_deadline"),
+        "created_at": game.get("created_at"), "updated_at": game.get("updated_at"),
+        "running_seconds": _seconds_since(game.get("created_at")),
+        "idle_seconds": _seconds_since(game.get("updated_at")),
+        "spectators": games.spectators.count(game["id"]),
+        "pause": match_pause.admin_view(game),
+        "pause_state": _pause_state(game),
+    }
+
+
+def refund_status(plan):
+    """What players and administrators are told about refunds: "refunded" only once verified."""
+    if not plan or not any(p.get("coin_action") == "refund" for p in plan.get("players") or []):
+        return "not_applicable"
+    return {"complete": "refunded", "needs_review": "under_review"}.get(plan.get("status"), "pending")
+
+
+def cancellation_view(game):
+    plan = game.get("settlement") or {}
+    stake = game.get("stake") or None
+    return {
+        "game_id": game["id"], "room_code": game.get("room_code"), "game_type": game_type_of(game),
+        "cancelled_at": game.get("cancelled_at"), "reason": game.get("cancel_reason"),
+        "cancelled_by": game.get("cancelled_by_admin"),
+        "stake": {key: stake.get(key) for key in ("tier", "name", "entry")} if stake else None,
+        "players": [{"user_id": p["user_id"], "username": p.get("username"), "is_bot": bool(p.get("is_bot"))}
+                    for p in game.get("players") or []],
+        "settlement_status": plan.get("status"), "review": plan.get("review") or [],
+        "refund_status": refund_status(plan),
+        "refunds": [{"user_id": p["user_id"], "amount": p["coin_amount"]} for p in plan.get("players") or []
+                    if p.get("coin_action") == "refund"],
+    }
+
+
+CANCELLATION_PROJECTION = {"_id": 0, "id": 1, "room_code": 1, "game_type": 1, "cancelled_at": 1, "cancel_reason": 1,
+                           "cancelled_by_admin": 1, "stake": 1, "players": 1, "settlement.status": 1,
+                           "settlement.review": 1, "settlement.players": 1, "status": 1, "cancel_kind": 1}
+
+
+@api_router.get("/admin/live-matches")
+async def admin_live_matches(admin: dict = Depends(require_permission("admin:lobbies:read"))):
+    matches = sorted((live_match_view(g) for g in list(games.games.values()) if g.get("status") == "active"),
+                     key=lambda m: m.get("created_at") or "")
+    can_pause = member_can(admin, "admin:matches:pause")
+    return {"matches": matches, "readiness": await deployment_readiness(),
+            "cancel_enabled": admin_cancel_enabled(),
+            "can_cancel": member_can(admin, "admin:matches:cancel") and admin_cancel_enabled(),
+            # Resuming never depends on the switch: paused matches can always be recovered.
+            "pause_enabled": match_pause_enabled(), "can_pause": can_pause and match_pause_enabled(),
+            "can_resume": can_pause}
+
+
+@api_router.get("/admin/match-cancellations")
+async def admin_match_cancellations(admin: dict = Depends(require_permission("admin:lobbies:read"))):
+    rows = await (db.games.find(scoped_query({"cancel_kind": "admin"}, ENV), CANCELLATION_PROJECTION)
+                  .sort("cancelled_at", -1).limit(100).to_list(100))
+    return [cancellation_view(row) for row in rows]
+
+
+class MatchCancelIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=CANCEL_REASON_MAX)
+    confirm_code: str = Field(min_length=1, max_length=16)
+
+
+class AdminViewIn(BaseModel):
+    session_id: str = Field(min_length=8, max_length=64)
+
+
+def _supervision_refusal(exc):
+    """Distinct answers for supervision refusals. The seated check is never relaxed: an administrator who
+    plays in the match is refused, and is only told why."""
+    if isinstance(exc, SeatedAdministrator):
+        return HTTPException(403, {"code": "seated_administrator",
+                                   "message": "You play in this match, so you cannot supervise it."})
+    if isinstance(exc, MatchNotLive):
+        return HTTPException(404, {"code": "match_not_live", "message": "This match is no longer in progress."})
+    return HTTPException(409, {"code": "admin_view_required",
+                               "message": "Open this match's admin spectator view again, then retry."})
+
+
+async def _grant(kind, game_id, body, request, admin):
+    try:
+        require_supervisable(await games.get(game_id), admin["user_id"], games.seat_of)
+    except SpectatorAccessError as exc:
+        raise _supervision_refusal(exc) from None
+    await require_recent_auth(request, admin["user_id"], target_type="game", target_id=game_id)
+    try:
+        await games.grant_privileged(kind, admin["user_id"], game_id, body.session_id)
+    except SpectatorAccessError as exc:
+        raise _supervision_refusal(exc) from None
+    except Exception:
+        # The authorization record could not be written: no privileged access without it.
+        logger.warning("privileged %s access refused: its audit record could not be written", kind)
+        raise HTTPException(503, "Access could not be recorded. Nothing was shown; please try again.") from None
+    return {"ok": True, "kind": kind}
+
+
+@api_router.post("/admin/matches/{game_id}/private-cards")
+async def admin_show_private_cards(game_id: str, body: AdminViewIn, request: Request,
+                                   admin: dict = Depends(require_permission("admin:spectate", "admin:cards:view"))):
+    """Super Admin and Platform Admin only, after a recent sign-in, for their own live admin view of a match
+    they do not play in. The hands go only to that view's connection (admin_private_cards)."""
+    return await _grant("cards", game_id, body, request, admin)
+
+
+@api_router.delete("/admin/matches/{game_id}/private-cards")
+async def admin_hide_private_cards(game_id: str, member: dict = Depends(current_member)):
+    ended = await games.end_privileged("cards", member["user_id"], game_id, "hidden by the administrator")
+    return {"ok": True, "ended": ended}
+
+
+@api_router.post("/admin/matches/{game_id}/voice-access")
+async def admin_voice_access(game_id: str, body: AdminViewIn, request: Request,
+                             admin: dict = Depends(require_permission("admin:spectate", "admin:voice"))):
+    """Lets this admin view join the match's voice (joined muted; capacity is checked at the join)."""
+    return await _grant("voice", game_id, body, request, admin)
+
+
+@api_router.delete("/admin/matches/{game_id}/voice-access")
+async def admin_end_voice_access(game_id: str, member: dict = Depends(current_member)):
+    ended = await games.end_privileged("voice", member["user_id"], game_id, "left voice")
+    return {"ok": True, "ended": ended}
+
+
+@api_router.get("/admin/matches/{game_id}/inspect")
+async def admin_inspect_match(game_id: str, admin: dict = Depends(require_permission("admin:spectate"))):
+    """Read-only supervision of a live match: public facts only, never a hand or the deck."""
+    try:
+        data = await games.admin_inspection(admin["user_id"], game_id)
+    except SpectatorAccessError as exc:
+        raise _supervision_refusal(exc) from None
+    game = data["game"]
+    names = await users_by_ids(data["admin_ids"]) if data["admin_ids"] else {}
+    admins = [{"display_name": (names.get(uid) or {}).get("display_name") or (names.get(uid) or {}).get("username")
+               or "Administrator"} for uid in data["admin_ids"]]
+    return {**admin_supervision.inspection_view(
+        game, data["spectator"], hand_counts=data["hand_counts"], ordinary_spectators=data["ordinary_spectators"],
+        admins=admins, voice={"participants": voice_service.participants_of(game.get("room_code") or ""),
+                              **voice_service.capacity_for_game(game)},
+        events=data["events"], last_action_at=data["last_action_at"]), "pause": match_pause.admin_view(game)}
+
+
+@api_router.post("/admin/matches/{game_id}/cancel")
+async def admin_cancel_match(game_id: str, body: MatchCancelIn, request: Request,
+                             admin: dict = Depends(require_permission("admin:matches:cancel"))):
+    if not admin_cancel_enabled():
+        raise HTTPException(409, "Administrative match cancellation is switched off on this server")
+    reason = " ".join(body.reason.split())
+    if len(reason) < CANCEL_REASON_MIN:
+        raise HTTPException(400, f"Give a reason of at least {CANCEL_REASON_MIN} characters (players see it)")
+    game = games.games.get(game_id)
+    if not game or game.get("status") != "active":
+        stored = await db.games.find_one(scoped_query({"id": game_id}, ENV), CANCELLATION_PROJECTION)
+        if stored and stored.get("cancel_kind") == "admin":
+            return {"result": "already_cancelled", "cancellation": cancellation_view(stored)}
+        raise HTTPException(409, "This match is no longer in progress")
+    if body.confirm_code.strip().upper() != str(game.get("room_code") or "").upper():
+        raise HTTPException(400, "Type the room code exactly to confirm")
+    await require_recent_auth(request, admin["user_id"], target_type="game", target_id=game_id)
+    summary = {"room_code": game.get("room_code"), "game_type": game_type_of(game),
+               "stake_tier": (game.get("stake") or {}).get("tier")}
+    # Audit first: if the record cannot be written, nothing changes. A crash after it changes nothing
+    # either: the match is only cancelled by the single update that stores its final state and plan.
+    await games.audit_admin(admin["user_id"], "match_cancel_requested", target_type="game", target_id=game_id,
+                            reason=reason, new_value=summary)
+    try:
+        outcome = await games.admin_cancel(game_id, admin, reason)
+    except GameError:
+        outcome = {"result": "not_active", "game": None}
+    except Exception as exc:  # noqa: BLE001 - unknown whether it was stored
+        logger.warning("administrative cancellation of %s could not be confirmed (%s)", game_id, type(exc).__name__)
+        await _audit_game_quietly(admin["user_id"], "match_cancel_unconfirmed", game_id, reason=type(exc).__name__)
+        raise HTTPException(503, "The cancellation could not be confirmed. Reload Live matches to see whether it was stored.")
+    stored = await db.games.find_one(scoped_query({"id": game_id}, ENV), CANCELLATION_PROJECTION)
+    if outcome["result"] != "cancelled":
+        await _audit_game_quietly(admin["user_id"], "match_cancel_not_applied", game_id,
+                                  reason="The match ended another way first")
+        if stored and stored.get("cancel_kind") == "admin":
+            return {"result": "already_cancelled", "cancellation": cancellation_view(stored)}
+        raise HTTPException(409, "The match ended another way before it could be cancelled")
+    view = cancellation_view(stored or outcome["game"])
+    await _audit_game_quietly(admin["user_id"], "match_cancelled", game_id, reason=reason,
+                              new_value={**summary, "refunds": len(view["refunds"]),
+                                         "refund_status": view["refund_status"]})
+    return {"result": "cancelled", "cancellation": view}
+
+
+class MatchPauseIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=match_pause.REASON_MAX)
+    confirm_code: str = Field(min_length=1, max_length=16)
+
+
+async def _pause_request(game_id, body, request, admin, *, resume):
+    """Shared checks for pause and resume: reason, a match in progress, never one's own match, the room
+    code typed, a recent sign-in, and the request audited before anything changes."""
+    try:
+        reason = match_pause.clean_reason(body.reason)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    game = games.games.get(game_id)
+    if not game or game.get("status") != "active":
+        raise HTTPException(409, "This match is no longer in progress")
+    if games.seat_of(game, admin["user_id"]) is not None:
+        raise HTTPException(403, {"code": "seated_administrator",
+                                  "message": "You play in this match, so you cannot pause or resume it."})
+    if body.confirm_code.strip().upper() != str(game.get("room_code") or "").upper():
+        raise HTTPException(400, "Type the room code exactly to confirm")
+    await require_recent_auth(request, admin["user_id"], target_type="game", target_id=game_id)
+    summary = {"room_code": game.get("room_code"), "game_type": game_type_of(game),
+               "holds": sorted(match_pause.holds(game))}
+    try:
+        await games.audit_admin(admin["user_id"], "match_resume_requested" if resume else "match_pause_requested",
+                                target_type="game", target_id=game_id, reason=reason, new_value=summary)
+    except Exception:
+        logger.warning("match pause request not recorded: nothing was changed")
+        raise HTTPException(503, "The request could not be recorded. Nothing was changed; please try again.") from None
+    return reason, summary
+
+
+RESUME_RESULTS = {"resuming": "resuming", "still_paused": "still_paused_for_maintenance", "not_held": "not_paused"}
+
+# An administrator's pause is durable before it is reported: the request is stored first (match_pause_requests),
+# then the match is paused. Only a pause stored on the match is "paused" (confirmed). One frozen in memory whose
+# write is not confirmed is "pending" (HTTP 202): the request stays pending and apply_pause_requests applies it
+# again, every worker round and after a restart, until the match's pause is stored, so a crash before the retry
+# never loses it. A request is "withdrawn" by Resume (before the hold is removed), and "abandoned" when the
+# match ended or changed. Requests are applied one at a time per match (_pause_request_locks).
+_pause_request_locks = defaultdict(asyncio.Lock)
+PENDING_PAUSE_REQUESTS = set()  # match ids with a pending request (Live matches shows them)
+
+
+def _pause_state(game):
+    """confirmed: a hold is stored; pending: frozen here, not stored yet (retried); requested: a stored request
+    not applied yet (retried); recovering: held since the restart; None: running."""
+    gid = game["id"]
+    if game.get("pause") and match_pause.holds(game):
+        return "pending" if gid in games.pause_unsaved else "confirmed"
+    if gid in PENDING_PAUSE_REQUESTS:
+        return "requested"
+    if match_pause.recovering(game):
+        return "recovering"
+    if game.get("pause"):
+        return "resuming"
+    return None
+
+
+async def _set_request_status(request_id, status, **extra):
+    try:
+        await db.match_pause_requests.update_one({"env": ENV, "id": request_id, "status": "pending"},
+                                                 {"$set": {"status": status, "updated_at": now_iso(), **extra}})
+        return True
+    except Exception as exc:  # noqa: BLE001 - it stays pending; applying it again changes nothing
+        logger.warning("pause request %s not updated (%s)", request_id, type(exc).__name__)
+        return False
+
+
+async def apply_pause_requests():
+    """Apply every pending pause request (startup, then every worker round). A request whose match is stored
+    as paused by an administrator becomes "applied"; one whose match ended becomes "abandoned"."""
+    pending = [doc async for doc in db.match_pause_requests.find({"env": ENV, "status": "pending"}, {"_id": 0})]
+    PENDING_PAUSE_REQUESTS.intersection_update({doc["game_id"] for doc in pending})
+    for doc in pending:
+        gid = doc["game_id"]
+        async with _pause_request_locks[gid]:
+            current = await db.match_pause_requests.find_one({"env": ENV, "id": doc["id"]}, {"_id": 0, "status": 1})
+            if not current or current.get("status") != "pending":
+                continue  # withdrawn by a resume meanwhile: never applied again
+            game = games.games.get(gid)
+            if not game or game.get("status") != "active":
+                stored = await db.games.find_one(scoped_query({"id": gid}, ENV), {"_id": 0, "status": 1})
+                if stored and stored.get("status") == "active":
+                    continue  # stored but not loaded in this process: left for the one that runs it
+                await _set_request_status(doc["id"], "abandoned", outcome="match_ended")
+                PENDING_PAUSE_REQUESTS.discard(gid)
+                await _audit_game_quietly(None, "match_pause_not_applied", gid, reason="match_ended",
+                                          new_value={"request": doc["id"]})
+                continue
+            PENDING_PAUSE_REQUESTS.add(gid)
+            outcome = await games.pause_hold(gid, "admin", doc["hold"])
+            if outcome in ("paused", "already_held") and gid not in games.pause_unsaved:
+                if await _set_request_status(doc["id"], "applied", outcome=outcome):
+                    PENDING_PAUSE_REQUESTS.discard(gid)
+                if outcome == "paused":
+                    await _audit_game_quietly((doc.get("by") or {}).get("user_id"), "match_paused", gid,
+                                              reason=doc["hold"].get("reason"),
+                                              new_value={"request": doc["id"], "result": "paused", "source": "retry"})
+            elif outcome == "not_active":
+                await _set_request_status(doc["id"], "abandoned", outcome=outcome)
+                PENDING_PAUSE_REQUESTS.discard(gid)
+
+
+@api_router.post("/admin/matches/{game_id}/pause")
+async def admin_pause_match(game_id: str, body: MatchPauseIn, request: Request,
+                            admin: dict = Depends(require_permission("admin:matches:pause"))):
+    if not match_pause_enabled():
+        raise HTTPException(409, "Match pause is switched off on this server")
+    reason, summary = await _pause_request(game_id, body, request, admin, resume=False)
+    by = {"user_id": admin["user_id"], "username": admin.get("username")}
+    hold = {"reason": reason, "by": by}
+    record = {"env": ENV, "id": str(uuid.uuid4()), "game_id": game_id, "hold": hold, "by": by,
+              "status": "pending", "created_at": now_iso(), "updated_at": now_iso()}
+    async with _pause_request_locks[game_id]:
+        try:
+            await db.match_pause_requests.insert_one(dict(record))
+        except Exception:
+            await _audit_game_quietly(admin["user_id"], "match_pause_not_applied", game_id, reason="request_not_stored")
+            raise HTTPException(503, "The pause request could not be stored. Nothing was changed; please try again.") from None
+        PENDING_PAUSE_REQUESTS.add(game_id)
+        outcome = await games.pause_hold(game_id, "admin", hold)
+        confirmed = outcome in ("paused", "already_held") and game_id not in games.pause_unsaved
+        if confirmed:
+            if await _set_request_status(record["id"], "applied", outcome=outcome):
+                PENDING_PAUSE_REQUESTS.discard(game_id)
+        elif outcome not in ("unsaved", "already_held"):
+            await _set_request_status(record["id"], "abandoned", outcome=outcome)
+            PENDING_PAUSE_REQUESTS.discard(game_id)
+    if not confirmed and outcome not in ("unsaved", "already_held"):
+        await _audit_game_quietly(admin["user_id"], "match_pause_not_applied", game_id, reason=outcome)
+        raise HTTPException(409, {"code": "pause_failed", "message":
+                                  "Pause failed: the match ended or changed before it could be paused. Reload Live matches."})
+    game = games.games.get(game_id)
+    view = live_match_view(game) if game else None
+    if not confirmed:
+        # Frozen on this server, the write is not confirmed: never reported as done. The stored request is
+        # applied again until the pause is stored, also after a restart.
+        await _audit_game_quietly(admin["user_id"], "match_pause_pending", game_id, reason=reason,
+                                  new_value={**summary, "request": record["id"]})
+        return JSONResponse(status_code=202, content={"result": "pending", "match": view})
+    result = "paused" if outcome == "paused" else "already_paused"
+    await _audit_game_quietly(admin["user_id"], "match_paused" if result == "paused" else "match_pause_not_applied",
+                              game_id, reason=reason if result == "paused" else "already_paused",
+                              new_value={**summary, "result": result, "request": record["id"]})
+    return {"result": result, "match": view}
+
+
+@api_router.post("/admin/matches/{game_id}/resume")
+async def admin_resume_match(game_id: str, body: MatchPauseIn, request: Request,
+                             admin: dict = Depends(require_permission("admin:matches:pause"))):
+    # Never gated by MATCH_PAUSE_ENABLED: a match paused before the switch was turned off can still resume.
+    reason, summary = await _pause_request(game_id, body, request, admin, resume=True)
+    async with _pause_request_locks[game_id]:
+        # Withdraw the pending requests first: a request never pauses the match again after this resume.
+        try:
+            await db.match_pause_requests.update_many({"env": ENV, "game_id": game_id, "status": "pending"},
+                                                      {"$set": {"status": "withdrawn", "updated_at": now_iso()}})
+        except Exception:
+            await _audit_game_quietly(admin["user_id"], "match_resume_not_applied", game_id, reason="request_not_stored")
+            raise HTTPException(503, "The resume could not be stored. The match stays paused; please try again.") from None
+        PENDING_PAUSE_REQUESTS.discard(game_id)
+        outcome = await games.release_hold(game_id, "admin")
+    result = RESUME_RESULTS.get(outcome)
+    if result is None:
+        await _audit_game_quietly(admin["user_id"], "match_resume_not_applied", game_id, reason=outcome)
+        if outcome == "unsaved":
+            raise HTTPException(503, "The resume could not be stored. The match stays paused; please try again.")
+        raise HTTPException(409, "The match ended or changed before it could be resumed. Reload Live matches.")
+    await _audit_game_quietly(admin["user_id"], "match_resumed" if result != "not_paused" else "match_resume_not_applied",
+                              game_id, reason=reason if result != "not_paused" else "not_paused",
+                              new_value={**summary, "result": result})
+    game = games.games.get(game_id)
+    return {"result": result, "match": live_match_view(game) if game else None}
+
+
+async def _audit_game_quietly(admin_id, action, game_id, **fields):
+    try:
+        await games.audit_admin(admin_id, action, target_type="game", target_id=game_id, **fields)
+    except Exception:
+        logger.exception("failed to record %s", action)
 
 
 _drain_watch_task = None
@@ -2877,7 +4134,7 @@ async def _rematch_queues():
     for game_type, tier, queue in list(_all_queues()):
         try:
             game = definition(game_type)
-            while drain_seconds_left() == 0 and matchmaking_open(game.id, ENV) and len(queue) >= game.seats:
+            while not new_play_block() and matchmaking_open(game.id, ENV) and len(queue) >= game.seats:
                 await _try_match(tier=tier, game_type=game_type)  # takes one table's players each time
         except Exception:
             logger.exception("Matchmaking after the restart drain failed (%s, tier %s)", game_type, tier)
@@ -2973,7 +4230,8 @@ async def ws_endpoint(ws: WebSocket):
         return
     uid = claims["sub"]
     user = await db.users.find_one({"user_id": uid, **IN_ENV}, {
-        "_id": 0, "username": 1, "role": 1, "account_status": 1, "account_restriction": 1,
+        "_id": 0, "user_id": 1, "username": 1, "role": 1, "staff_role": 1, "account_status": 1,
+        "account_restriction": 1,
     })
     if not user or not user.get("username"):
         await ws.close(code=4428)
@@ -2998,7 +4256,7 @@ async def ws_endpoint(ws: WebSocket):
         with suppress(Exception):
             await ws.close(code=4401 if isinstance(error, SessionInvalid) else 1013)
         return
-    admin_socket = has_admin_permission(user.get("role"), "admin:overview:read")
+    admin_socket = member_can(user, "admin:overview:read")
     if hub.add(uid, ws):
         await db.users.update_one({"user_id": uid, **IN_ENV}, {"$set": {"last_seen": now_iso()}})
         await notify_presence(uid)
@@ -3010,6 +4268,7 @@ async def ws_endpoint(ws: WebSocket):
     try:
         g = games.active_game_for(uid)
         await ws.send_json({"type": "hello", "active_game_id": g["id"] if g else None})
+        await ws.send_json({"type": "platform_state", **platform_status()})
         while True:
             msg = await ws.receive_json()
             if session_guard.is_replaced(uid, sid):
@@ -3054,8 +4313,9 @@ async def ws_endpoint(ws: WebSocket):
                              "message": "Match unavailable or spectator access denied"}
             elif kind == "admin_spectator_join":
                 game_id = str(msg.get("game_id", ""))
-                role_doc = await db.users.find_one({"user_id": uid, **IN_ENV}, {"_id": 0, "role": 1})
-                if not role_doc or not has_admin_permission(role_doc.get("role"), "admin:spectate"):
+                role_doc = await db.users.find_one({"user_id": uid, **IN_ENV},
+                                                   {"_id": 0, "user_id": 1, "role": 1, "staff_role": 1})
+                if not role_doc or not member_can(role_doc, "admin:spectate"):
                     try:
                         await games.audit_admin(uid, "authorization_denied", target_type="admin_spectator",
                                                 target_id=game_id, success=False, reason="Missing spectator permission")
@@ -3066,13 +4326,25 @@ async def ws_endpoint(ws: WebSocket):
                 else:
                     try:
                         await games.join_admin_spectator(uid, game_id, ws)
-                    except SpectatorAccessError:
+                        reply = {"type": "admin_spectator_session", "game_id": game_id,
+                                 "session_id": games.admin_session_id(game_id, uid, ws),
+                                 "can_view_cards": member_can(role_doc, "admin:cards:view"),
+                                 "can_use_voice": member_can(role_doc, "admin:voice"),
+                                 "voice_capacity": voice_service.capacity_for_game(games.games.get(game_id))}
+                    except SpectatorAccessError as exc:
                         reply = {"type": "spectator_error", "game_id": game_id,
-                                 "message": "Match unavailable or spectator access denied"}
+                                 "message": str(exc) if "limit" in str(exc) else
+                                 "Match unavailable or spectator access denied"}
             elif kind in ("chat", "reaction"):
                 reply = await handle_social(uid, msg)
             if reply:
                 await ws.send_json(reply)
+                if kind == "sync_game" and reply.get("type") == "game_state":
+                    # This seat has the match state now (restart reconnection hold, game_service.player_synced).
+                    try:
+                        await games.player_synced(reply["game_id"], uid)
+                    except Exception:  # noqa: BLE001 - the hold ends at the latest after its waiting period
+                        logger.warning("restart readiness not recorded")
     except (WebSocketDisconnect, RuntimeError, ValueError):
         pass
     finally:
@@ -3105,10 +4377,113 @@ app.add_middleware(
 )
 
 
+def _fetch_clerk_owner(user_id):
+    """The owner's Clerk record, None when Clerk says it does not exist."""
+    try:
+        r = requests.get(f"https://api.clerk.com/v1/users/{user_id}", timeout=10,
+                         headers={"Authorization": f"Bearer {os.environ['CLERK_SECRET_KEY']}",
+                                  "User-Agent": "dehla-pakad"})
+    except requests.RequestException as exc:
+        raise staff_roles.OwnerCheckUnavailable() from exc
+    if r.status_code == 404:
+        return None
+    if r.status_code != 200:
+        raise staff_roles.OwnerCheckUnavailable()
+    return r.json()
+
+
+def _apply_staff_state(migrated, owner_user_id, status, message):
+    STAFF_STATE.update({"migrated": bool(migrated), "owner_user_id": owner_user_id if migrated else None,
+                        "mode": "staff" if migrated else "legacy", "status": status, "message": message})
+    _health_admin_role_cache.clear()
+
+
+async def reconcile_staff_roles_once():
+    async def audit(action, **fields):
+        await games.audit_admin(None, action, target_type="player", **fields)
+
+    async def fetch(user_id):
+        return await run_in_threadpool(_fetch_clerk_owner, user_id)
+
+    async with admin_role_update_lock(busy_message="Staff role reconciliation is busy"):
+        result = await staff_roles.reconcile(db, ENV, owner_user_id=os.environ.get("SUPER_ADMIN_USER_ID"),
+                                             fetch_clerk_user=fetch, audit=audit)
+    _apply_staff_state(result["mode"] == "staff", result["owner_user_id"], result["status"], result["message"])
+    return result
+
+
+async def staff_roles_worker():
+    delay = 30
+    while True:
+        try:
+            result = await reconcile_staff_roles_once()
+            if not result.get("retry"):
+                logger.info("staff roles: %s (%s mode)", result["message"], result["mode"])
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - retried below
+            logger.warning("staff role reconciliation will be retried (%s)", type(exc).__name__)
+            STAFF_STATE.update({"status": "pending", "message": "Owner check will be retried"})
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 600)
+
+
+PRIVILEGED_REVALIDATE_SECONDS = 30
+
+
+async def revalidate_privileged_sessions():
+    """End privileged spectator and voice sessions whose account lost the permission or was restricted."""
+    uids = {uid for _game_id, uid in list(games.spectators.admin_members)}
+    uids |= {uid for session in list(voice_service.sessions.values())
+             for uid, member in list(session["members"].items()) if member.get("admin_spectator")}
+    uids |= games.privileged.users()
+    revoked = 0
+    for uid in uids:
+        user = await db.users.find_one({"user_id": uid, **IN_ENV}, {
+            "_id": 0, "user_id": 1, "role": 1, "staff_role": 1, "account_status": 1, "account_restriction": 1})
+        allowed = bool(user and member_can(user, "admin:spectate")
+                       and not await _active_account_restriction(uid, _stored_account_restriction(user)))
+        if allowed:
+            await _end_unpermitted_grants(uid, {p for p in ("admin:cards:view", "admin:voice") if member_can(user, p)})
+            continue
+        await games.revoke_admin_spectators(uid)
+        await voice_service.revoke_admin_user(uid)
+        revoked += 1
+        try:
+            await games.audit_admin(uid, "privileged_session_revoked", target_type="websocket",
+                                    reason="Permission no longer held")
+        except Exception:
+            logger.warning("failed to record a revoked privileged session")
+    return revoked
+
+
+async def privileged_session_worker():
+    while True:
+        await asyncio.sleep(PRIVILEGED_REVALIDATE_SECONDS)
+        try:
+            await revalidate_privileged_sessions()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - checked again next round
+            logger.warning("privileged session check failed (%s)", type(exc).__name__)
+
+
 @app.on_event("startup")
 async def startup():
     for old, new in RETIRED_ROLES.items():
         await db.users.update_many({"role": old, **IN_ENV}, {"$set": {"role": new}})
+    # The stored mode applies before the first request, so a restart never falls back to legacy roles.
+    stored = await staff_roles.load_state(db, ENV)
+    _apply_staff_state(stored.get("migrated"), stored.get("owner_user_id"), "pending", "Owner check is running")
+    app.state.staff_roles_task = asyncio.create_task(staff_roles_worker())
+    # Read before the first request where possible; until it is read, new matches are refused.
+    try:
+        await apply_maintenance_doc(await maintenance.load(db.admin_state, ENV))
+    except Exception as exc:  # noqa: BLE001 - the worker keeps trying; running matches are unaffected
+        logger.warning("maintenance state not read at startup: new matches wait for it (%s)", type(exc).__name__)
+    app.state.maintenance_task = asyncio.create_task(maintenance_worker())
+    app.state.privileged_session_task = asyncio.create_task(privileged_session_worker())
     app.state.index_task = asyncio.create_task(ensure_indexes())
     # Already there on a normal restart. On a new database the worker confirms them once they are built.
     await confirm_settlement_indexes()
@@ -3120,14 +4495,50 @@ async def startup():
     await db.rooms.update_many(scoped_query({"status": "starting", "stake_hold": {"$exists": False}}, ENV),
                                {"$set": {"status": "lobby"}})
     await db.rooms.delete_many(scoped_query({"status": "lobby", "is_public": True}, ENV))  # queue is in-memory; stale public lobbies cannot recover
-    await games.load_active()
+    # Restart recovery: the previous backend's heartbeat is read BEFORE ours replaces it. Until it is read,
+    # matches stay held (the worker keeps trying); downtime never counts against a player's timer.
+    games.restart_ref_known = False
+    try:
+        await read_previous_heartbeat()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("previous heartbeat not read yet: matches stay held (%s)", type(exc).__name__)
+    app.state.heartbeat_task = asyncio.create_task(heartbeat_worker())
+    # Every match is held (in memory) until the stored maintenance state has been read and applied by a pause
+    # pass: a restart never lets a match play before the server knows whether maintenance pauses it.
+    await games.load_active(hold=True)
+    STARTUP["matches_loaded"] = True
+    # Restart reconnection hold: a held match whose clock waits for a human player continues once that player
+    # has reconnected and received the state, or 30 s after this moment. A player's readiness may end the hold
+    # directly only while maintenance does not pause matches (otherwise the pause pass decides).
+    games.ready_at = games.clock()
+    games.restart_release_allowed = lambda: (_desired_pause() or ("unknown",))[0] not in ("pause", "unknown")
+    try:
+        await apply_pause_requests()  # administrators' pauses that were requested but maybe not stored
+    except Exception as exc:  # noqa: BLE001 - the worker retries every round
+        logger.warning("pause requests will be applied later (%s)", type(exc).__name__)
+    _start_pause_pass()
     app.state.settlement_task = asyncio.create_task(settlement_worker())
 
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
+    # Graceful shutdown: hold every match first (nothing moves after this), then store the shutdown time, so
+    # the next start credits exactly the downtime. If the write fails, the last beat (at most 2 s earlier) is
+    # used: the credit is then slightly smaller, never larger.
+    # First stop everything that could release a hold or move a match: the maintenance worker and its pause
+    # passes (a startup-recovery pass must never end a shutdown hold), and the heartbeat. games.halting makes
+    # any of them that is still finishing do nothing.
+    games.halting = True
+    for task in (getattr(app.state, "maintenance_task", None), *list(_pause_pass_tasks),
+                 getattr(app.state, "heartbeat_task", None)):
+        if task:
+            task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await task
+    await stop_gracefully()
     await voice_service.close_all()
-    for task in (app.state.settlement_task, app.state.index_task):
+    for task in (app.state.settlement_task, app.state.index_task, app.state.staff_roles_task,
+                 app.state.privileged_session_task):
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task

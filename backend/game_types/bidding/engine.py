@@ -329,6 +329,18 @@ class Bidding:
         s["bid_turn"] = None
         self._event("forfeit", seat=seat)
 
+    def admin_void(self):
+        """An administrator ended the match: no points, no winner, nobody forfeits. The unfinished round
+        counts for nothing; rounds already completed keep what they gave."""
+        s = self.s
+        if s["phase"] in ("match_over", "cancelled"):
+            raise GameError("Match is already over")
+        s["phase"] = "cancelled"
+        s["turn"] = None
+        s["bid_turn"] = None
+        s["admin_cancelled"] = True
+        self._event("admin_cancelled")
+
     # ---------- what one seat may see ----------
     def view(self, seat):
         s = self.s
