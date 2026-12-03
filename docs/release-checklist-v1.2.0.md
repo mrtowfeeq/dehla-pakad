@@ -60,7 +60,10 @@ leave `ADMIN_CANCEL_ENABLED` and `MATCH_PAUSE_ENABLED` unset and do not use Admi
 - [ ] `release-guard.conf` installed in `/etc/systemd/system/dehla-pakad.service.d/`, `daemon-reload` done;
   `systemctl cat dehla-pakad` shows the `ExecStartPre` line.
 - [ ] `admin-void-guard.conf` installed next to it (and the existing settlement and Bidding guards still
-  present); `systemctl cat dehla-pakad` shows its `AssertPathExists` line.
+  present); `systemctl cat dehla-pakad` shows its `AssertPathExists` line. Note: from then on, systemd
+  will not start v1.1.0 (it has no `admin_void_settlement.txt`), so the earliest rollback target becomes
+  v1.2.0. The deployment plan installs it together with `ADMIN_CANCEL_ENABLED` (readiness report
+  section 3C).
 - [ ] Verify the guard refuses: with maintenance scheduled or active, `release_compat.py` run by hand against
   a v1.1.0 release folder exits 6 and names maintenance; against the current release it exits 0.
 - [ ] Verify a normal restart still works with the guards installed (in a maintenance window).
@@ -139,9 +142,10 @@ Production activation (each needs the owner's separate approval):
   fallback to 6/0**): `VOICE_MAX_PARTICIPANTS=10`,
   `VOICE_ADMIN_PLACES=2` (also the defaults; the hard limit is now 10). 8 regular places + 2 administrator
   places: Dehla Pakad 4 players + 4 spectators + 2 administrators; Bidding 6 players + 2 spectators + 2
-  administrators. Unused administrator places stay reserved. Intended v1.2.0 production configuration,
-  **enable in production only after a ten-participant voice test on mobile devices passes** (audio quality,
-  CPU, battery and heat with nine peer connections). Set both values explicitly in `backend.env`.
+  administrators. Unused administrator places stay reserved. Intended v1.2.0 production configuration.
+  It was to be enabled only after a ten-participant voice test on mobile devices passed. That test was
+  **partially performed**, and the owner accepted the partial result for a controlled release on
+  2026-12-03 (section 6A). Set both values explicitly in `backend.env`.
 - [x] Local check of the voice division at the earlier 8 places: Bidding with six players in voice, an
   administrator joins; Dehla Pakad 4 + 2 + 2; nobody is removed (owner, 2026-12-03).
 - [x] Automated check of the 10-place division (2026-12-03): Dehla Pakad 4 + 4 + 2 and Bidding 6 + 2 + 2,
@@ -299,9 +303,11 @@ Production activation (separate approval):
 
 ## 6. Still open before the v1.2.0 release
 
-- [ ] **Mobile voice performance**: a ten-participant voice test on mobile devices (10 simultaneous
-  participants: e.g. Dehla Pakad 4 players + 4 spectators + 2 administrators; section 5) before
-  `VOICE_MAX_PARTICIPANTS=10` / `VOICE_ADMIN_PLACES=2` go to production.
+- [~] **Mobile voice performance: partial; the owner accepted the partial validation for a controlled
+  release (2026-12-03).** Dehla Pakad at 10 for 6.4 minutes (planned 30) on one Android phone plus nine
+  automated participants; results and the unverified parts are in section 6A. Not marked passed.
+- [ ] **Voice signalling rate-limit defect** (found in the voice test, section 6A): separate post-release
+  fix. Not fixed in v1.2.0.
 - [ ] **Phase 2 security checks not yet performed manually** (section 5: seated administrator, private room,
   Moderator refusal, cards cleared on reconnect or role removal, audit records).
 - [ ] **Security (real Clerk)**: section 2 (`fva` claim, re-verification with and without a second factor,
@@ -329,6 +335,65 @@ Production activation (separate approval):
 - [ ] Production note: the first restart after deploying the heartbeat counts its downtime once (no previous
   heartbeat yet); schedule it when no match is running, or accept it.
 
+## 6A. Ten-participant voice test results (2026-12-03)
+
+**Setup.**
+- An isolated local harness on the owner's PC:
+  - its own backend on 127.0.0.1:8001 with a local replica-set database (`voicetest_*`);
+  - frontend ports 3001/3002;
+  - a test-only Clerk stand-in that cannot authenticate against the normal or production backend.
+- The real frontend and the unchanged WebRTC code.
+- Participants:
+  - one real Android phone (Chrome, Wi-Fi, signed in to the harness);
+  - nine headless Chrome participants on the PC, each playing a speech recording as its microphone;
+  - the two administrators joined muted, as designed.
+- WebRTC statistics from `getStats()` every 5 s. Phone battery, temperature, thermal status and Chrome
+  CPU over adb every 30 s. PC CPU and memory every 5 s.
+- All harness files and results stayed outside the repository. No production system, no Clerk account and
+  no repository code were changed.
+
+**Results (measured).**
+
+| | Baseline: 4 in voice, phone as a player | Dehla Pakad full: 10 in voice (4 players, 4 spectators, 2 administrators) |
+|---|---|---|
+| Duration | 10 min | **6.4 min** (planned 30 min; stopped early at the owner's request) |
+| Connected | all; phone 3/3 peers | all 10; phone 9/9, each automated participant 9/9 |
+| Packet loss | phone 0.0 %, automated 0.02 % | 0.0 % for every listener |
+| Jitter mean / p95 | phone 1.7 / 3 ms, automated 3.8 / 12 ms | phone 5.4 / 12 ms, automated 1.5–2.6 / 10 ms |
+| Concealed audio | phone 0.0 %, automated 0.11 % | phone 0.09 %, automated ≤ 0.01 % |
+| Round-trip time | phone 11 ms | phone 12.4 ms, automated 1–4 ms |
+| Real audio received | yes, everywhere; the owner heard all three voices | yes, everywhere; owner: "working fine" |
+| Voice disconnections | none | none (at most one non-connected sample per participant, during joining) |
+| Phone Chrome CPU (% of one core) | mean 166, max 274 | mean 177, max 230 |
+| Phone battery temperature | 24.4 → 27.8 °C | 27.9 → 29.6 °C, still rising slowly at the stop |
+| Phone thermal status (Android) | 0 (none) | 0 (none) |
+| PC CPU (the nine participants' host) | mean 14 % | mean 29 %, max 38 % |
+| PC free memory, minimum | 703 MB | 927 MB; no overload |
+
+**Unverified: not performed or not measurable, not passed. Moved to post-release monitoring by the owner's
+decision (2026-12-03).**
+
+- [ ] Battery drain: the phone was at 8–9 % and charging over USB, so the figures are invalid.
+- [ ] Long-session heat: the 30-minute run was cut to 6.4 minutes, and the temperature had not levelled
+  off.
+- [ ] Bidding at full capacity (6 players + 2 spectators + 2 administrators), 15 minutes.
+- [ ] Brief disconnect/reconnect during a full channel.
+- [ ] iPhone / Safari (no device).
+- [ ] Mobile data and the production TURN relay (Wi-Fi only; the separate production TURN connectivity
+  check stays open).
+- [ ] An administrator's voice checked by hand on a real phone (administrators were automated only).
+
+**Defect found: voice signalling rate limit (not fixed in v1.2.0; separate post-release fix).**
+- `backend/voice.py` allows 100 signalling messages per user per 10 s.
+- A desktop participant with many network adapters (VPN, WSL, Hyper-V, Docker) joining a full channel
+  sent about 12–15 ICE candidates per peer to nine peers. The server dropped candidates and once a
+  `voice_answer` (`"rejection_reason":"rate_limit_exceeded"`).
+- That pair never connected and did not recover: there is no ICE restart or renegotiation.
+- Phones stayed under the limit (0 rejections). The harness avoided it for later runs by passing only
+  Wi-Fi candidates to its automated participants.
+- v1.1.0 has the same limit at 6 participants.
+- Details and fix options: `docs/release-readiness-v1.2.0.md`, section 3A.
+
 ### Reconciliation of the outstanding manual financial and security checks (2026-12-03)
 
 None of these was performed manually on the release candidate, and none is marked passed. Each has
@@ -339,7 +404,7 @@ automated coverage. v1.2.0 is deployed with the related controls switched off, s
 |---|---|---|---|
 | Coin refund on the release candidate: cancel a coin table in Dehla Pakad and in Bidding, each entry refunded once, no fee, "Refunded" only after verification (section 4) | Financial | **Open, not performed on the RC.** An administrative cancellation with refund was confirmed by the owner locally on 2026-12-03 during Phase 1 (section 4) | `ADMIN_CANCEL_ENABLED=true` |
 | Cancel a paused coin match: refunded once (section 5B) | Financial | **Deferred, not passed** | `ADMIN_CANCEL_ENABLED=true` together with `MATCH_PAUSE_ENABLED=true` |
-| Production Clerk tokens carry `fva` (section 2) | Security | **Open** | `SUPER_ADMIN_USER_ID` |
+| Production Clerk tokens carry `fva` (section 2) | Security | **Open**; a read-only preflight in `docs/deployment-plan-v1.2.0.md` | The deploy, for role changes and admin voice even in legacy mode (readiness report section 3B); `SUPER_ADMIN_USER_ID` |
 | Real-Clerk re-verification for a role change, with and without a second factor; cancelling changes nothing (sections 2, 4) | Security | **Open** (re-verification itself passed manually for a match cancellation, section 4) | `SUPER_ADMIN_USER_ID` |
 | Role changes end the target's privileged sessions (section 2) | Security | **Open** | `SUPER_ADMIN_USER_ID` |
 | Seated administrator cannot inspect, spectate or show cards for their own match (section 5) | Security | **Open** (the pause refusal was observed in passing, section 5B) | Recommended before relying on administrative supervision in production |

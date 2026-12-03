@@ -1,15 +1,18 @@
 # v1.2.0 release readiness report
 
-Prepared 2026-12-03, after the feature freeze. Scope: Phases 0, 1, 2 and 2B, all uncommitted on the
-`development` branch on top of `v1.1.0` (HEAD = the `v1.1.0` tag). Nothing has been committed, pushed,
-deployed or changed on production. Detailed evidence: `docs/release-checklist-v1.2.0.md`.
+Prepared 2026-12-03, after the feature freeze; updated the same day after the mobile voice test. Scope:
+Phases 0, 1, 2 and 2B, committed on `release/v1.2.0` (on top of `v1.1.0`), with a pull request into
+`development`. Nothing has been merged, tagged, deployed or changed on production. Detailed evidence:
+`docs/release-checklist-v1.2.0.md`. Deployment steps and commands: `docs/deployment-plan-v1.2.0.md`.
 
 ## 1. Verdict
 
-**Not yet ready to deploy. No code defect is open, and every automated check passed.** Two release
-blockers remain, and each needs an action or approval from the owner (section 3). Once they are cleared, v1.2.0 can be deployed with every new
-administrative control switched off. Each control is then enabled later, on its own, behind its own
-checks (section 4).
+**Ready for a controlled release, subject to the owner's approval to merge, tag and deploy.** Every
+automated check passed. One known defect is open: the voice signalling rate limit (section 3A). It is
+recorded for a separate post-release fix and does not block the deploy. The owner accepted the partial mobile voice
+validation on 2026-12-03 (section 3, item 1). v1.2.0 is deployed with every new administrative and
+financial control switched off and the staff roles in legacy (v1.1.0) mode (section 3B). Each control is
+then enabled later, on its own, behind its own checks (section 4).
 
 ## 2. What v1.2.0 contains
 
@@ -38,8 +41,8 @@ or only the "race was exercised" check failed. The latter is the working hypothe
 owner accepts this residual risk by approving the release; a repeat must be kept in full and treated as a
 blocker until the failing assertion is known (checklist section 1).
 
-1. **Ten-participant voice test on mobile devices (production activation requirement for the approved
-   voice configuration).**
+1. **Ten-participant voice test on mobile devices: partially validated; the owner accepted the partial
+   result for a controlled release on 2026-12-03.**
    - Approved by the owner on 2026-12-03: `VOICE_MAX_PARTICIPANTS=10`, `VOICE_ADMIN_PLACES=2` in both
      games, i.e. 8 regular places plus 2 reserved administrator places. Dehla Pakad 4 players + 4
      spectators + 2 administrators; Bidding 6 players + 2 spectators + 2 administrators. There is no
@@ -47,16 +50,26 @@ blocker until the failing assertion is known (checklist section 1).
    - Unused administrator places stay reserved: players and spectators never use them. All existing voice
      access restrictions are unchanged (permission, recent sign-in, per-view grant, at most two
      administrators, seated players always keep their places, nobody is removed to make room).
-   - The code default and hard limit are now 10 (v1.1.0: 6). The division is covered by automated tests;
-     it has **not** been checked by hand at 10 places.
-   - **Not yet performed:** 10 simultaneous voice participants on mobile devices (audio quality, CPU,
-     battery, heat, with nine peer connections per browser; checklist sections 5 and 6).
-   - Because 10/2 is also the code default, deploying v1.2.0 activates it. The mobile test must therefore
-     pass before the production deploy. Set both values explicitly in `backend.env`.
-2. **Owner review and the source-control step.** All of v1.2.0 sits uncommitted on `development`.
-   - Per AGENTS.md it goes onto a feature/release branch and is reviewed before it reaches `main` and
-     production.
-   - Each step needs the owner's explicit approval: the commit, the push and the pull request.
+   - The code default and hard limit are now 10 (v1.1.0: 6). Because 10/2 is also the code default,
+     deploying v1.2.0 activates it. Set both values explicitly in `backend.env` anyway.
+   - **Performed** (isolated local harness, real frontend, unchanged WebRTC code, one real Android phone
+     on Wi-Fi plus nine automated browser participants; results in checklist section 6A):
+     - a baseline with 4 in voice for 10 minutes;
+     - a full Dehla Pakad channel with all 10 (4 players, 4 spectators, 2 administrators) for
+       **6.4 minutes**. The run was planned for 30 minutes and was stopped early at the owner's request.
+     - All 10 connected, packet loss 0.0 % for every listener, real audio everywhere, no voice
+       disconnections, no thermal throttling on the phone.
+   - **Unverified (not passed), moved to post-release monitoring:**
+     - battery drain (the phone was charging);
+     - long-session heat (the temperature was still rising slowly at 6.4 minutes);
+     - Bidding at 10;
+     - disconnect/reconnect;
+     - iPhone/Safari;
+     - mobile data and TURN relay;
+     - an administrator's voice checked by hand on a real phone.
+2. **Source control: done.** v1.2.0 is committed on `release/v1.2.0`, pushed, and the pull request into
+   `development` is open for the owner's review. Merging, tagging and deploying each need the owner's
+   explicit approval.
 
 Not blockers, but must be part of the deploy itself (standard procedure, `deploy/README.md`):
 
@@ -65,14 +78,112 @@ Not blockers, but must be part of the deploy itself (standard procedure, `deploy
 - Deploy in a quiet window. `deploy.sh` refuses while any match, public lobby or starting room exists, and
   drains the backend.
 - Keep `ADMIN_CANCEL_ENABLED` and `MATCH_PAUSE_ENABLED` **unset**. Keep `SUPER_ADMIN_USER_ID` **empty**
-  (v1.1.0 roles) until its checks are done (section 4).
-- **Do not use Admin > Maintenance in production** until the guards (section 4, item 1) are installed. It
-  has no feature flag, so this is an operating rule, not an enforced one.
+  (v1.1.0 roles) until its checks are done. The consequences were confirmed in the code (section 3B).
+- **Do not use Admin > Maintenance in production** until the guards (section 4) are installed and verified.
+  It has no feature flag. While the staff roles stay in legacy mode, no account has
+  `admin:maintenance:manage`, so the server refuses it in any case. The server-console tool
+  (`maintenance_recovery.py`) can still set it and must not be used either.
+- Read-only preflight: confirm the production Clerk session tokens carry `fva` (section 3B). This matters
+  even with `SUPER_ADMIN_USER_ID` empty.
 - After the deploy: Admin > System health shows every index healthy, including `cancelled_matches`,
   `match_pause_requests` and the partial `admin_audit_logs.env_seq_unique`.
 - Restart recovery needs a previous heartbeat. The deploy restart has none, but it runs with no match in
   progress, so nothing is affected. The new release writes its heartbeat within 2 s of starting, and every
   later restart is credited.
+
+## 3A. Known defect: voice signalling rate limit (separate post-release fix)
+
+Found in the mobile voice test on 2026-12-03. The production code is unchanged and the defect is not
+fixed in v1.2.0.
+
+- `backend/voice.py` accepts at most 100 signalling messages per user per 10 seconds (`RATE_LIMIT`,
+  `RATE_WINDOW_SECONDS`).
+- A participant who joins a full channel sends an offer or answer and its ICE candidates to each of the
+  nine others. A desktop with many network adapters (VPN, WSL, Hyper-V, Docker) produced about 12–15
+  candidates per peer. That exceeded the limit, and the server dropped candidates and once a
+  `voice_answer`.
+- The affected pair never connected: those two could not hear each other, while everyone else could. The
+  app has no ICE restart or renegotiation, so it did not recover within 5 minutes. Leaving and rejoining
+  voice is the user-side workaround.
+- Phones and single-network clients stayed under the limit: 0 rejections in every phone run. The test
+  harness avoided the problem by passing only Wi-Fi candidates to its automated participants. The app
+  itself was not changed.
+- v1.1.0 has the same limit with at most 6 participants (5 peers), so the defect is not new. It is more
+  likely at 10, and possibly with TURN, which adds relay candidates.
+- Monitoring: the backend logs each refusal as a `voice_signal` event with
+  `"rejection_reason":"rate_limit_exceeded"`.
+- Separate fix after the release (its own branch, review and approval). The options:
+  - size the limit for a full channel, or exempt ICE candidates within a separate cap;
+  - and/or add an ICE restart or renegotiation when a pair fails.
+
+  Then retest 10 participants including a desktop with many adapters.
+
+## 3B. `SUPER_ADMIN_USER_ID` and the Phase 0 staff-role migration (reconciled 2026-12-03)
+
+Leaving `SUPER_ADMIN_USER_ID` empty is the intended v1.2.0 starting state. The consequences were confirmed
+in `backend/staff_roles.py`, `backend/admin_ops.py` and the startup code in `backend/server.py`:
+
+- **No data is changed.** `staff_roles.reconcile` returns "legacy mode" before writing anything when the
+  ID is empty. No account gets a staff role, no `admin_state` migration marker is written, and the audit
+  log gets no migration records. So there is nothing to undo on a rollback.
+- **The v1.1.0 roles and permissions stay in force** (admin, moderator, support): `ROLE_PERMISSIONS`, plus
+  the read-only Administrators page for admins. `ADMIN_EMAIL` keeps bootstrapping administrators as in
+  v1.1.0. There is no Super Admin.
+- **New controls are unavailable to every account, whatever their flags.** The legacy roles do not include
+  these permissions:
+  - `admin:maintenance:manage` (Admin > Maintenance);
+  - `admin:matches:cancel`;
+  - `admin:matches:pause`;
+  - `admin:cards:view` (private cards);
+  - `wallet:*` and `settlements:*`.
+
+  The server refuses these requests with 403. This reinforces the rule that they stay off.
+- **Still available in legacy mode:**
+  - for admins and moderators: Live matches, read-only inspection, silent spectating and administrator
+    voice (`admin:spectate`, `admin:voice`), as in v1.1.0 plus the Phase 2 read-only pages;
+  - for admins: role changes, as in v1.1.0.
+- **Admin > System health shows a warning**, "Staff roles are in legacy mode: SUPER_ADMIN_USER_ID is not
+  configured". This is expected and not a fault.
+- **One consequence even with the ID empty:** in v1.2.0, a role change (`PATCH /api/users/{id}/role`) and
+  an administrator voice or private-card grant need a recent sign-in. That comes from Clerk's `fva` claim,
+  and a missing claim is refused (fail closed). If the production Clerk instance does not issue `fva`,
+  role changes that worked in v1.1.0, and administrator voice, are refused with "Confirm your identity to
+  continue". Players are not affected.
+  - The deployment plan therefore checks `fva` read-only before the deploy.
+  - If it is missing, either deploy and accept that role changes and admin voice are unavailable until
+    Clerk session token version 2 is enabled (a Clerk dashboard change, the owner's decision), or postpone.
+- **Setting the ID later** runs the one-time migration at the next restart. It writes `staff_role` and
+  keeps the legacy `role` field in step, so v1.1.0 still reads the correct role after a rollback. Accounts
+  given Wallet Admin or Read-only have no staff access under v1.1.0. It stays gated on the checks in
+  section 4: `fva`, real-Clerk re-verification, privileged sessions ended on role changes.
+
+## 3C. Rollback compatibility with what v1.2.0 writes at startup (confirmed 2026-12-03)
+
+v1.2.0 runs no migration of existing documents at startup while `SUPER_ADMIN_USER_ID` is empty. It writes
+only the following:
+
+| Startup write | Effect on a rollback to v1.1.0 |
+|---|---|
+| Retired role names rewritten (`users.role`) | Same code as v1.1.0; no change |
+| Staff-role reconciliation | Nothing written while the ID is empty (section 3B) |
+| New indexes: `cancelled_matches`, `match_pause_requests` (new collections); partial unique `admin_audit_logs.env_seq_unique` (only documents with `seq`); partial non-unique `games.env_cancel_kind_cancelled` | Left in place. v1.1.0 audit records have no `seq`, so the partial unique index never refuses them. Unused indexes cost nothing. |
+| Server heartbeat document in `admin_state` | Ignored by v1.1.0 |
+| Audit records with `seq`/chain fields | v1.1.0's audit page projects named fields only, so the extra fields are ignored |
+| Active matches loaded with a restart hold (`clock_at`) | Ignored by v1.1.0. Deploys and rollbacks run with no active match in any case. |
+| Room clean-up (starting → lobby, public lobbies deleted, stake holds recovered) | Same as v1.1.0 |
+
+State that v1.1.0 cannot handle exists only after a control is used: persistent maintenance, a paused match
+or pause mode, or an administrative cancellation. `release_compat.py` refuses a v1.1.0 target in exactly
+those cases (`rollback.sh` twice, `deploy.sh` before its automatic switch back, and systemd once
+`release-guard.conf` is installed). With every control off, a rollback to v1.1.0 is code-only and safe.
+The standing rule still applies: no active match, never `--allow-active`.
+
+Installing `admin-void-guard.conf` makes systemd refuse to start any release without
+`release_guards/admin_void_settlement.txt`, which includes v1.1.0. From that point the earliest rollback
+target is v1.2.0. The deployment plan therefore installs that drop-in only together with
+`ADMIN_CANCEL_ENABLED`. `release-guard.conf` is installed right after the deploy, because it still allows
+v1.1.0 while none of that state exists. This orders the guards more precisely than checklist section 3,
+which installs both before any control. Each control still needs both installed and verified first.
 
 ## 4. Mandatory checks before enabling each control (separate approval each)
 
@@ -82,7 +193,7 @@ Not blockers, but must be part of the deploy itself (standard procedure, `deploy
 | `ADMIN_CANCEL_ENABLED=true` | The guards above, plus manual coin-refund verification on the release candidate (cancel a coin table in both games: every entry refunded once, no fee, "Refunded" only after verification) |
 | `MATCH_PAUSE_ENABLED=true` | The guards above (including the `paused_matches.txt` refusal check) and the runbook note that paused matches block deployments |
 | `SUPER_ADMIN_USER_ID` (staff roles migration) | Production Clerk session tokens carry `fva` (token version 2). Real-Clerk re-verification for a role change, with and without a second factor. Role changes end the target's privileged sessions (checklist section 2) |
-| `VOICE_MAX_PARTICIPANTS=10`, `VOICE_ADMIN_PLACES=2` (active from the deploy, see section 3, item 1) | The ten-participant voice test on mobile devices (10 simultaneous participants, e.g. 4 players + 4 spectators + 2 administrators; audio, CPU, battery, heat). Recommended with it: a hand check of the 10-place division in both games |
+| `VOICE_MAX_PARTICIPANTS=10`, `VOICE_ADMIN_PLACES=2` (active from the deploy, see section 3, item 1) | Partially validated and accepted by the owner (2026-12-03): Dehla Pakad at 10 for 6.4 minutes on one Android phone plus nine automated participants. The battery, long-session heat, Bidding at 10, reconnect, iPhone, mobile data/TURN and hand-checked admin voice are unverified and monitored after the release. The rate-limit defect (section 3A) is fixed separately. |
 
 ## 5. Optional / deferred manual checks (automated coverage exists; not blocking)
 
@@ -186,12 +297,15 @@ nothing was downloaded. Outputs are in
 
 ## 8. Recommended order
 
-1. Owner: the ten-participant voice test on mobile devices (section 3, item 1).
-2. Owner approval: commit v1.2.0 to a release branch, push, open a pull request, review.
-3. Deploy with all new controls off (section 3 list) and voice at 10/2, check System health.
-4. Later, one at a time, each with its checks (section 4):
-   1. guards
+1. Done: the ten-participant voice test (partial, accepted); the release branch, its push and the pull
+   request.
+2. Owner approval: merge into `development`, fast-forward `main`, tag `v1.2.0`.
+3. Deploy with all new controls off (section 3 list), staff roles in legacy mode and voice at 10/2. Then
+   check System health, install `release-guard.conf`, and monitor voice (`docs/deployment-plan-v1.2.0.md`).
+4. After the release: the voice signalling fix (section 3A), as its own change.
+5. Later, one at a time, each with its checks (section 4):
+   1. guard refusal verification
    2. persistent maintenance
-   3. `ADMIN_CANCEL_ENABLED`
+   3. `ADMIN_CANCEL_ENABLED`, with `admin-void-guard.conf`
    4. `MATCH_PAUSE_ENABLED`
    5. `SUPER_ADMIN_USER_ID`

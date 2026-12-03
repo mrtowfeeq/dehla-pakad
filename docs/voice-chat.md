@@ -60,8 +60,23 @@ One match's voice channel has `VOICE_MAX_PARTICIPANTS` places (default and maxim
 - The server sends the division (`total`, `player_places`, `spectator_places`, `admin_places`) to the admin
   spectator view and the inspection page, which show those numbers as they are, so both always agree.
 
-This (`VOICE_MAX_PARTICIPANTS=10`, `VOICE_ADMIN_PLACES=2`) is the intended v1.2.0 production configuration,
-**subject to a ten-participant voice test on mobile devices passing before it is enabled in production** (docs/release-checklist-v1.2.0.md, section 5).
+This (`VOICE_MAX_PARTICIPANTS=10`, `VOICE_ADMIN_PLACES=2`) is the v1.2.0 production configuration. The
+ten-participant mobile test was partially performed and accepted for a controlled release by the owner on
+2026-12-03. The measurements and the unverified parts are in `docs/release-checklist-v1.2.0.md`,
+section 6A.
+
+### Known defect: signalling rate limit with many ICE candidates (fix planned after v1.2.0)
+
+The per-user signalling limit (100 messages per 10 seconds, `RATE_LIMIT` in `backend/voice.py`) can be
+exceeded when a participant joins a full channel from a desktop with many network adapters (VPN, WSL,
+Hyper-V, Docker). That desktop sends an offer or answer plus about 12–15 ICE candidates to each of nine
+peers. Dropped candidates, or a dropped answer, leave that pair unconnected: those two cannot hear each
+other. The browser does not renegotiate, so the pair does not recover until one of them leaves and
+rejoins voice.
+
+Phones and single-network clients stay under the limit. Refusals are logged as `voice_signal` with
+`"rejection_reason":"rate_limit_exceeded"`. The fix belongs in a separate change: size or split the limit
+for ICE candidates, and/or add an ICE restart. See `docs/release-readiness-v1.2.0.md`, section 3A.
 
 ## Administrator microphone: what is enforced where
 
