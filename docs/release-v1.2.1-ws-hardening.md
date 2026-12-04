@@ -1,8 +1,15 @@
 # v1.2.1 WebSocket hardening: configuration change and outstanding integration tests
 
-Status: prepared on branch `perf/ws-concurrency-audit`, not deployed. Nothing in this document has been applied to
-production. The v1.2.0 Stage B pause is unaffected. Background and results:
-[performance-audit-ws-concurrency.md](performance-audit-ws-concurrency.md).
+Status (2026-12-04): **deployed to production.**
+- Release: tag `v1.2.1` = `9a8f4686e94f1032a2b5c47e065df9c63516a584`, in
+  `/opt/dehla-pakad/releases/20261204-125901-v1.2.1`.
+- Section 1: applied. The `ws-limits.conf` drop-in is installed beside the four existing guards, and the running
+  process uses `--ws-max-size 65536 --ws-max-queue 32 --workers 1`.
+- Section 2: passed, 35/35 real-MongoDB tests (all five suites, including the primary change) on 2026-12-04.
+- Section 3: staging was skipped by owner decision; live validation on production is **pending**.
+- Rollback target: v1.2.0, `/opt/dehla-pakad/releases/20261203-133905-v1.2.0`.
+
+Background and results: [performance-audit-ws-concurrency.md](performance-audit-ws-concurrency.md).
 
 ## 1. Required deployment configuration change: WebSocket protocol limits
 

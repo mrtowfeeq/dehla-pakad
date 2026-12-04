@@ -1,6 +1,7 @@
 # Phase 2B: persistent match pause and resume (approved plan, implemented locally)
 
-Status: **implemented locally 2026-12-03, not committed, not deployed.** Awaiting the owner's review. The operating
+Status (2026-12-04): committed in v1.2.0 (`afeecdd`), live since the v1.2.0 deployment on 2026-12-03, with
+`MATCH_PAUSE_ENABLED=true` in production; carried forward unchanged in v1.2.1. The operating
 guide is `docs/admin-maintenance.md`, "Pausing matches". Nothing here changes either game's rules: the engines
 (`engine.py`, `game_types/bidding/engine.py`) are not touched. A pause only stops the clock and the
 server-side drivers around them.

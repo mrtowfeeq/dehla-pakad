@@ -2,7 +2,13 @@
 
 Prepared 2026-12-03, after the feature freeze; updated the same day after the mobile voice test. Scope:
 Phases 0, 1, 2 and 2B, committed on `release/v1.2.0` (on top of `v1.1.0`), with a pull request into
-`development`. Nothing has been merged, tagged, deployed or changed on production. Detailed evidence:
+`development`. At the time of writing, nothing had been merged, tagged, deployed or changed on production.
+**Status (2026-12-04):**
+- v1.2.0 was deployed on 2026-12-03 and superseded by v1.2.1 on 2026-12-04 (see `deployment-plan-v1.2.0.md`).
+- Known issues from this report remain open, including the voice signalling rate limit (section 3A) and the
+  deferred manual checks (section 5).
+
+Detailed evidence:
 `docs/release-checklist-v1.2.0.md`. Deployment steps and commands: `docs/deployment-plan-v1.2.0.md`.
 
 ## 1. Verdict

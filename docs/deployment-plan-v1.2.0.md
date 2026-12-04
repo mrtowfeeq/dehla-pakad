@@ -1,6 +1,18 @@
 # v1.2.0 deployment plan
 
-Prepared 2026-12-03. Nothing in this plan has been run. The owner runs every production step personally;
+> **Status (2026-12-04): executed. Historical.**
+> - v1.2.0 went live on 2026-12-03 in `/opt/dehla-pakad/releases/20261203-133905-v1.2.0`.
+> - It was superseded by v1.2.1 on 2026-12-04; v1.2.0 is now the rollback target.
+> - State reported by the owner after the v1.2.0 deployment:
+>   - Super Admin migration completed;
+>   - `BIDDING_ENABLED`, `ADMIN_CANCEL_ENABLED` and `MATCH_PAUSE_ENABLED` are true;
+>   - voice 10/2;
+>   - all four guards installed, including `admin-void-guard.conf`, so rollback to v1.1.0 is no longer possible;
+>   - Atlas runs MongoDB 8.0.39.
+>
+> The "stays off" settings and the v1.1.0 statements below describe the plan as written, not the current state.
+
+Prepared 2026-12-03. The owner runs every production step personally;
 merging, tagging and deploying each need the owner's explicit approval first. Background: the readiness
 report (`docs/release-readiness-v1.2.0.md`), the release checklist (`docs/release-checklist-v1.2.0.md`) and
 the deploy kit (`deploy/README.md`).

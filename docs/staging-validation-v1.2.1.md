@@ -1,5 +1,19 @@
 # v1.2.1 staging validation procedure
 
+> **Status (2026-12-04): not used.** The owner skipped staging. v1.2.1 was deployed directly to production on
+> 2026-12-04, with persistent maintenance in drain mode during the switch. Live validation on production is
+> **pending**.
+>
+> Still in force from this document:
+> - section 6.2, the production rollback triggers;
+> - section 7, the `ws-limits.conf` drop-in, installed on production;
+> - section 7.4, rolling back the drop-in alone.
+>
+> Correction to section 7.1: check with `grep -l '^ExecStart='`, with the `=`. Without it, the pattern also
+> matches the `ExecStartPre=` line in `release-guard.conf`.
+>
+> The guardrails below that mention the v1.2.0 Stage B pause are historical: v1.2.0 went live on 2026-12-03.
+
 Release under validation: branch `perf/ws-concurrency-audit`, commits
 `e0db9477959a1dcb5a723ad4c368c3e68103918b` (outboxes, lanes, voice cache, metrics) and
 `55aad54fcb5ecbfa89fdbb19968ea584ff5fe584` (reconnect backoff, voice race, protocol limits), plus the lobby

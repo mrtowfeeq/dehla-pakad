@@ -1,8 +1,8 @@
 # Multiplayer performance and WebSocket concurrency audit (2026-12-03)
 
-Status: implemented locally on branch `perf/ws-concurrency-audit` (not committed, not deployed), with
-voice authorization option (b). Sections 1–4 are the original analysis and plan; section 5 records what was
-implemented, the benchmarks and the test results.
+Status (2026-12-04): released as **v1.2.1** (commits e0db947, 55aad54 and 9a8f468) and deployed to production on
+2026-12-04. Live validation on production is pending. Built with voice authorization option (b). Sections 1–4
+are the original analysis and plan; section 5 records what was implemented, the benchmarks and the test results.
 
 ## 1. Summary
 
@@ -339,9 +339,10 @@ function).
 
 ### 5.6 Deployment and rollback
 
-- No data migration, no index change, no new environment variable, no Nginx or systemd change.
-- Decided: kept separate from v1.2.0 and prepared for **v1.2.1**, after v1.2.0 is live and verified. The v1.2.0
-  Stage B pause is unaffected.
+- No data migration, no index change, no new environment variable, no Nginx change. One systemd drop-in was
+  added at deployment, `ws-limits.conf` (protocol limits; `release-v1.2.1-ws-hardening.md` section 1).
+- Kept separate from v1.2.0 and released as **v1.2.1** after v1.2.0 went live (2026-12-03). v1.2.1 was deployed
+  on 2026-12-04.
 - Usual flow: commit on `perf/ws-concurrency-audit` → merge to `development` → test → `main` → release tag;
   the owner runs every production command. Deploy backend and frontend together (the frontend change is
   additive and safe with either backend).
