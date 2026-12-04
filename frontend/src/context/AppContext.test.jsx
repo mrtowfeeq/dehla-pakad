@@ -395,86 +395,142 @@ test("after a backend restart each attempt waits its randomized backoff, one att
   for (const ms of [375, 1250, 2000, 3500, 9000, 6000, 10000]) await expectNextAttemptAfter(ms);
 });
 
-test("the backoff starts again only after authentication and state synchronization", async () => {
+// Authenticates the latest socket (hello), optionally with an active match.
+function authenticateLatest(activeGameId = null) {
+  const ws = MockWebSocket.instances[MockWebSocket.instances.length - 1];
+  act(() => { ws.open(); ws.message({ type: "hello", active_game_id: activeGameId }); });
+  return ws;
+}
+
+async function stayConnected(ms) {
+  await act(async () => { jest.advanceTimersByTime(ms); });
+}
+
+test("the backoff starts again only after 10 s of stable authenticated connection, and with a match its state", async () => {
   jest.useFakeTimers();
   randomSequence([]);  // 0.5 throughout: the delays are exactly 500, 1000, 2000, 4000 ...
   await waitForSocket();
   await expectNextAttemptAfter(500);
   await expectNextAttemptAfter(1000);
+
+  // Lobby: hello alone does not reset; 10 s connected without a break does.
+  authenticateLatest(null);
+  expect(currentApp.connected).toBe(true);
+  await stayConnected(STABLE_CONNECTION_MS - 1);
+  await expectNextAttemptAfter(2000);
+  authenticateLatest(null);
+  await stayConnected(STABLE_CONNECTION_MS);
+  await expectNextAttemptAfter(500);
+  await expectNextAttemptAfter(1000);
+
+  // Active match: its state arrived at once, but the connection was short: no reset.
+  let ws = authenticateLatest("g1");
+  act(() => ws.message({ type: "game_state", game_id: "g1", state: { seq: 3 } }));
+  await stayConnected(STABLE_CONNECTION_MS - 1);
   await expectNextAttemptAfter(2000);
 
-  // Authenticated, but the active match's state has not arrived yet: the backoff continues.
-  let ws = MockWebSocket.instances[MockWebSocket.instances.length - 1];
-  act(() => { ws.open(); ws.message({ type: "hello", active_game_id: "g1" }); });
-  expect(currentApp.connected).toBe(true);
+  // Active match: 10 s connected, but its state never arrived (a state for another match does not count).
+  ws = authenticateLatest("g1");
+  act(() => ws.message({ type: "game_state", game_id: "other", state: { seq: 1 } }));
+  await stayConnected(STABLE_CONNECTION_MS * 3);
   await expectNextAttemptAfter(4000);
 
-  // Authenticated and synchronized (the match state arrived): the next drop starts from 0.5 s.
-  ws = MockWebSocket.instances[MockWebSocket.instances.length - 1];
-  act(() => {
-    ws.open();
-    ws.message({ type: "hello", active_game_id: "g1" });
-    ws.message({ type: "game_state", game_id: "g1", state: { seq: 3 } });
-  });
+  // Active match: state arrived and 10 s connected (either order): reset.
+  ws = authenticateLatest("g1");
+  act(() => ws.message({ type: "game_state", game_id: "g1", state: { seq: 4 } }));
+  await stayConnected(STABLE_CONNECTION_MS);
   await expectNextAttemptAfter(500);
-  await expectNextAttemptAfter(1000);
-
-  // A state for another match does not count; staying connected long enough does.
-  ws = MockWebSocket.instances[MockWebSocket.instances.length - 1];
-  act(() => {
-    ws.open();
-    ws.message({ type: "hello", active_game_id: "g1" });
-    ws.message({ type: "game_state", game_id: "other", state: { seq: 1 } });
-  });
-  await act(async () => { jest.advanceTimersByTime(STABLE_CONNECTION_MS); });
-  await expectNextAttemptAfter(500);
-
-  // Without an active match, hello is the whole synchronization.
-  await expectNextAttemptAfter(1000);
-  ws = MockWebSocket.instances[MockWebSocket.instances.length - 1];
-  act(() => { ws.open(); ws.message({ type: "hello", active_game_id: null }); });
+  ws = authenticateLatest("g1");
+  await stayConnected(STABLE_CONNECTION_MS);
+  await expectNextAttemptAfter(1000);  // stable but not yet synchronized
+  ws = authenticateLatest("g1");
+  await stayConnected(STABLE_CONNECTION_MS + 5000);
+  act(() => ws.message({ type: "game_state", game_id: "g1", state: { seq: 5 } }));
   await expectNextAttemptAfter(500);
 });
 
-test("when the active match never synchronizes, the 10 s fallback cannot cause rapid reconnections", async () => {
+test("repeated short-lived authenticated lobby connections keep the backoff growing", async () => {
   jest.useFakeTimers();
   randomSequence(Array.from({ length: 400 }, () => 0));  // the shortest possible spread every time
   await waitForSocket();
-  const openAndAuthenticate = () => {
-    const ws = MockWebSocket.instances[MockWebSocket.instances.length - 1];
-    // Authenticated with an active match, but its state never arrives (synchronization fails).
-    act(() => { ws.open(); ws.message({ type: "hello", active_game_id: "g1" }); });
-  };
-
-  // Dropped before 10 s connected: the backoff keeps growing, it is never reset.
-  for (const ms of [375, 750, 1500, 3000, 6000, 6000]) {
-    openAndAuthenticate();
-    await act(async () => { jest.advanceTimersByTime(STABLE_CONNECTION_MS - 1); });
-    await expectNextAttemptAfter(ms);
-  }
-
-  // Worst case: each connection survives exactly 10 s, so the backoff resets every time. Even then each cycle
-  // is at least 10 s connected plus the shortest delay: never more than one attempt per 10.375 s.
   const started = Date.now();
   const attemptsBefore = MockWebSocket.instances.length;
-  for (let cycle = 0; cycle < 30; cycle += 1) {
-    openAndAuthenticate();
-    await act(async () => { jest.advanceTimersByTime(STABLE_CONNECTION_MS); });
-    await expectNextAttemptAfter(375);
+  const delays = [375, 750, 1500, 3000, 6000, 6000, 6000, 6000];
+  for (const ms of delays) {
+    authenticateLatest(null);  // the server accepted the sign-in ...
+    await stayConnected(STABLE_CONNECTION_MS - 1);  // ... and closed the connection just before it was stable
+    await expectNextAttemptAfter(ms);
   }
-  const attempts = MockWebSocket.instances.length - attemptsBefore;
-  const minutes = (Date.now() - started) / 60000;
-  expect(attempts).toBe(30);
-  expect((Date.now() - started) / attempts).toBeGreaterThanOrEqual(STABLE_CONNECTION_MS + 375);
-  expect(attempts / minutes).toBeLessThanOrEqual(6);
+  expect(MockWebSocket.instances.length - attemptsBefore).toBe(delays.length);
+  // Each cycle is almost 10 s connected plus a growing delay: never a tight loop.
+  expect((Date.now() - started) / delays.length).toBeGreaterThan(STABLE_CONNECTION_MS);
 
-  // A connection's timer never outlives it: 9 s on one connection plus 1 s on the next is not 10 s connected.
-  openAndAuthenticate();
-  await act(async () => { jest.advanceTimersByTime(STABLE_CONNECTION_MS - 1000); });
-  await expectNextAttemptAfter(750);  // second step after the last reset: no reset here
-  openAndAuthenticate();
-  await act(async () => { jest.advanceTimersByTime(1000); });  // 10 s after the previous hello, 1 s after this
-  await expectNextAttemptAfter(1500);  // still growing: the earlier connection's timer was cancelled on close
+  // Time is never carried over: 9 s on one connection plus 1 s on the next is not 10 s connected.
+  authenticateLatest(null);
+  await stayConnected(STABLE_CONNECTION_MS - 1000);
+  await expectNextAttemptAfter(6000);
+  authenticateLatest(null);
+  await stayConnected(1000);
+  await expectNextAttemptAfter(6000);  // still at the cap: the earlier connection's timer was cancelled on close
+});
+
+test("repeated 1013 closes right after authentication back off to the cap, in the lobby and in a match", async () => {
+  jest.useFakeTimers();
+  randomSequence(Array.from({ length: 400 }, () => 0));
+  await waitForSocket();
+  const started = Date.now();
+  let attempts = 0;
+  const series = [
+    [null, [375, 750, 1500, 3000, 6000, 6000, 6000]],
+    // After the stable connection's own drop (375 below), the next series continues from the second step.
+    ["g1", [750, 1500, 3000, 6000, 6000, 6000]],
+  ];
+  for (const [activeGameId, steps] of series) {
+    for (const ms of steps) {
+      const ws = authenticateLatest(activeGameId);
+      if (activeGameId) act(() => ws.message({ type: "game_state", game_id: activeGameId, state: { seq: 1 } }));
+      await stayConnected(50);  // an overloaded server closes the new connection at once
+      await expectNextAttemptAfter(ms, 1013);
+      attempts += 1;
+    }
+    // A stable connection (here: 10 s in the lobby) starts the next series from the shortest delay again.
+    authenticateLatest(null);
+    await stayConnected(STABLE_CONNECTION_MS);
+    await expectNextAttemptAfter(375, 1013);
+    attempts += 1;
+  }
+  // expectNextAttemptAfter checked every delay exactly (no attempt a moment early): once at the cap, at most one
+  // attempt per 6 s even with the shortest spread, i.e. 10 per minute, never a tight loop.
+  expect(attempts).toBe(15);  // 7 + 6 overloaded attempts and two stable connections
+  expect(Date.now() - started).toBeGreaterThan(375 + 750 + 1500 + 3000 + 6000 * 3 + 375 + 750 + 1500 + 3000 + 6000 * 3);
+});
+
+test("simultaneous reconnect signals give one attempt, and the new connection must earn its own stability", async () => {
+  jest.useFakeTimers();
+  randomSequence([]);
+  await waitForSocket();
+  authenticateLatest(null);
+  await stayConnected(STABLE_CONNECTION_MS);  // stable: the backoff is at its start
+  // The backend restarts: the close, a duplicate close and the browser's "online" event arrive together.
+  const first = MockWebSocket.instances[0];
+  act(() => {
+    first.serverClose(1012);
+    first.serverClose(1006);
+    window.dispatchEvent(new Event("online"));
+    window.dispatchEvent(new Event("online"));
+  });
+  await flushPromises();
+  await stayConnected(60000);
+  await flushPromises();
+  expect(MockWebSocket.instances).toHaveLength(2);  // one attempt, the retry timer cleared rather than doubled
+  expect(getToken).toHaveBeenCalledTimes(2);
+  // The new connection authenticates; it does not inherit the earlier connection's stability.
+  authenticateLatest(null);
+  await stayConnected(STABLE_CONNECTION_MS - 1);
+  await expectNextAttemptAfter(500);  // retry 0 came from "online"; this drop counts as the first step
+  authenticateLatest(null);
+  await stayConnected(STABLE_CONNECTION_MS - 1);
+  await expectNextAttemptAfter(1000);  // and the next one grows
 });
 
 test("a prolonged outage keeps one attempt at a time, at most every 10 s, and recovers at once", async () => {
@@ -538,7 +594,10 @@ test("a successful connection clears an earlier refusal", async () => {
   await expectNextAttemptAfter(500, 4401);
   const ws = MockWebSocket.instances[1];
   act(() => { ws.open(); ws.message({ type: "hello", active_game_id: null }); });
-  await expectNextAttemptAfter(500, 4401);  // a later refusal is again retried once
+  // A later refusal is again retried once (hello cleared the refusal count). The delay keeps growing, because
+  // this connection was not stable for STABLE_CONNECTION_MS.
+  await expectNextAttemptAfter(1000, 4401);
+  await expectNextAttemptAfter(2000, 1006);  // retried: one refusal is not final
 });
 
 test("a pending retry is cancelled on logout and on unmount", async () => {

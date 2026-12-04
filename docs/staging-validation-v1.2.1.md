@@ -2,8 +2,13 @@
 
 Release under validation: branch `perf/ws-concurrency-audit`, commits
 `e0db9477959a1dcb5a723ad4c368c3e68103918b` (outboxes, lanes, voice cache, metrics) and
-`55aad54fcb5ecbfa89fdbb19968ea584ff5fe584` (reconnect backoff, voice race, protocol limits), on top of v1.2.0
+`55aad54fcb5ecbfa89fdbb19968ea584ff5fe584` (reconnect backoff, voice race, protocol limits), plus the lobby
+reconnect fix committed after this document's first version (section 5), on top of v1.2.0
 (`f93e119`). Background: [performance-audit-ws-concurrency.md](performance-audit-ws-concurrency.md).
+
+**Release commit.** Below, `$RELEASE` is the full hash of the approved tip of `perf/ws-concurrency-audit`
+(`git rev-parse perf/ws-concurrency-audit` on the development machine), recorded in the staging approval. Its
+history must contain `55aad54`, `e0db947` and `f93e119`.
 
 **Guardrails for everything below**
 
@@ -57,7 +62,8 @@ sleep 10 && mongosh --port 27017 --quiet --eval 'rs.status().members.map(m => m.
 #    branch if the owner approved a push)
 git clone <repository URL> ~/dehla && cd ~/dehla
 git fetch ~/dehla-v1.2.1.bundle perf/ws-concurrency-audit:refs/heads/perf/ws-concurrency-audit   # bundle route
-git checkout --detach 55aad54fcb5ecbfa89fdbb19968ea584ff5fe584
+RELEASE=<full hash>   # see the top of this document
+git checkout --detach "$RELEASE"
 cd backend && python3.12 -m venv venv && ./venv/bin/pip install -r requirements.txt
 
 # 4. Run (serially; the suites manage their own processes)
@@ -85,7 +91,7 @@ docker exec dehla-rs-test mongosh --quiet --eval "rs.initiate({_id:'rs0',members
 docker exec dehla-rs-test mongosh --quiet --eval "rs.status().members[0].stateStr"   # PRIMARY
 ```
 
-From `backend\` of the checkout at `55aad54`:
+From `backend\` of a checkout at `$RELEASE`:
 
 ```powershell
 $env:SETTLEMENT_TEST_MONGO_URL = "mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true"
@@ -110,7 +116,7 @@ Staging is a **separate server**, not the production VPS: the production VPS's p
 | Domain and TLS | `staging.dehlapakad.tech`: one new DNS `A` record to the staging IP (no change to the existing records). Let's Encrypt certificate for that name only. |
 | Nginx | A copy of `deploy/nginx/dehlapakad.tech.conf` with `server_name staging.dehlapakad.tech`, its own certificate paths, and the `www` redirect blocks removed. Same `/api/`, WebSocket upgrade, `/api/internal/` (loopback-only) and timeouts as production. Add HTTP basic auth or an IP allow-list on the site to keep it private. |
 | Database | A **separate Atlas project/cluster** (or at minimum a separate cluster), e.g. `dehla-staging`, same region and tier class as production. Database `DB_NAME=dehla_staging`. A database user whose role is limited to `dehla_staging`. Network access: the staging IP only. Never the production cluster, and not the development database (test keys use the same `preview` data scope as development, so sharing a database would mix the data). |
-| Clerk | The Clerk **development/test** instance only: `pk_test_…` / `sk_test_…` (gives the `preview` data scope). Never the live keys. Add `https://staging.dehlapakad.tech` wherever the instance lists allowed origins/redirects. Test users (section 4.1) created in that instance. |
+| Clerk | **A dedicated Clerk application for staging** (e.g. `dehla-staging`), using its development instance: its own `pk_test_…` / `sk_test_…` (gives the `preview` data scope), its own signing keys, users and settings. Not the application used for local development, and never the live keys. Allowed origins/redirects: `https://staging.dehlapakad.tech` only. Same sign-in methods as production. Test users (section 4.1) created in that application. See 2.2. |
 | Backend env (`/opt/dehla-pakad/shared/backend.env`, chmod 600) | `MONGO_URL` = staging cluster; `DB_NAME=dehla_staging`; `CLERK_PUBLISHABLE_KEY` / `CLERK_SECRET_KEY` = test instance; `ADMIN_EMAIL` = the owner's test account email; `SUPER_ADMIN_USER_ID` = the owner's **test-instance** user id (only after that account is an admin, see `docs/admin-roles.md`); `CORS_ORIGINS` empty; `TRUSTED_PROXY_CIDRS=127.0.0.1/32`; `ADMIN_CANCEL_ENABLED` and `MATCH_PAUSE_ENABLED` = the values planned for production (so staging tests what production will run); `VOICE_MAX_PARTICIPANTS=10`, `VOICE_ADMIN_PLACES=2`; `VOICE_TURN_URLS`, `VOICE_TURN_SHARED_SECRET` (staging TURN, below), `VOICE_TURN_CREDENTIAL_TTL_SECONDS=600`; `API_DOCS` unset; `BIDDING_ENABLED` = the value planned for production; `BIDDING_DEV_ROOMS` / `BIDDING_DEV_COMPETITIVE` unset. Leave `VOICE_STUN_URLS` at its default unless production sets it. |
 | Frontend | Built by `deploy.sh` from the same commit; no `frontend.env` (site and `/api` share the staging domain). The publishable key comes from the backend. |
 | Uvicorn | The production unit file unchanged, plus the section 7 drop-in (staging validates exactly what production will run): one worker, `--ws-max-size 65536 --ws-max-queue 32`. |
@@ -123,10 +129,10 @@ Staging is a **separate server**, not the production VPS: the production VPS's p
 | Resource | Production | Staging | How isolation is checked |
 | --- | --- | --- | --- |
 | MongoDB | production Atlas cluster, production `DB_NAME` | separate Atlas project/cluster, `DB_NAME=dehla_staging`, user limited to it, staging IP only | staging `MONGO_URL` host differs from production; the staging DB user cannot list the production database |
-| Clerk keys | live instance (`pk_live_`), data scope `live` | development instance (`pk_test_`), data scope `preview` | `ENV` is derived from the key prefix (`server.py`: `pk_live_` gives `live`, anything else `preview`) |
-| Session tokens | signed by the live instance | signed by the development instance | the backend verifies tokens with the JWKS of its own `CLERK_SECRET_KEY`'s instance (`clerk_auth.verify_session_token`), so a production token is refused on staging (4401) and a staging token on production |
+| Clerk keys | production application, live instance (`pk_live_`), data scope `live` | dedicated staging application (`pk_test_`), data scope `preview` | `ENV` is derived from the key prefix (`server.py`: `pk_live_` gives `live`, anything else `preview`) |
+| Session tokens | signed by the live instance | signed by the development instance | the backend verifies tokens with the JWKS of its own `CLERK_SECRET_KEY`'s instance (`clerk_auth.verify_session_token`), so a production token is refused on staging (4401) and a staging token on production; with the dedicated staging application, a local-development token is refused on staging too |
 | TURN | production coturn, production `static-auth-secret`, `realm=dehlapakad.tech` | staging coturn on the staging server, new secret, `realm=staging.dehlapakad.tech` | staging credentials (HMAC of the staging secret) are refused by the production relay and vice versa; `VOICE_TURN_URLS` points at the staging host |
-| Allowed origins | `CORS_ORIGINS` empty (same origin) | `CORS_ORIGINS` empty (same origin: `https://staging.dehlapakad.tech`) | no cross-origin API access in either; the staging origin is added only to the Clerk development instance |
+| Allowed origins | `CORS_ORIGINS` empty (same origin) | `CORS_ORIGINS` empty (same origin: `https://staging.dehlapakad.tech`) | no cross-origin API access in either; the staging origin is added only to the staging Clerk application. `/api/ws` has no origin check yet (section 8) |
 | WebSocket endpoint | `wss://dehlapakad.tech/api/ws` | `wss://staging.dehlapakad.tech/api/ws` | the frontend builds the address from its own page origin (no `REACT_APP_BACKEND_URL` on either); after the deploy, DevTools on staging shows the socket on the staging host only |
 | Cookies | Clerk cookies of the live instance for `dehlapakad.tech` | Clerk development-instance cookies for `staging.dehlapakad.tech` | the backend never reads cookies (it authenticates with `Authorization: Bearer` and the WebSocket `auth` message only), so a production cookie sent to the staging host is ignored. Testers still use a **separate browser profile** for staging, because Clerk can set some cookies (e.g. `__client_uat`) on the parent domain `dehlapakad.tech`, which the browser also sends to `staging.`; mixing them can cause sign-in loops on either site |
 | Server, Nginx, systemd, backups | production VPS | staging VPS | different IP and hostname; nothing installed on the production VPS |
@@ -135,29 +141,35 @@ Note on the WebSocket endpoint: the backend has no `Origin` check on `/api/ws` (
 WebSockets). Isolation therefore rests on the token check above, which is instance-specific. This is the current
 production behaviour too and is not changed by v1.2.1.
 
-### 2.2 Clerk resources intentionally shared with local development
+### 2.2 Clerk: a dedicated staging application (recommended), and what sharing would mean
 
-Staging uses the Clerk **development** instance that local development (`localhost`) also uses. Shared:
+Use a **separate Clerk application** for staging, not the application whose development instance local
+development (`localhost`) uses. Nothing in the code changes: staging simply gets that application's
+`pk_test_…`/`sk_test_…`. With it, staging shares nothing with production or local development:
 
-- **User pool and user IDs.** The same test accounts and `user_...` IDs exist for local development and
-  staging; profiles, coins, medals and roles are separate because the databases are separate (the same user ID
-  is a new player on staging). `SUPER_ADMIN_USER_ID` on staging is the owner's development-instance user ID.
-- **Signing keys.** A session token issued for `localhost` is accepted by the staging backend and vice versa
-  (the backend does not check the token's authorized party, `azp`). Acceptable because both are test systems
-  with test accounts only; never put a real user's account in the development instance.
-- **Sessions.** Signing a test account in on staging and on `localhost` gives two Clerk sessions of one account.
-  The single-session rule (4409) is enforced per backend: each backend records sessions in its own database
-  (`user_sessions`) and revokes in Clerk only an older session it has itself seen. So a staging sign-in does not
-  sign `localhost` out, but a token carried from one to the other (shared signing keys, above) would be treated
-  as a competing session there and one of the two would be revoked in Clerk. Use staging-only test accounts
-  during the acceptance test and keep local development off them.
-- **Instance settings.** Allowed origins/redirects (add `https://staging.dehlapakad.tech` next to `localhost`),
-  sign-in methods, email templates, rate limits and the development instance's user cap apply to both.
-  Development instances use Clerk's development domain and its development-browser handshake; the
-  `/api/__clerk` relay is used only with live keys, so it is not exercised on staging (production keeps it).
+| Resource | Production | Local development | Staging (dedicated app) |
+| --- | --- | --- | --- |
+| Users and user IDs | own | own | own (`SUPER_ADMIN_USER_ID` = the owner's ID in the staging app) |
+| Token signing keys (JWKS) | own | own | own: tokens from either other system are refused (4401) |
+| Sessions / single-session revocation | own | own | own |
+| Allowed origins, sign-in methods, email templates, limits | own | own | own |
+| Clerk cookies | live-instance cookies on `dehlapakad.tech` | development cookies on `localhost` | development cookies on `staging.dehlapakad.tech` (and Clerk's development domain) |
 
-If any of this is unacceptable, create a separate Clerk application for staging (its own development keys):
-nothing in the code needs to change.
+Cookies are the one place the browser itself mixes sites: Clerk can set cookies such as `__client_uat` on the
+parent domain `dehlapakad.tech`, which the browser also sends to `staging.dehlapakad.tech`. The backend never
+reads cookies (only `Authorization: Bearer` and the WebSocket `auth` message), so they cannot authenticate
+anyone on the other site; they can only confuse the Clerk scripts in the browser (sign-in loops). Testers use a
+separate browser profile for staging. If that is not acceptable, use a staging domain outside `dehlapakad.tech`.
+
+If the development application were shared instead (not recommended): the same users and signing keys would
+serve local development and staging, so a token issued on `localhost` would be accepted by the staging backend
+(no authorized-party check, section 8.3), each backend could revoke in Clerk a session it saw used against it,
+and settings and the development user cap would be common to both.
+
+**Token audience requirement (not yet implemented, section 8.3).** The backend verifies the token's signature,
+expiry and `sub`, but not its authorized party (`azp`, the origin that obtained it). Isolation between
+production, staging and development therefore rests on each using its **own Clerk application** (own signing
+keys); never point two environments at the same Clerk application with different databases.
 
 ---
 
@@ -192,8 +204,9 @@ sudo install -o dehla -g dehla -m 644 /tmp/dehla-v1.2.1.bundle /opt/dehla-pakad/
 sudo -u dehla git -C /opt/dehla-pakad/repo fetch --tags origin
 sudo -u dehla git -C /opt/dehla-pakad/repo fetch /opt/dehla-pakad/shared/dehla-v1.2.1.bundle \
      perf/ws-concurrency-audit:refs/heads/staging/v1.2.1
-sudo -u dehla git -C /opt/dehla-pakad/repo checkout --detach 55aad54fcb5ecbfa89fdbb19968ea584ff5fe584
-sudo -u dehla git -C /opt/dehla-pakad/repo log --oneline -3   # 55aad54, e0db947, f93e119
+RELEASE=<full hash>   # see the top of this document
+sudo -u dehla git -C /opt/dehla-pakad/repo checkout --detach "$RELEASE"
+sudo -u dehla git -C /opt/dehla-pakad/repo log --oneline -5   # $RELEASE first, then ee8d921, 55aad54, e0db947, f93e119
 ```
 
 ### 3.3 Deploy (staging)
@@ -205,8 +218,8 @@ sudo -u dehla git -C /opt/dehla-pakad/repo log --oneline -3   # 55aad54, e0db947
 sudo -u dehla git -C /opt/dehla-pakad/repo checkout --detach v1.2.0
 sudo -u dehla /opt/dehla-pakad/repo/deploy/scripts/deploy.sh v1.2.0 --first-deploy
 # create test data (section 4.1), play one match on v1.2.0, leave one private room open, then:
-sudo -u dehla git -C /opt/dehla-pakad/repo checkout --detach 55aad54fcb5ecbfa89fdbb19968ea584ff5fe584
-sudo -u dehla /opt/dehla-pakad/repo/deploy/scripts/deploy.sh 55aad54fcb5ecbfa89fdbb19968ea584ff5fe584
+sudo -u dehla git -C /opt/dehla-pakad/repo checkout --detach "$RELEASE"
+sudo -u dehla /opt/dehla-pakad/repo/deploy/scripts/deploy.sh "$RELEASE"
 ```
 
 `deploy.sh` accepts a commit as well as a tag; it checks that the checkout is clean and exactly at it, backs up
@@ -233,7 +246,7 @@ sudo -u dehla /opt/dehla-pakad/repo/deploy/scripts/rollback.sh          # back t
 python3 /opt/dehla-pakad/current/backend/settlement_audit.py /opt/dehla-pakad/shared/backend.env; echo "exit $?"
 ```
 
-Expect: v1.2.0 healthy, users and matches intact, the audit exit code 0. Then deploy `55aad54…` again (3.3).
+Expect: v1.2.0 healthy, users and matches intact, the audit exit code 0. Then deploy `$RELEASE` again (3.3).
 
 ---
 
@@ -283,54 +296,50 @@ health `performance` block right after (it covers the last minute).
 
 ## 5. Verification: the reconnect backoff reset
 
-How the reset works (`frontend/src/context/AppContext.jsx`, effect around lines 103-288). The backoff starts
-again (`connectionHealthy()`, `retry = 0`) in exactly three cases:
+### 5.1 Rule (after the lobby fix)
 
-| Case | When | Bounded by |
-| --- | --- | --- |
-| A | `hello` with **no** active match (`active_game_id` null) | the server only sends `hello` after a complete authentication: Clerk token verified, profile found, no restriction, single-session check passed (`server.py`, `/api/ws`) |
-| B | `hello` with an active match, then that match's `game_state` on the same connection | the same, plus the match state delivered |
-| C | `hello` with an active match, no matching `game_state`, connection still current after `STABLE_CONNECTION_MS` (10 s) | 10 s of one uninterrupted connection |
+`frontend/src/context/AppContext.jsx`. The backoff starts again (`retry = 0`) only when **both** hold for the
+current connection:
 
-Separately, the browser's `online` event (network back after being offline) resets the backoff and connects at
-once; it fires only on an offline-to-online transition of the device.
+1. it has stayed authenticated (`hello` received) for `STABLE_CONNECTION_MS` = 10 s without a break; and
+2. with an active match (`hello.active_game_id`), that match's `game_state` has arrived on this connection.
 
-### 5.1 The 10-second fallback (case C) requires an uninterrupted connection: verified
+`hello` alone no longer resets anything, in the lobby or in a match. The 10-second timer is started by `hello`,
+belongs to that connection only (`forgetConnection()` cancels it and clears its state on close, on a new
+`hello`, on a restriction, on session replacement, on logout and on unmount), and when it fires it acts only if
+its connection is still `wsRef.current`. Nothing carries over from one connection to the next. Unchanged:
+exponential delays from 0.5 s, +/-25 % spread, 10 s maximum (6-10 s at the cap), one attempt and one timer at a
+time, terminal stops (4409, 4428, a second 4401, a permanent restriction).
 
-The timer is started only by `hello` on that connection, cancelled in `onclose` (and on `hello` again,
-restriction, session replacement, logout, unmount), and when it fires it resets only if its own connection is
-still `wsRef.current`. Time is never carried over from one connection to the next. If synchronization keeps
-failing:
+The browser's `online` event (device back from offline) still resets the backoff and connects at once, as
+before; it fires only on an offline-to-online transition of the device.
 
-- a connection that drops in under 10 s resets nothing: the delays keep growing (0.375-0.625, 0.75-1.25,
-  1.5-2.5, 3-5, then 6-10 s);
-- worst case (every connection lasts exactly 10 s, then drops): at least 10 s connected plus the shortest delay
-  (0.375 s) per cycle, so at most one attempt per 10.375 s, about 5.8 per minute per browser; no faster than
-  the capped backoff (one attempt per 6-10 s) and never a tight loop.
+### 5.2 What this closes
 
-Proven by `AppContext.test.jsx` "when the active match never synchronizes, the 10 s fallback cannot cause rapid
-reconnections": shortest random spread every time; drops at 9 999 ms keep the delays growing; 30 worst-case
-cycles stay at >= 10 375 ms per attempt and <= 6 attempts per minute; 9 s on one connection plus 1 s on the next
-does not reset.
+Before the fix, a `hello` without an active match reset the backoff at once, so a server closing authenticated
+lobby connections again and again (1013 under overload) made a browser retry every 0.4-0.6 s instead of backing
+off. Likewise a match's `game_state` reset it at once. Now each such short connection counts as a failed attempt:
+the delays grow to the cap exactly as for refused connections.
 
-### 5.2 Known gap (not fixed in v1.2.1): case A resets at `hello` itself
+Worst case per browser: a connection that stays up just under 10 s each time, then is closed: about 10 s
+connected plus a growing delay per cycle. Exactly 10 s connected then closed: at least 10 s + 0.375 s per cycle,
+at most about 5.8 attempts per minute. Closed at once: the capped backoff, at most one attempt per 6 s.
 
-Without an active match, a connection that authenticates and is then closed by the server at once restarts the
-backoff from 0.375-0.625 s every time, instead of growing. Such a loop needs a full successful authentication
-per attempt (a Clerk session lookup and a database write each), so it cannot happen with a bad token
-(4401 twice is final), a missing profile (4428, final), a restriction (waits for its expiry) or a replaced
-session (4409, final). The server closes an authenticated socket only for overload (1013: `slow_consumer`,
-`send_timeout`, `memory_pressure`; a Clerk outage closes with 1013 *before* `hello`, so the backoff keeps growing), a message over 64 KiB (1009, never sent by this client)
-or a restart. So the realistic case is a lobby browser on a very poor network, or many lobby browsers during
-memory pressure, reconnecting about once per (connection lifetime + 0.4-0.6 s) instead of backing off to 6-10 s.
+### 5.3 Regression tests (`AppContext.test.jsx`)
 
-Measure it in staging: scenario 4 with the throttled phone in the **lobby** (no match), and `ws.opened` per
-minute against the number of online users. Acceptance: no single user above 6 connection attempts per minute
-(DevTools / backend log), `ws.closed.slow_consumer` counted per user.
+| Test | Proves |
+| --- | --- |
+| "the backoff starts again only after 10 s of stable authenticated connection, and with a match its state" | lobby: hello alone and 9.999 s do not reset, 10 s does; match: state without 10 s, 10 s without state (or with another match's state) do not reset; both together (in either order) do |
+| "repeated short-lived authenticated lobby connections keep the backoff growing" | 375, 750, 1500, 3000, then 6000 at the cap with the shortest spread; 9 s plus 1 s on two connections is not stable |
+| "repeated 1013 closes right after authentication back off to the cap, in the lobby and in a match" | 1013 50 ms after hello (lobby, and match with its state) grows to the cap; a stable connection starts the next series from the start |
+| "simultaneous reconnect signals give one attempt, and the new connection must earn its own stability" | two closes and two `online` events at once: one attempt, one token; the new connection does not inherit stability |
+| "a successful connection clears an earlier refusal" (adjusted) | hello still clears the 4401 count (a later refusal is retried once); the delay now keeps growing because the connection was not stable |
+| existing tests | delay formula and bounds, outage behaviour, terminal closes, cancellation on logout/unmount |
 
-Proposed fix (needs separate approval; a frontend-only change): in case A, reset the backoff only after the
-connection has stayed up `STABLE_CONNECTION_MS` (as in case C), or keep `retry` when a connection closed with
-1013 within 10 s of `hello`. Not part of this commit, which contains documentation and a regression test only.
+### 5.4 Staging check
+
+Scenario 4 also with the throttled phone in the **lobby** (no match), DevTools network open: after repeated
+1013 closes the attempts spread out to one per 6-10 s. Acceptance in 6.1.
 
 ---
 
@@ -348,7 +357,7 @@ each minute (`journalctl -u dehla-pakad | grep dehla.perf`). Values in milliseco
 | Locks | `match_lock.hold` p95 < 100, max < 1000; `match_lock.wait` p95 < 100; `voice_lock.hold` p95 < 100 |
 | Queues | `ws.outbox_depth_max` < 64 except during scenarios 4/10; `ws.memory_pressure` = 0; `ws.lane_overflow.*` = 0; `ws.inbound_too_large` = 0 |
 | Slow clients | `ws.closed.slow_consumer` + `ws.closed.send_timeout` > 0 only during scenarios 4/10 (the throttled device) |
-| Reconnection | Scenario 8: all devices reconnected within 15 s; no device more than one connection attempt per 6 s once at the cap (DevTools); the section 5.2 lobby measurement: no user above 6 attempts per minute |
+| Reconnection | Scenario 8: all devices reconnected within 15 s; no device more than one connection attempt per 6 s once at the cap (DevTools); section 5.4: repeated 1013 closes reach the 6-10 s spacing; no user above 10 attempts per minute |
 | Correctness | 16/16 scenarios pass; every match completes; no duplicate action, payout, medal or XP award; `settlement_audit.py` exit 0 after every scenario; coin balances = start + ledger entries; no hidden card visible to a spectator or opponent |
 | Voice | 10/10 desktop↔phone joins succeed (audio both ways within 10 s); every revocation (11-13) removes access within 2 s |
 | Resources | Scenario 16: working-set memory growth < 50 MiB after the first 15 minutes; CPU of the service < 50 % of one core on average; no unhandled exception in the journal |
@@ -462,3 +471,52 @@ It takes effect at the next start. On production, restart only with the owner's 
 after `sudo -u dehla /opt/dehla-pakad/current/venv/bin/python /opt/dehla-pakad/repo/deploy/scripts/active_matches.py
 /opt/dehla-pakad/shared/backend.env` shows nothing in progress, or through the next `deploy.sh`/`rollback.sh`
 (both drain first). A code rollback (`rollback.sh`) does not require removing the drop-in.
+
+---
+
+## 8. WebSocket origin check on `/api/ws`: audit and proposal (not implemented)
+
+### 8.1 Current behaviour
+
+`server.py` `ws_endpoint` accepts every WebSocket upgrade without looking at the `Origin` header, then requires
+an `auth` message with a Clerk session token within 10 s (else 4401), verifies it (signature against the
+JWKS of its own Clerk instance, expiry), looks up the profile (4428), restrictions (4423) and the single-session
+record (4409/4401/1013) before it sends `hello`. CORS (`CORS_ORIGINS`) applies only to HTTP requests; browsers do
+not apply CORS to WebSockets. Nginx forwards `Host` but no origin check either.
+
+### 8.2 Does token authentication mitigate cross-origin WebSockets?
+
+| Risk | Mitigated today? | Why |
+| --- | --- | --- |
+| Cross-site WebSocket hijacking (a page on another site opens a socket in the victim's browser and acts as the victim) | **Yes** | The attack relies on the browser attaching ambient credentials (cookies) to the upgrade. This server ignores cookies; it needs the session token in the first message, which a page on another origin cannot read (Clerk keeps it in the site's own origin). |
+| Reading another user's data over such a socket | **Yes** | Nothing is sent before a valid token; `hello` and all state follow authentication. |
+| A stolen token used from anywhere | No, and an origin check would not help | Non-browser clients can send any `Origin`. Mitigated by short token lifetime, single-session revocation and restrictions. |
+| Resource use: any website can make its visitors' browsers open unauthenticated sockets to the game server, each held up to 10 s | **Partly** | Bounded by the 10 s auth timeout, the 64 KiB limit and Nginx limits, but they reach the application and count as connections. An origin check would refuse them at the upgrade. |
+| Tokens of another environment | Yes, with separate Clerk applications | Signature check against each environment's own keys (section 2.2); `azp` is not checked (8.3). |
+
+Conclusion: token authentication fully covers impersonation and data exposure; an origin allowlist is
+defence in depth against unwanted cross-site connections, not a fix for an exploitable hole.
+
+### 8.3 Proposal (separate change, needs approval; nothing changed in v1.2.1)
+
+1. **Origin allowlist on `/api/ws`, before `accept()`**: if the request carries an `Origin` header, it must be
+   the site's own origin (`https://` + the `Host` header Nginx forwards, `http://` for loopback development) or
+   one of the existing `CORS_ORIGINS` entries; otherwise refuse the upgrade (HTTP 403, counted as
+   `ws.refused_origin`). No new setting: `CORS_ORIGINS` already lists the trusted cross-origin browser sites
+   (`http://localhost:3000` in development, empty in production and staging).
+   - Requests **without** `Origin` stay allowed: browsers always send it on WebSocket upgrades, so this only
+     admits non-browser clients, which are documented and needed: `backend/tests/test_multiuser_api.py`, the
+     `tests/e2e_*.py` scripts, `backend/perf` tools and the section 7.3 check (Python `websockets`, no `Origin`).
+     They still need a valid token.
+   - Compatibility: production and staging browsers are same-origin (allowed); development with the React dev
+     server on `localhost:3000` and the backend on `localhost:8000` is allowed through `CORS_ORIGINS`. No
+     authentication change, no client change. Risk: a reverse-proxy setup that rewrites `Host` would refuse
+     every browser; covered by a test with the Nginx headers and a staging check.
+2. **Authorized-party check on session tokens** (`clerk_auth.verify_session_token`): Clerk puts the origin that
+   obtained a browser session token in `azp`. Proposed: if `azp` is present, it must be the site's origin or a
+   `CORS_ORIGINS` entry, else 401. Tokens without `azp` (minted by the Clerk Backend API, as the e2e scripts do)
+   stay accepted. Compatibility impact: this affects HTTP and WebSocket authentication alike, so a misconfigured
+   origin list would sign everyone out; it needs its own tests, a staging run and a release note. Until then,
+   environment isolation relies on separate Clerk applications (2.2).
+
+Both are listed as release follow-ups, not blockers for v1.2.1.

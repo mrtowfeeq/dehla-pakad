@@ -18,8 +18,9 @@ export const useApp = () => useContext(Ctx);
 export const RECONNECT_BASE_DELAY_MS = 500;
 export const RECONNECT_MAX_DELAY_MS = 10000;
 export const RECONNECT_JITTER = 0.25;
-// The backoff starts again once a connection is authenticated and its state synchronized (or has simply stayed
-// up this long, e.g. with a match running while the browser shows another page).
+// The backoff starts again only once a connection has stayed authenticated this long without a break and, with
+// an active match, that match's state has arrived on it. A connection that authenticates and is then closed at
+// once (an overloaded server closing with 1013, again and again) therefore keeps the delays growing.
 export const STABLE_CONNECTION_MS = 10000;
 // Closes after which retrying cannot help: 4428 = no player profile. 4401 (authentication refused) is retried
 // once with a fresh token, then treated as final. 4409 (session replaced) is handled on its own.
@@ -108,7 +109,9 @@ export function AppProvider({ children }) {
     let tokenRequestInFlight = false;
     let hellos = 0;
     let authRefusals = 0;
+    // State of the current connection only (reset at its hello and when it closes):
     let stableTimer = null;
+    let stable = false;       // authenticated and up for STABLE_CONNECTION_MS without a break
     let awaitingGame = null;  // the active match whose state must arrive before the backoff starts again
 
     const isConnectingOrOpen = (ws) => ws && (
@@ -129,19 +132,25 @@ export function AppProvider({ children }) {
       }
     };
 
-    // Authenticated and synchronized: the next drop starts from the shortest delay again.
-    const connectionHealthy = () => {
+    // The current connection ended (closed, replaced, refused): nothing it achieved carries over to the next.
+    const forgetConnection = () => {
+      clearStableTimer();
+      stable = false;
+      awaitingGame = null;
+    };
+
+    // Stable and synchronized: the next drop starts from the shortest delay again.
+    const resetBackoffIfHealthy = () => {
+      if (!stable || awaitingGame) return;
       retry = 0;
       authRefusals = 0;
-      awaitingGame = null;
-      clearStableTimer();
     };
 
     // Final: no timer, no further attempt (until the page is loaded again).
     const stopForGood = () => {
       stop = true;
       clearRetryTimer();
-      clearStableTimer();
+      forgetConnection();
     };
 
     // Never overlapping: one timer at a time, and no attempt while a sign-in token is being fetched.
@@ -199,7 +208,7 @@ export function AppProvider({ children }) {
         }
         if (msg.type === "account_restricted") {
           clearRetryTimer();
-          clearStableTimer();
+          forgetConnection();
           setConnected(false);
           wsRef.current = null;
           try { ws.close(4423); } catch { /* the server may already have closed the restricted socket */ }
@@ -211,23 +220,26 @@ export function AppProvider({ children }) {
           }
         }
         if (msg.type === "hello") {
-          // Authenticated. The backoff starts again once the state is synchronized: at once without an active
-          // match, otherwise when that match's state arrives (or the connection has stayed up a while).
+          // Authenticated, but not yet a reason to start the backoff again: that needs STABLE_CONNECTION_MS on
+          // this connection without a break and, with an active match, that match's state on this connection.
           authRefusals = 0;
           setConnected(true);
-          clearStableTimer();
+          forgetConnection();
           awaitingGame = typeof msg.active_game_id === "string" && msg.active_game_id ? msg.active_game_id : null;
-          if (awaitingGame) {
-            stableTimer = setTimeout(() => { stableTimer = null; if (wsRef.current === ws) connectionHealthy(); },
-              STABLE_CONNECTION_MS);
-          } else {
-            connectionHealthy();
-          }
+          stableTimer = setTimeout(() => {
+            stableTimer = null;
+            if (stop || wsRef.current !== ws) return;
+            stable = true;
+            resetBackoffIfHealthy();
+          }, STABLE_CONNECTION_MS);
           // Reconnected: coin and medal updates sent while this browser was away (or to a connection the
           // server closed because it could not keep up) are re-read from the stored profile.
           if (hellos++ > 0) void refreshMeRef.current();
         }
-        if (msg.type === "game_state" && awaitingGame && msg.game_id === awaitingGame) connectionHealthy();
+        if (msg.type === "game_state" && awaitingGame && msg.game_id === awaitingGame) {
+          awaitingGame = null;
+          resetBackoffIfHealthy();
+        }
         // The server sends the new balance after every coin change (stake, payout, daily reward…).
         if (msg.type === "wallet" && Number.isFinite(msg.coins)) {
           setMe((current) => (current ? { ...current, coins: msg.coins } : current));
@@ -242,7 +254,7 @@ export function AppProvider({ children }) {
         if (wsRef.current !== ws) return;
         wsRef.current = null;
         setConnected(false);
-        clearStableTimer();
+        forgetConnection();
         const code = event?.code;
         if (code === SESSION_REPLACED_CLOSE) {
           // Never reconnect a replaced session; the newer login owns the account now.
