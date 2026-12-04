@@ -18,6 +18,16 @@ The frontend sends these events on its already-authenticated WebSocket:
 - `voice_ice_candidate` with `session_id`, `to_peer_id`, `connection_id`, and one bounded ICE `candidate`.
 - `voice_mute_changed` and `voice_speaking_changed` with `session_id` and a boolean state.
 
+Voice messages are handled in their own ordered lane of the connection (`backend/ws_connection.py`), so a
+signalling burst never delays the same client's game actions or its `ping`. Everything the server sends goes
+through the connection's outbox (`backend/ws_outbox.py`): a stalled participant never holds the voice room
+lock. Each forwarded signal re-authorizes sender and recipient; the user and room reads that this needs may be
+reused for at most one second (`AUTH_CACHE_SECONDS`, owner decision 2026-12-03). They are invalidated at once
+when the server changes an account's role or restriction, a room's seats or spectator access, or closes the
+room; a read that was still in flight when such a change happened is never cached. Presence changes, joins and every other check still read the database each time, and a failed read is
+never cached (the signal is not forwarded). Stale members are removed by a periodic sweep (every 15 s), not
+inside each client's ping.
+
 The server assigns peer and session IDs and derives the sender from the authenticated socket. Offers are allowed only from the lexicographically lower peer ID; answers travel back to that peer. The server verifies that both peers remain authorized members of the same current session and that the pair connection ID matches before forwarding. It returns `voice_joined`, `voice_peer_joined`, `voice_peer_left`, `voice_presence`, `voice_left`, or a generic `voice_error` response. Session IDs reject stale messages after a reconnect. SDP and ICE are forwarded transiently and are not written to application logs or storage. Join and signaling messages use per-user rate limits; voice membership is additionally capped per room.
 
 ## Configuration

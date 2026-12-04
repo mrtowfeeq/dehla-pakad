@@ -356,3 +356,32 @@ test("after a backend restart it reconnects quickly: 0.5 s, 1 s, then every 2 s,
   expect(currentApp.connected).toBe(true);
   expect(await waitsBeforeNextSocket()).toBe(500);
 });
+
+test("after a reconnect the stored coins and medals are read again; the first connection does not re-read", async () => {
+  await renderApp();
+  const api = global.__dehlaApi;
+  const first = MockWebSocket.instances[0];
+  act(() => {
+    first.open();
+    first.message({ type: "hello", active_game_id: null });
+  });
+  await act(async () => { await Promise.resolve(); });
+  expect(api.get).toHaveBeenCalledTimes(1); // only the sign-in read
+
+  // The server closed a connection that could not keep up (1013): a coin update may have been lost.
+  api.get.mockResolvedValue({ data: { username: "player", coins: 750, medals: 12 } });
+  act(() => first.serverClose());
+  act(() => window.dispatchEvent(new Event("online")));
+  await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+  const reconnected = MockWebSocket.instances[1];
+  await act(async () => {
+    reconnected.open();
+    reconnected.message({ type: "hello", active_game_id: null });
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(api.get).toHaveBeenCalledTimes(2);
+  expect(api.get).toHaveBeenLastCalledWith("/me");
+  expect(currentApp.me).toEqual(expect.objectContaining({ coins: 750, medals: 12 }));
+  expect(MockWebSocket.instances).toHaveLength(2); // re-reading the profile never reconnects the socket
+});

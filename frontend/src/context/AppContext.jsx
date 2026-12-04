@@ -39,6 +39,10 @@ export function AppProvider({ children }) {
     else setMe(null);
   }, [isSignedIn, refreshMe]);
 
+  // The latest refreshMe for the socket effect, without making the socket reconnect when it changes.
+  const refreshMeRef = useRef(refreshMe);
+  refreshMeRef.current = refreshMe;
+
   useEffect(() => {
     if (isSignedIn) resetSessionReplacedNotice();
   }, [isSignedIn]);
@@ -80,6 +84,7 @@ export function AppProvider({ children }) {
     let retry = 0;
     let timer = null;
     let tokenRequestInFlight = false;
+    let hellos = 0;
 
     const isConnectingOrOpen = (ws) => ws && (
       ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN
@@ -164,6 +169,9 @@ export function AppProvider({ children }) {
         if (msg.type === "hello") {
           retry = 0;
           setConnected(true);
+          // Reconnected: coin and medal updates sent while this browser was away (or to a connection the
+          // server closed because it could not keep up) are re-read from the stored profile.
+          if (hellos++ > 0) void refreshMeRef.current();
         }
         // The server sends the new balance after every coin change (stake, payout, daily reward…).
         if (msg.type === "wallet" && Number.isFinite(msg.coins)) {

@@ -2,6 +2,8 @@
 
 import asyncio
 import base64
+import contextvars
+import copy
 import hashlib
 import hmac
 import json
@@ -12,8 +14,12 @@ import secrets
 import time
 import uuid
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl, urlsplit
+
+import ws_outbox  # noqa: E402 - the same registry as game_service.py (one writer per connection)
+from perf_metrics import METRICS  # noqa: E402
 
 try:
     from backend.env_scope import scoped_query
@@ -35,6 +41,12 @@ JOIN_RATE_LIMIT = 5
 HARD_MAX_PARTICIPANTS = 10  # the absolute limit of one voice mesh, whoever the participants are
 MAX_ADMIN_VOICE = 2  # administrators in one match's voice at most (v1.2.0 decision 13)
 STALE_AFTER_SECONDS = 90.0
+# Signal forwarding re-checks sender and recipient on every message; the user and room reads it needs may be
+# reused for at most this long (owner decision 2026-12-03, option (b)). Every permission change that the
+# server knows about invalidates them at once (invalidate_user / invalidate_room). Failures are never cached.
+AUTH_CACHE_SECONDS = 1.0
+AUTH_CACHE_MAX_ENTRIES = 5000
+_FORWARDING_SIGNAL = contextvars.ContextVar("voice_forwarding_signal", default=False)
 logger = logging.getLogger(__name__)
 
 
@@ -120,6 +132,89 @@ class VoiceService:
         # speaking updates) against the small join allowance blocked a legitimate leave-and-rejoin.
         self.join_hits = defaultdict(list)
         self.locks = defaultdict(asyncio.Lock)
+        # uid -> (expires, user) and room code -> (expires, room); see AUTH_CACHE_SECONDS. Real monotonic
+        # time, independent of the injectable clock, so a frozen test clock can never extend an entry.
+        self._user_cache = {}
+        self._room_cache = {}
+        self._cache_clock = time.monotonic
+        # Raised by every invalidation. A read that was in flight while it changed is used for its own signal
+        # only and never cached: it may predate the change it raced with.
+        self._cache_generation = 0
+
+    @asynccontextmanager
+    async def _room_lock(self, room_key):
+        """The voice room lock, with its wait and hold times measured."""
+        waiting = time.perf_counter()
+        async with self.locks[room_key]:
+            acquired = time.perf_counter()
+            METRICS.observe("voice_lock.wait", acquired - waiting)
+            try:
+                yield
+            finally:
+                METRICS.observe("voice_lock.hold", time.perf_counter() - acquired)
+
+    # ---------- authorization read cache (signal forwarding only) ----------
+    def invalidate_user(self, uid):
+        self._cache_generation += 1
+        self._user_cache.pop(uid, None)
+
+    def invalidate_room(self, room_code):
+        self._cache_generation += 1
+        self._room_cache.pop(str(room_code).upper(), None)
+
+    def invalidate_all(self):
+        self._cache_generation += 1
+        self._user_cache.clear()
+        self._room_cache.clear()
+
+    def _cache_get(self, cache, key):
+        hit = cache.get(key)
+        if hit is None:
+            return False, None
+        if hit[0] <= self._cache_clock():
+            cache.pop(key, None)
+            return False, None
+        METRICS.incr("voice.auth_cache_hit")
+        return True, copy.deepcopy(hit[1])
+
+    def _cache_put(self, cache, key, value, generation):
+        if generation != self._cache_generation:
+            METRICS.incr("voice.auth_cache_raced")
+            return
+        if len(cache) >= AUTH_CACHE_MAX_ENTRIES:
+            now = self._cache_clock()
+            for stale in [k for k, (expires, _v) in cache.items() if expires <= now]:
+                cache.pop(stale, None)
+            if len(cache) >= AUTH_CACHE_MAX_ENTRIES:
+                cache.clear()
+        cache[key] = (self._cache_clock() + AUTH_CACHE_SECONDS, copy.deepcopy(value))
+
+    async def _user_for_auth(self, uid, cached):
+        if cached:
+            found, user = self._cache_get(self._user_cache, uid)
+            if found:
+                return user
+        generation = self._cache_generation
+        user = await self.load_user(uid)  # an error propagates: nothing is cached and nothing is forwarded
+        if cached:
+            self._cache_put(self._user_cache, uid, user, generation)
+        return user
+
+    async def _room_for_auth(self, room_code, cached):
+        key = str(room_code).upper()
+        if cached:
+            found, room = self._cache_get(self._room_cache, key)
+            if found:
+                return room
+        generation = self._cache_generation
+        room = await self.db.rooms.find_one(
+            scoped_query({"code": room_code}, self.env),
+            {"_id": 0, "code": 1, "status": 1, "seats": 1, "game_id": 1, "bots": 1,
+             "is_public": 1, "spectators_enabled": 1},
+        )
+        if cached:
+            self._cache_put(self._room_cache, key, room, generation)
+        return room
 
     def _identity_ref(self, uid):
         """Create a process-local, non-reversible correlation key for lifecycle logs."""
@@ -207,11 +302,9 @@ class VoiceService:
         return True
 
     async def _send(self, ws, payload):
-        try:
-            await ws.send_json(payload)
-            return True
-        except Exception:
-            return False
+        """Queue for that connection (ws_outbox.py): never waits for the client, so a stalled participant
+        cannot hold the voice room lock. False when the connection is dead."""
+        return await ws_outbox.send_and_yield(ws, payload)
 
     async def _error(self, ws, message="Voice request could not be completed", *, signal_id=None,
                      request_id=None):
@@ -351,15 +444,16 @@ class VoiceService:
         return {"room": room, "game": game, "role": "spectator", "user": user,
                 "admin_spectator": is_admin_spectator}
 
-    async def _authorize_existing(self, room_key, uid, member):
-        user = await self.load_user(uid)
+    async def _authorize_existing(self, room_key, uid, member, *, cached=None):
+        """Whether this member may still be in voice. While a signal is forwarded (``_signal``, or
+        ``cached=True``) the user and room reads may come from the one-second cache; every other check is made
+        in full each time, and every other caller reads the database. Fails closed."""
+        if cached is None:
+            cached = _FORWARDING_SIGNAL.get()
+        user = await self._user_for_auth(uid, cached)
         if not user:
             return False
-        room = await self.db.rooms.find_one(
-            scoped_query({"code": member["room_code"]}, self.env),
-            {"_id": 0, "code": 1, "status": 1, "seats": 1, "game_id": 1, "bots": 1,
-             "is_public": 1, "spectators_enabled": 1},
-        )
+        room = await self._room_for_auth(member["room_code"], cached)
         if not room:
             return False
         if member["role"] == "player":
@@ -428,7 +522,7 @@ class VoiceService:
 
     async def _remove_member_safely(self, room_key, uid, expected_ws=None, *, notify=True, message=None,
                                     reason="member_removed"):
-        async with self.locks[room_key]:
+        async with self._room_lock(room_key):
             return await self._remove_member(
                 room_key, uid, expected_ws, notify=notify, message=message, reason=reason)
 
@@ -481,7 +575,7 @@ class VoiceService:
             return None
         room = context["room"]
         room_key = self._room_key(room["code"])
-        async with self.locks[room_key]:
+        async with self._room_lock(room_key):
             user = await self.load_user(uid)
             room = await self.db.rooms.find_one(
                 scoped_query({"code": room["code"]}, self.env),
@@ -662,11 +756,15 @@ class VoiceService:
         return VoiceService._signal_validation_reason(kind, msg, msg.get("session_id") if isinstance(msg, dict) else None) is None
 
     async def _signal(self, uid, ws, kind, msg):
-        indexed = self.socket_index.get(id(ws))
-        if not indexed:
-            return await self._signal_locked(uid, ws, kind, msg)
-        async with self.locks[indexed[0]]:
-            return await self._signal_locked(uid, ws, kind, msg)
+        token = _FORWARDING_SIGNAL.set(True)  # authorization reads of this signal may use the cache
+        try:
+            indexed = self.socket_index.get(id(ws))
+            if not indexed:
+                return await self._signal_locked(uid, ws, kind, msg)
+            async with self._room_lock(indexed[0]):
+                return await self._signal_locked(uid, ws, kind, msg)
+        finally:
+            _FORWARDING_SIGNAL.reset(token)
 
     async def _signal_locked(self, uid, ws, kind, msg):
         signal_id = msg.get("signal_id") if isinstance(msg, dict) else None
@@ -786,7 +884,7 @@ class VoiceService:
         indexed = self.socket_index.get(id(ws))
         if not indexed:
             return await self._presence_change_locked(uid, ws, msg, muted=muted, speaking=speaking)
-        async with self.locks[indexed[0]]:
+        async with self._room_lock(indexed[0]):
             return await self._presence_change_locked(uid, ws, msg, muted=muted, speaking=speaking)
 
     async def _presence_change_locked(self, uid, ws, msg, *, muted=None, speaking=None):
@@ -899,7 +997,7 @@ class VoiceService:
         reply = {"type": "voice_left"}
         indexed = self.socket_index.get(id(ws))
         if indexed and indexed[1] == uid:
-            async with self.locks[indexed[0]]:
+            async with self._room_lock(indexed[0]):
                 session = self.sessions.get(indexed[0])
                 if msg.get("session_id") is not None and (
                         not session or msg.get("session_id") != session.get("session_id")):
@@ -921,6 +1019,7 @@ class VoiceService:
         return await self._remove_member_safely(indexed[0], indexed[1], ws, reason="websocket_disconnected")
 
     async def leave_user(self, uid):
+        self.invalidate_user(uid)  # account access changed: never reuse a cached read
         prior = self.user_index.get(uid)
         if not prior:
             return False
@@ -929,16 +1028,27 @@ class VoiceService:
             reason="account_access_changed")
 
     async def leave_room_user(self, room_code, uid):
+        self.invalidate_room(room_code)
+        self.invalidate_user(uid)
         room_key = self._room_key(str(room_code).upper())
         return await self._remove_member_safely(room_key, uid, reason="room_membership_ended")
 
-    async def heartbeat(self, uid, ws):
+    def touch(self, uid, ws):
+        """The client's application ping: this voice membership is alive. Synchronous, so the pong never
+        waits for voice (stale members are removed by sweep_stale, on its own schedule)."""
         indexed = self.socket_index.get(id(ws))
         if indexed and indexed[1] == uid:
             session = self.sessions.get(indexed[0])
             member = session and session["members"].get(uid)
             if member and member["ws"] is ws:
                 member["last_seen"] = self.clock()
+
+    async def heartbeat(self, uid, ws):
+        self.touch(uid, ws)
+        await self.sweep_stale()
+
+    async def sweep_stale(self):
+        """Remove members that have sent nothing for STALE_AFTER_SECONDS (server.py runs this periodically)."""
         now = self.clock()
         for room_key, session in list(self.sessions.items()):
             for member_uid, member in list(session["members"].items()):
@@ -958,6 +1068,7 @@ class VoiceService:
         return await self._remove_member_safely(indexed[0], uid, ws, reason="spectator_left")
 
     async def revoke_game_spectators(self, game_id):
+        self.invalidate_all()
         removed = 0
         for room_key, session in list(self.sessions.items()):
             for uid, member in list(session["members"].items()):
@@ -967,6 +1078,7 @@ class VoiceService:
         return removed
 
     async def revoke_invited_spectators(self, game_id):
+        self.invalidate_all()
         removed = 0
         for room_key, session in list(self.sessions.items()):
             for uid, member in list(session["members"].items()):
@@ -978,6 +1090,7 @@ class VoiceService:
 
     async def revoke_admin_member(self, uid, game_id, message="Administrator voice access ended"):
         """End one administrator's voice in one match (their voice grant ended)."""
+        self.invalidate_user(uid)
         removed = 0
         for room_key, session in list(self.sessions.items()):
             member = session["members"].get(uid)
@@ -1000,6 +1113,7 @@ class VoiceService:
                  "speaking": bool(m.get("speaking"))} for m in session["members"].values()]
 
     async def revoke_admin_user(self, uid):
+        self.invalidate_user(uid)
         removed = 0
         for room_key, session in list(self.sessions.items()):
             member = session["members"].get(uid)
@@ -1010,7 +1124,8 @@ class VoiceService:
 
     async def close_room(self, room_code, message="This voice channel has ended", *, reason="room_closed"):
         room_key = self._room_key(str(room_code).upper())
-        async with self.locks[room_key]:
+        self.invalidate_room(room_code)
+        async with self._room_lock(room_key):
             session = self.sessions.get(room_key)
             if not session:
                 return 0
@@ -1037,3 +1152,4 @@ class VoiceService:
         self.socket_refs.clear()
         self.hits.clear()
         self.join_hits.clear()
+        self.invalidate_all()

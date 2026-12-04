@@ -446,3 +446,86 @@ def test_a_replaced_socket_cannot_send_game_actions_even_before_it_is_closed(ws_
         assert chrome.closed[0] == server.WS_SESSION_REPLACED_CLOSE
 
     run(case())
+
+
+# ---------- WebSocket concurrency at the endpoint (ws_connection.py, ws_outbox.py) ----------
+
+class StalledAfterHelloSocket(FakeSocket):
+    """Receives normally, but once stalled no send ever completes (a half-open connection)."""
+
+    def __init__(self, messages):
+        super().__init__(messages)
+        self.stalled = False
+
+    async def send_json(self, message):
+        if self.stalled:
+            await asyncio.Event().wait()
+        self.sent.append(message)
+
+
+def test_ping_is_answered_at_once_while_the_same_client_sends_a_voice_burst(ws_server, monkeypatch):
+    calls = []
+
+    async def slow_voice(uid, ws, msg):
+        await asyncio.sleep(0.02)  # authorization reads for each signal
+        calls.append(msg.get("n"))
+
+    monkeypatch.setattr(server.voice_service, "handle", slow_voice)
+
+    async def case():
+        socket = FakeSocket([auth("tok_b")])
+        task = asyncio.create_task(server.ws_endpoint(socket))
+        await until(lambda: said_hello(socket))
+        for n in range(60):
+            await socket.incoming.put({"type": "voice_ice_candidate", "n": n})
+        started = asyncio.get_running_loop().time()
+        await socket.incoming.put({"type": "ping"})
+        await until(lambda: {"type": "pong"} in socket.sent, timeout=1)
+        assert asyncio.get_running_loop().time() - started < 0.3  # not after 60 x 20 ms of voice
+        await socket.close()
+        await asyncio.wait_for(task, 5)
+        assert calls == list(range(60))  # the burst itself is still handled, in order
+
+    run(case())
+
+
+def test_a_client_that_stops_reading_is_closed_and_fully_cleaned_up(ws_server, monkeypatch):
+    import ws_outbox
+    monkeypatch.setattr(ws_outbox, "WRITE_TIMEOUT", 0.05)
+
+    async def case():
+        socket = StalledAfterHelloSocket([auth("tok_b")])
+        task = asyncio.create_task(server.ws_endpoint(socket))
+        await until(lambda: said_hello(socket))
+        socket.stalled = True
+        await server.hub.send("user_b", {"type": "game_state", "game_id": "g1", "state": {"seq": 1}})
+        await asyncio.wait_for(task, 2)
+        assert socket.closed and socket.closed[0] == ws_outbox.SLOW_CONSUMER_CLOSE
+        assert server.hub.sockets.get("user_b", set()) == set()
+        assert server.socket_sessions == {}
+        box = ws_outbox.existing(socket)
+        assert box is not None and box.dead and box.depth == 0
+        # A late send (a handler still in flight) is refused: no new outbox or writer for a closed connection.
+        assert ws_outbox.send(socket, {"type": "voice_left"}) is False and ws_outbox.existing(socket) is box
+
+    run(case())
+
+
+def test_a_new_login_is_not_delayed_by_a_stalled_old_connection(ws_server, monkeypatch):
+    import ws_outbox
+    monkeypatch.setattr(server, "CLOSE_FLUSH_SECONDS", 0.1)
+    monkeypatch.setattr(ws_outbox, "CLOSE_TIMEOUT", 0.1)
+
+    async def case():
+        chrome = StalledAfterHelloSocket([auth("tok_chrome")])
+        task = asyncio.create_task(server.ws_endpoint(chrome))
+        await until(lambda: said_hello(chrome))
+        chrome.stalled = True
+        started = asyncio.get_running_loop().time()
+        await asyncio.wait_for(server.require_active_session({"user_id": "user_a", "session_id": "sess_firefox"}), 2)
+        assert asyncio.get_running_loop().time() - started < 1
+        await asyncio.wait_for(task, 2)
+        assert chrome.closed[0] == server.WS_SESSION_REPLACED_CLOSE
+        assert server.socket_sessions == {} and server.hub.sockets.get("user_a", set()) == set()
+
+    run(case())

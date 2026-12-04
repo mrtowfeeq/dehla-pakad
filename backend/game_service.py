@@ -29,6 +29,8 @@ try:
     from backend.env_scope import scoped_query
 except ModuleNotFoundError:
     from env_scope import scoped_query
+import ws_outbox  # noqa: E402 - one registry per process (plain import, like audit_chain)
+from perf_metrics import METRICS  # noqa: E402
 try:
     from backend.spectator import SpectatorAccessError, public_game_card, require_spectator_access, spectator_projection
 except ModuleNotFoundError:
@@ -157,30 +159,44 @@ class Hub:
         self.msg_times[uid] = recent
         return len(recent) <= limit
 
-    async def send(self, uid, msg):
+    def enqueue(self, uid, msg):
+        """Queue ``msg`` for every connection of ``uid`` without waiting for any of them (ws_outbox.py).
+        A connection that is dead or cannot keep up is dropped from the hub here."""
         for ws in list(self.sockets.get(uid, ())):
-            try:
-                await ws.send_json(msg)
-            except Exception:
+            if not ws_outbox.send(ws, msg):
                 self.sockets.get(uid, set()).discard(ws)
 
+    def prune(self, uids):
+        """Drop connections whose writer found them dead."""
+        for uid in set(uids):
+            for ws in list(self.sockets.get(uid, ())):
+                box = ws_outbox.existing(ws)
+                if box is not None and box.dead:
+                    self.sockets.get(uid, set()).discard(ws)
+
+    async def send(self, uid, msg):
+        # Never waits for the client: a slow or half-open connection cannot hold up the caller (who may be
+        # holding the per-match lock, e.g. medals and settlement).
+        self.enqueue(uid, msg)
+        await ws_outbox.let_writers_run()
+        self.prune((uid,))
+
     async def send_many(self, uids, msg):
-        await asyncio.gather(*(self.send(u, msg) for u in set(uids) if u))
+        targets = {u for u in uids if u}
+        for uid in targets:
+            self.enqueue(uid, msg)
+        await ws_outbox.let_writers_run()
+        self.prune(targets)
 
 
-SEND_TIMEOUT = 5.0  # seconds one live update may wait for one slow watcher connection
+SEND_TIMEOUT = 5.0  # kept for compatibility; delivery is bounded by ws_outbox.WRITE_TIMEOUT per connection
 
 
 async def send_within(ws, message, timeout=None):
-    """Send one message: "sent", "slow" (gave up after ``timeout``; the next update carries the full state
-    again) or "failed" (the connection is gone)."""
-    try:
-        await asyncio.wait_for(ws.send_json(message), SEND_TIMEOUT if timeout is None else timeout)
-        return "sent"
-    except asyncio.TimeoutError:
-        return "slow"
-    except Exception:
-        return "failed"
+    """Queue one message for one connection: "sent" (queued; delivered in order by its writer) or "failed"
+    (the connection is gone). A slow connection never delays the caller: a newer snapshot replaces the
+    queued one, and a connection that cannot keep up at all is closed and resynchronizes on reconnect."""
+    return "sent" if await ws_outbox.send_and_yield(ws, message) else "failed"
 
 
 class MatchNotLive(SpectatorAccessError):
@@ -275,13 +291,15 @@ class SpectatorHub:
         self.admin_sessions = {key: v for key, v in self.admin_sessions.items() if key[0] != game_id}
 
     async def broadcast(self, game_id, message):
-        """Every watcher at once. A watcher whose connection is stalled (e.g. a suspended phone tab with a full
-        send buffer) misses this update instead of delaying everybody else; a failed connection is removed."""
+        """Every watcher at once, queued (ws_outbox.py): a stalled watcher never delays the others; a newer
+        view replaces its waiting older one, and a connection that is dead or cannot keep up is removed."""
         members = list(self.members.get(game_id, {}).items())
-        results = await asyncio.gather(*(send_within(ws, message) for _uid, ws in members))
+        queued = [ws_outbox.send(ws, message) for _uid, ws in members]
+        await ws_outbox.let_writers_run()
         changed = False
-        for (uid, ws), result in zip(members, results):
-            if result == "failed":
+        for (uid, ws), ok in zip(members, queued):
+            box = ws_outbox.existing(ws)
+            if not ok or (box is not None and box.dead):
                 changed = self.remove(game_id, uid, ws) or changed
         return changed
 
@@ -290,10 +308,9 @@ class SpectatorHub:
         self.admin_members = {key for key in self.admin_members if key[0] != game_id}
         self.admin_sessions = {key: v for key, v in self.admin_sessions.items() if key[0] != game_id}
         for ws in set(members.values()):
-            try:
-                await ws.send_json({"type": "spectator_access_revoked", "game_id": game_id})
-            except Exception:
-                pass
+            ws_outbox.withdraw(ws, game_id)  # no view built before the revocation is written after it
+            ws_outbox.send(ws, {"type": "spectator_access_revoked", "game_id": game_id})
+        await ws_outbox.let_writers_run()
         return len(members)
 
     async def revoke_invited(self, game_id):
@@ -305,10 +322,9 @@ class SpectatorHub:
             if self.remove(game_id, uid, ws):
                 removed.append(ws)
         for ws in set(removed):
-            try:
-                await ws.send_json({"type": "spectator_access_revoked", "game_id": game_id})
-            except Exception:
-                pass
+            ws_outbox.withdraw(ws, game_id)
+            ws_outbox.send(ws, {"type": "spectator_access_revoked", "game_id": game_id})
+        await ws_outbox.let_writers_run()
         return len(removed)
 
     async def revoke_admin_user(self, uid):
@@ -325,11 +341,11 @@ class SpectatorHub:
             members.pop(uid, None)
             if not members:
                 self.members.pop(game_id, None)
-            try:
-                await ws.send_json({"type": "spectator_access_revoked", "game_id": game_id})
-            except Exception:
-                pass
+            ws_outbox.withdraw(ws, game_id)
+            ws_outbox.send(ws, {"type": "spectator_access_revoked", "game_id": game_id})
             removed.append(game_id)
+        if removed:
+            await ws_outbox.let_writers_run()
         return removed
 
 
@@ -440,19 +456,25 @@ class GameService:
     async def _locked(self, gid):
         """The per-match lock. If a round or match result was reached but could not be saved, the stored
         match is the truth: it is loaded again before anybody can continue from the unsaved result."""
+        waiting = time.perf_counter()
         async with self.locks[gid]:
-            game = self.games.get(gid)
-            if game is not None and gid in self.unsynced:
-                await self._resync(game)
-            before = self._result_of(game)
+            acquired = time.perf_counter()
+            METRICS.observe("match_lock.wait", acquired - waiting)
             try:
-                yield
-            except BaseException as exc:
-                # Includes a cancelled task (shutdown): its save may or may not have been stored.
-                if game is not None and (isinstance(exc, SaveConflict) or self._result_of(game) != before):
-                    self.unsynced.add(gid)
-                    self._schedule_resync(gid)
-                raise
+                game = self.games.get(gid)
+                if game is not None and gid in self.unsynced:
+                    await self._resync(game)
+                before = self._result_of(game)
+                try:
+                    yield
+                except BaseException as exc:
+                    # Includes a cancelled task (shutdown): its save may or may not have been stored.
+                    if game is not None and (isinstance(exc, SaveConflict) or self._result_of(game) != before):
+                        self.unsynced.add(gid)
+                        self._schedule_resync(gid)
+                    raise
+            finally:
+                METRICS.observe("match_lock.hold", time.perf_counter() - acquired)
 
     async def _resync(self, game):
         gid = game["id"]
@@ -814,10 +836,16 @@ class GameService:
         return next((r for r in game.get("medal_rounds") or [] if r.get("round") == s.get("round_no")), None)
 
     async def broadcast(self, game):
-        # Players and watchers in parallel: a slow connection on one side never delays the other.
-        await asyncio.gather(
-            *(self.hub.send(p["user_id"], self.view_for(game, p["user_id"])) for p in game["players"]),
-            self.broadcast_spectators(game))
+        # Every player's own view is built and queued at once, in the order the match changed (ws_outbox.py):
+        # nobody waits for any client, and a queued older snapshot is replaced by this one.
+        started = time.perf_counter()
+        uids = [p["user_id"] for p in game["players"] if not p.get("is_bot")]
+        for uid in uids:
+            if self.hub.sockets.get(uid):
+                self.hub.enqueue(uid, self.view_for(game, uid))
+        await self.broadcast_spectators(game)
+        self.hub.prune(uids)
+        METRICS.observe("game.broadcast", time.perf_counter() - started)
 
     def spectator_view(self, game):
         online = {p["user_id"]: bool(p.get("is_bot") or self.hub.online(p["user_id"])) for p in game.get("players", ())}
@@ -1061,10 +1089,11 @@ class GameService:
                 continue  # already ended
             self.privileged.pop(kind, uid)
             if kind == "cards":
-                try:
-                    await grant["ws"].send_json(cleared_message(grant["game_id"], reason))
-                except Exception:
-                    pass  # the socket is gone: nothing is left to clear there
+                # Private hands still waiting for that view are withdrawn (nothing built before the end of the
+                # grant is written after it), then the view is told to clear what it shows. A dead connection
+                # has nothing left to clear.
+                ws_outbox.withdraw(grant["ws"], grant["game_id"], ("admin_private_cards",))
+                ws_outbox.send(grant["ws"], cleared_message(grant["game_id"], reason))
             if self.on_privileged_end:
                 try:
                     await self.on_privileged_end(kind, uid, grant)
@@ -1110,11 +1139,14 @@ class GameService:
                 "last_action_at": game.get("updated_at")}
 
     async def handle(self, uid, msg):
+        started = time.perf_counter()
         try:
             return await self._handle(uid, msg)
         except SaveConflict:
             # The stored match is being reloaded and sent to everybody.
             return {"type": "error", "message": "The match has changed. Please try again."}
+        finally:
+            METRICS.observe("game.action", time.perf_counter() - started)
 
     async def _handle(self, uid, msg):
         gid = msg.get("game_id")

@@ -101,8 +101,13 @@ import match_pause  # noqa: E402
 import server_heartbeat  # noqa: E402
 import admin_supervision  # noqa: E402
 from engine import GameError  # noqa: E402 - the same module instance game_service.py uses
+import perf_metrics  # noqa: E402
+import ws_outbox  # noqa: E402 - the same registry game_service.py and voice.py use
+from perf_metrics import METRICS  # noqa: E402
+from ws_connection import MESSAGE_TOO_LARGE_CLOSE, Connection, receive_limited  # noqa: E402
 
-client = AsyncIOMotorClient(os.environ['MONGO_URL'])
+# Database command durations by command name (perf_metrics.py); no filter or document is recorded.
+client = AsyncIOMotorClient(os.environ['MONGO_URL'], event_listeners=[perf_metrics.DatabaseTimings()])
 db = client[os.environ['DB_NAME']]
 ENV = "live" if os.environ.get("CLERK_PUBLISHABLE_KEY", "").startswith("pk_live_") else "preview"
 IN_ENV = {"env": ENV}
@@ -457,18 +462,24 @@ def session_replaced_message():
     return {"type": SESSION_REPLACED_CODE, "message": SESSION_REPLACED_MESSAGE}
 
 
+CLOSE_FLUSH_SECONDS = 2.0  # how long a closing connection may take to receive what is already queued
+
+
 async def _close_replaced_socket(ws):
+    """Tell the old session it was replaced (after anything already queued for it), then close it. Bounded:
+    a stalled old connection never delays the new login."""
+    box = ws_outbox.outbox_for(ws)
+    box.enqueue(session_replaced_message())
+    METRICS.incr("ws.closed.session_replaced")
     with suppress(Exception):
-        await ws.send_json(session_replaced_message())
-    with suppress(Exception):
-        await ws.close(code=WS_SESSION_REPLACED_CLOSE)
+        await box.aclose(WS_SESSION_REPLACED_CLOSE, flush_timeout=CLOSE_FLUSH_SECONDS)
 
 
 async def close_replaced_sessions(uid, old_sid, new_sid):
     """Close only this account's sockets that belong to a session other than the new one."""
     stale = [ws for ws, (owner, sid) in list(socket_sessions.items()) if owner == uid and sid != new_sid]
-    for ws in stale:
-        await _close_replaced_socket(ws)
+    # All at once, each bounded: one stalled old connection never delays closing the others.
+    await asyncio.gather(*(_close_replaced_socket(ws) for ws in stale), return_exceptions=True)
 
 
 session_guard = SessionGuard(
@@ -2692,6 +2703,7 @@ async def set_role(user_id: str, body: RoleIn, request: Request, admin: dict = D
 
 async def _revoke_lost_privileges(user_id, before, after):
     _health_admin_role_cache.pop(user_id, None)
+    voice_service.invalidate_user(user_id)  # any role change: never reuse a cached voice authorization read
     if "admin:spectate" in before and "admin:spectate" not in after:
         await games.revoke_admin_spectators(user_id)
         await voice_service.revoke_admin_user(user_id)
@@ -2963,15 +2975,13 @@ async def _close_player_sockets(player_id, restriction):
         "type": "account_restricted", "message": _restriction_message(restriction),
         "expires_at": restriction.get("expires_at"),
     }
-    for socket in list(hub.sockets.get(player_id, ())):
-        try:
-            await socket.send_json(payload)
-        except Exception:
-            logger.warning("Could not close a restricted player's WebSocket")
-        try:
-            await socket.close(code=4423)
-        except Exception:
-            pass
+    sockets = list(hub.sockets.get(player_id, ()))
+    for socket in sockets:
+        ws_outbox.send(socket, payload)
+    # Each connection: its queued messages and this notice first (bounded), then the close. Never waits longer
+    # than ws_outbox.CLOSE_TIMEOUT + CLOSE_FLUSH_SECONDS for a stalled connection.
+    await asyncio.gather(*(ws_outbox.outbox_for(socket).aclose(4423, flush_timeout=CLOSE_FLUSH_SECONDS)
+                           for socket in sockets), return_exceptions=True)
 
 
 @api_router.get("/admin/players")
@@ -3314,7 +3324,13 @@ async def admin_system_health(
             "status": "healthy" if websocket_ready else "unknown",
             "implementation": "in_process_hub",
             "connected_clients": connected_clients,
+            # Messages waiting per connection right now (deepest five; no identities).
+            "outbox_depths": sorted((box.depth for ws_set in (hub.sockets.values() if websocket_ready else ())
+                                     for box in (ws_outbox.existing(ws) for ws in ws_set) if box is not None),
+                                    reverse=True)[:5],
         },
+        # Since the last one-minute summary (perf_metrics.py): latencies in ms, counters, high-water marks.
+        "performance": METRICS.snapshot(),
         # Legacy mode means SUPER_ADMIN_USER_ID has not been confirmed yet (docs/admin-roles.md).
         "staff_roles": {"mode": STAFF_STATE["mode"], "status": STAFF_STATE["status"],
                         "message": STAFF_STATE["message"]},
@@ -4234,15 +4250,22 @@ async def ws_endpoint(ws: WebSocket):
         "account_restriction": 1,
     })
     if not user or not user.get("username"):
+        METRICS.incr("ws.closed.4428")
         await ws.close(code=4428)
         return
     restriction = await _active_account_restriction(uid, _stored_account_restriction(user))
     if restriction:
+        METRICS.incr("ws.closed.4423")
         await ws.send_json({"type": "account_restricted", "message": _restriction_message(restriction),
                             "expires_at": restriction.get("expires_at")})
         await ws.close(code=4423)
         return
     sid = claims.get("sid")
+    # From here on, everything sent to this connection goes through its outbox: one writer, in order, and
+    # nobody ever waits for this client (ws_outbox.py).
+    box = ws_outbox.outbox_for(ws)
+    dead = asyncio.Event()
+    box.on_dead(lambda _box: dead.set())
     # Register before checking, so a newer login that lands meanwhile still finds and closes this socket.
     socket_sessions[ws] = (uid, sid)
     try:
@@ -4250,11 +4273,15 @@ async def ws_endpoint(ws: WebSocket):
     except SessionReplaced:
         socket_sessions.pop(ws, None)
         await _close_replaced_socket(ws)
+        ws_outbox.discard(ws)
         return
     except (SessionInvalid, SessionUnavailable) as error:
         socket_sessions.pop(ws, None)
+        code = 4401 if isinstance(error, SessionInvalid) else 1013
+        METRICS.incr(f"ws.closed.{code}")
         with suppress(Exception):
-            await ws.close(code=4401 if isinstance(error, SessionInvalid) else 1013)
+            await box.aclose(code)
+        ws_outbox.discard(ws)
         return
     admin_socket = member_can(user, "admin:overview:read")
     if hub.add(uid, ws):
@@ -4265,101 +4292,148 @@ async def ws_endpoint(ws: WebSocket):
             await games.audit_admin(uid, "admin_session_connected", target_type="websocket")
         except Exception:
             logger.exception("failed to record admin WebSocket connection")
-    try:
-        g = games.active_game_for(uid)
-        await ws.send_json({"type": "hello", "active_game_id": g["id"] if g else None})
-        await ws.send_json({"type": "platform_state", **platform_status()})
-        while True:
-            msg = await ws.receive_json()
-            if session_guard.is_replaced(uid, sid):
-                # A newer login already took over; never act on messages from the older session.
-                await _close_replaced_socket(ws)
-                break
-            if not isinstance(msg, dict):
-                continue
-            kind = msg.get("type")
-            if isinstance(kind, str) and kind.startswith("voice_"):
-                try:
-                    await voice_service.handle(uid, ws, msg)
-                except Exception:
-                    logger.warning("Voice signaling request failed")
-                    await voice_service._error(ws, "Voice service is temporarily unavailable")
-                continue
-            if kind == "spectator_leave":
-                await voice_service.leave_spectator(str(msg.get("game_id", "")), uid, ws)
-                await games.leave_spectator(uid, str(msg.get("game_id", "")), ws)
-                continue
-            if not hub.allow(uid):
-                await ws.send_json({"type": "error", "message": "Slow down"})
-                continue
-            reply = None
-            if kind == "ping":
-                await voice_service.heartbeat(uid, ws)
-                reply = {"type": "pong"}
-            elif kind == "sync_game":
-                game = await games.get(str(msg.get("game_id", "")))
-                reply = games.view_for(game, uid) if game and games.seat_of(game, uid) is not None else {"type": "error", "message": "Game not found"}
-            elif kind == "game_action":
-                reply = await games.handle(uid, msg)
-            elif kind == "deal_complete":
-                await games.confirm_deal(uid, msg)
-            elif kind == "private_lobby_chat":
-                reply = await send_private_lobby_message(db, hub, lobby_chat_limiter, uid, msg, ENV)
-            elif kind == "spectator_join":
-                try:
-                    await games.join_spectator(uid, str(msg.get("game_id", "")), ws, msg.get("invite"))
-                except SpectatorAccessError:
-                    reply = {"type": "spectator_error", "game_id": msg.get("game_id"),
-                             "message": "Match unavailable or spectator access denied"}
-            elif kind == "admin_spectator_join":
-                game_id = str(msg.get("game_id", ""))
-                role_doc = await db.users.find_one({"user_id": uid, **IN_ENV},
-                                                   {"_id": 0, "user_id": 1, "role": 1, "staff_role": 1})
-                if not role_doc or not member_can(role_doc, "admin:spectate"):
-                    try:
-                        await games.audit_admin(uid, "authorization_denied", target_type="admin_spectator",
-                                                target_id=game_id, success=False, reason="Missing spectator permission")
-                    except Exception:
-                        logger.exception("failed to record denied admin spectator subscription")
-                    reply = {"type": "spectator_error", "game_id": game_id,
-                             "message": "Match unavailable or spectator access denied"}
-                else:
-                    try:
-                        await games.join_admin_spectator(uid, game_id, ws)
-                        reply = {"type": "admin_spectator_session", "game_id": game_id,
-                                 "session_id": games.admin_session_id(game_id, uid, ws),
-                                 "can_view_cards": member_can(role_doc, "admin:cards:view"),
-                                 "can_use_voice": member_can(role_doc, "admin:voice"),
-                                 "voice_capacity": voice_service.capacity_for_game(games.games.get(game_id))}
-                    except SpectatorAccessError as exc:
-                        reply = {"type": "spectator_error", "game_id": game_id,
-                                 "message": str(exc) if "limit" in str(exc) else
-                                 "Match unavailable or spectator access denied"}
-            elif kind in ("chat", "reaction"):
-                reply = await handle_social(uid, msg)
-            if reply:
-                await ws.send_json(reply)
-                if kind == "sync_game" and reply.get("type") == "game_state":
-                    # This seat has the match state now (restart reconnection hold, game_service.player_synced).
+    METRICS.incr("ws.opened")
+
+    async def handle_voice(msg):
+        try:
+            await voice_service.handle(uid, ws, msg)
+        except Exception:
+            logger.warning("Voice signaling request failed")
+            await voice_service._error(ws, "Voice service is temporarily unavailable")
+
+    async def handle_game(msg):
+        reply = await _game_lane_reply(uid, ws, msg)
+        if reply:
+            box.enqueue(reply)
+            if msg.get("type") == "sync_game" and reply.get("type") == "game_state":
+                # This seat has the match state now (restart reconnection hold, game_service.player_synced):
+                # only once it has actually been written. Otherwise the hold ends after its waiting period.
+                if await box.flush(CLOSE_FLUSH_SECONDS * 5):
                     try:
                         await games.player_synced(reply["game_id"], uid)
                     except Exception:  # noqa: BLE001 - the hold ends at the latest after its waiting period
                         logger.warning("restart readiness not recorded")
+
+    def voice_overflow(msg):
+        payload = {"type": "voice_error", "message": "Voice signaling rate limit exceeded"}
+        signal_id = msg.get("signal_id")
+        if isinstance(signal_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", signal_id):
+            payload["signal_id"] = signal_id
+        return payload
+
+    connection = Connection(
+        receive=lambda: receive_limited(ws),
+        is_replaced=lambda: session_guard.is_replaced(uid, sid),
+        on_replaced=lambda: _close_replaced_socket(ws),
+        allow=lambda: hub.allow(uid),
+        on_ping=lambda: (voice_service.touch(uid, ws), box.enqueue({"type": "pong"})),
+        send=box.enqueue,
+        handle_game=handle_game,
+        handle_voice=handle_voice,
+        voice_overflow=voice_overflow,
+        game_overflow=lambda msg: {"type": "error", "message": "Slow down"},
+        closed_errors=(WebSocketDisconnect, RuntimeError, ValueError),
+    )
+    try:
+        g = games.active_game_for(uid)
+        box.enqueue({"type": "hello", "active_game_id": g["id"] if g else None})
+        box.enqueue({"type": "platform_state", **platform_status()})
+        await connection.run(dead)
     except (WebSocketDisconnect, RuntimeError, ValueError):
         pass
     finally:
+        # Deterministic cleanup, in this order: this connection stops being a target at once (no broadcast,
+        # voice or spectator update can be queued for it any more), then its memberships end, then it closes.
         socket_sessions.pop(ws, None)
-        await voice_service.leave_socket(ws)
-        await games.disconnect_spectator(ws, uid)
+        last_socket = hub.remove(uid, ws)
+        reason = connection.end_reason or box.close_reason or "ended"
+        if connection.client_close_code is not None:
+            code = connection.client_close_code
+            METRICS.incr(f"ws.closed.client.{code if isinstance(code, int) and 1000 <= code <= 4999 else 'other'}")
+        else:
+            METRICS.incr(f"ws.ended.{reason}")
+        if not box.dead:
+            box.fail(reason, None)
+        try:
+            await voice_service.leave_socket(ws)
+        except Exception:  # noqa: BLE001 - the rest of the cleanup must still run
+            logger.exception("voice cleanup of a closed WebSocket failed")
+        try:
+            await games.disconnect_spectator(ws, uid)
+        except Exception:  # noqa: BLE001
+            logger.exception("spectator cleanup of a closed WebSocket failed")
         if admin_socket:
             try:
                 await games.audit_admin(uid, "admin_session_disconnected", target_type="websocket")
             except Exception:
                 logger.exception("failed to record admin WebSocket disconnection")
-        if hub.remove(uid, ws):
+        if last_socket:
             _remove_from_queues(uid)
-            await db.users.update_one({"user_id": uid, **IN_ENV}, {"$set": {"last_seen": now_iso()}})
-            await notify_presence(uid)
+            try:
+                await db.users.update_one({"user_id": uid, **IN_ENV}, {"$set": {"last_seen": now_iso()}})
+                await notify_presence(uid)
+            except Exception:  # noqa: BLE001 - the close below must still happen
+                logger.warning("presence update after a closed WebSocket failed")
+        if connection.end_reason == "message_too_large":
+            with suppress(Exception):
+                await box.aclose(MESSAGE_TOO_LARGE_CLOSE)
+        elif box.close_reason in ws_outbox.SERVER_CLOSED_REASONS:
+            # We end it (it could not keep up, or all queues together were over budget): close it, bounded.
+            with suppress(Exception):
+                await box.aclose(box.close_code or 1000)
+        ws_outbox.discard(ws)
+
+
+async def _game_lane_reply(uid, ws, msg):
+    """One non-voice message of an authenticated connection (the game lane, in arrival order). The reply,
+    if any, is returned to be queued for this connection."""
+    kind = msg.get("type")
+    reply = None
+    if kind == "spectator_leave":
+        await voice_service.leave_spectator(str(msg.get("game_id", "")), uid, ws)
+        await games.leave_spectator(uid, str(msg.get("game_id", "")), ws)
+    elif kind == "sync_game":
+        game = await games.get(str(msg.get("game_id", "")))
+        reply = games.view_for(game, uid) if game and games.seat_of(game, uid) is not None else {"type": "error", "message": "Game not found"}
+    elif kind == "game_action":
+        reply = await games.handle(uid, msg)
+    elif kind == "deal_complete":
+        await games.confirm_deal(uid, msg)
+    elif kind == "private_lobby_chat":
+        reply = await send_private_lobby_message(db, hub, lobby_chat_limiter, uid, msg, ENV)
+    elif kind == "spectator_join":
+        try:
+            await games.join_spectator(uid, str(msg.get("game_id", "")), ws, msg.get("invite"))
+        except SpectatorAccessError:
+            reply = {"type": "spectator_error", "game_id": msg.get("game_id"),
+                     "message": "Match unavailable or spectator access denied"}
+    elif kind == "admin_spectator_join":
+        game_id = str(msg.get("game_id", ""))
+        role_doc = await db.users.find_one({"user_id": uid, **IN_ENV},
+                                           {"_id": 0, "user_id": 1, "role": 1, "staff_role": 1})
+        if not role_doc or not member_can(role_doc, "admin:spectate"):
+            try:
+                await games.audit_admin(uid, "authorization_denied", target_type="admin_spectator",
+                                        target_id=game_id, success=False, reason="Missing spectator permission")
+            except Exception:
+                logger.exception("failed to record denied admin spectator subscription")
+            reply = {"type": "spectator_error", "game_id": game_id,
+                     "message": "Match unavailable or spectator access denied"}
+        else:
+            try:
+                await games.join_admin_spectator(uid, game_id, ws)
+                reply = {"type": "admin_spectator_session", "game_id": game_id,
+                         "session_id": games.admin_session_id(game_id, uid, ws),
+                         "can_view_cards": member_can(role_doc, "admin:cards:view"),
+                         "can_use_voice": member_can(role_doc, "admin:voice"),
+                         "voice_capacity": voice_service.capacity_for_game(games.games.get(game_id))}
+            except SpectatorAccessError as exc:
+                reply = {"type": "spectator_error", "game_id": game_id,
+                         "message": str(exc) if "limit" in str(exc) else
+                         "Match unavailable or spectator access denied"}
+    elif kind in ("chat", "reaction"):
+        reply = await handle_social(uid, msg)
+    return reply
 
 
 app.include_router(api_router)
@@ -4458,6 +4532,22 @@ async def revalidate_privileged_sessions():
     return revoked
 
 
+VOICE_SWEEP_SECONDS = 15
+
+
+async def voice_sweep_worker():
+    """Remove voice members that stopped sending anything (voice.STALE_AFTER_SECONDS). This used to run inside
+    every client's ping, which made the pong wait for voice."""
+    while True:
+        await asyncio.sleep(VOICE_SWEEP_SECONDS)
+        try:
+            await voice_service.sweep_stale()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - checked again next round
+            logger.warning("voice stale-member sweep failed (%s)", type(exc).__name__)
+
+
 async def privileged_session_worker():
     while True:
         await asyncio.sleep(PRIVILEGED_REVALIDATE_SECONDS)
@@ -4518,6 +4608,10 @@ async def startup():
         logger.warning("pause requests will be applied later (%s)", type(exc).__name__)
     _start_pause_pass()
     app.state.settlement_task = asyncio.create_task(settlement_worker())
+    # Performance and voice housekeeping: one task each for the whole process.
+    app.state.voice_sweep_task = asyncio.create_task(voice_sweep_worker())
+    app.state.loop_lag_task = asyncio.create_task(perf_metrics.loop_lag_monitor())
+    app.state.perf_log_task = asyncio.create_task(perf_metrics.log_worker())
 
 
 @app.on_event("shutdown")
@@ -4542,4 +4636,11 @@ async def shutdown_db_client():
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
+    # The voice sweep and the performance workers hold no game state; stop whichever were started.
+    for name in ("voice_sweep_task", "loop_lag_task", "perf_log_task"):
+        task = getattr(app.state, name, None)
+        if task:
+            task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await task
     client.close()
