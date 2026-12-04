@@ -22,40 +22,16 @@ with 1009; a burst of 192 messages against a busy server (6 x the queue) arrives
 
 ### How to apply (owner, on the server, during the v1.2.1 deployment)
 
-Do not edit the installed unit file. Add a drop-in, the same way as the existing `release-guard.conf`:
+Do not edit the installed unit file. Add a separate drop-in file, `ws-limits.conf`, beside the existing
+`release-guard.conf`. The exact pre-check, install, verification and rollback commands are in
+[staging-validation-v1.2.1.md](staging-validation-v1.2.1.md) section 7, which supersedes the earlier
+`systemctl edit` variant of this section. In short: install the drop-in before `deploy.sh`, run `daemon-reload`,
+and let the deploy's own drained restart apply it (no separate restart). The drop-in works with the v1.2.0 code
+too (no legitimate message is near 64 KiB), so a deploy that falls back to v1.2.0 still starts.
 
-```
-sudo systemctl edit dehla-pakad
-```
-
-with exactly this content (the empty `ExecStart=` clears the original line; the second line is the current
-`ExecStart` from `deploy/systemd/dehla-pakad.service` plus the two options):
-
-```
-[Service]
-ExecStart=
-ExecStart=/opt/dehla-pakad/current/venv/bin/uvicorn server:app --host 127.0.0.1 --port 8000 --workers 1 --no-proxy-headers --timeout-graceful-shutdown 5 --log-level info --ws-max-size 65536 --ws-max-queue 32
-```
-
-Before saving, compare the second line with the installed unit (`systemctl cat dehla-pakad`): if the installed
-`ExecStart` differs from the repository copy, start from the installed line and only append the two options.
-
-Then, at the deployment's planned restart (not separately):
-
-```
-sudo systemctl daemon-reload
-systemctl cat dehla-pakad          # the drop-in is listed and the ExecStart contains --ws-max-size 65536
-```
-
-Order: deploy the v1.2.1 code first, then the drop-in, then the one planned restart. The drop-in works with the
-v1.2.0 code too (no legitimate message is near 64 KiB), so the order is not critical.
-
-Check after the restart: a match with voice (desktop and phone), a spectator, lobby chat with a long message;
-Admin > System health `performance`; the backend log has no unexpected `1009` closes (they would appear as
-`ws.closed.client.1009` / `ws.inbound_too_large` counters).
-
-Rollback of this change alone: `sudo systemctl revert dehla-pakad` (removes the drop-in), `daemon-reload`, and
-restart at a planned moment. Code rollback (`rollback.sh`) does not need it reverted.
+Rollback of this change alone: delete only `ws-limits.conf` and `daemon-reload` (section 7.4 there). Do not use
+`systemctl revert dehla-pakad`: it removes every drop-in of the unit, including `release-guard.conf` and
+`admin-void-guard.conf`. Code rollback (`rollback.sh`) does not need the drop-in removed.
 
 ## 2. Outstanding test: settlement on a real MongoDB replica set
 

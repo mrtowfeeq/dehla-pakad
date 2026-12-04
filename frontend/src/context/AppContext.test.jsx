@@ -436,6 +436,47 @@ test("the backoff starts again only after authentication and state synchronizati
   await expectNextAttemptAfter(500);
 });
 
+test("when the active match never synchronizes, the 10 s fallback cannot cause rapid reconnections", async () => {
+  jest.useFakeTimers();
+  randomSequence(Array.from({ length: 400 }, () => 0));  // the shortest possible spread every time
+  await waitForSocket();
+  const openAndAuthenticate = () => {
+    const ws = MockWebSocket.instances[MockWebSocket.instances.length - 1];
+    // Authenticated with an active match, but its state never arrives (synchronization fails).
+    act(() => { ws.open(); ws.message({ type: "hello", active_game_id: "g1" }); });
+  };
+
+  // Dropped before 10 s connected: the backoff keeps growing, it is never reset.
+  for (const ms of [375, 750, 1500, 3000, 6000, 6000]) {
+    openAndAuthenticate();
+    await act(async () => { jest.advanceTimersByTime(STABLE_CONNECTION_MS - 1); });
+    await expectNextAttemptAfter(ms);
+  }
+
+  // Worst case: each connection survives exactly 10 s, so the backoff resets every time. Even then each cycle
+  // is at least 10 s connected plus the shortest delay: never more than one attempt per 10.375 s.
+  const started = Date.now();
+  const attemptsBefore = MockWebSocket.instances.length;
+  for (let cycle = 0; cycle < 30; cycle += 1) {
+    openAndAuthenticate();
+    await act(async () => { jest.advanceTimersByTime(STABLE_CONNECTION_MS); });
+    await expectNextAttemptAfter(375);
+  }
+  const attempts = MockWebSocket.instances.length - attemptsBefore;
+  const minutes = (Date.now() - started) / 60000;
+  expect(attempts).toBe(30);
+  expect((Date.now() - started) / attempts).toBeGreaterThanOrEqual(STABLE_CONNECTION_MS + 375);
+  expect(attempts / minutes).toBeLessThanOrEqual(6);
+
+  // A connection's timer never outlives it: 9 s on one connection plus 1 s on the next is not 10 s connected.
+  openAndAuthenticate();
+  await act(async () => { jest.advanceTimersByTime(STABLE_CONNECTION_MS - 1000); });
+  await expectNextAttemptAfter(750);  // second step after the last reset: no reset here
+  openAndAuthenticate();
+  await act(async () => { jest.advanceTimersByTime(1000); });  // 10 s after the previous hello, 1 s after this
+  await expectNextAttemptAfter(1500);  // still growing: the earlier connection's timer was cancelled on close
+});
+
 test("a prolonged outage keeps one attempt at a time, at most every 10 s, and recovers at once", async () => {
   jest.useFakeTimers();
   randomSequence(Array.from({ length: 200 }, (_, i) => (i * 0.37) % 1));
