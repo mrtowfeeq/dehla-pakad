@@ -1,6 +1,13 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
-import { AppProvider, useApp, useSocketEvent } from "./AppContext";
+import {
+  AppProvider,
+  RECONNECT_MAX_DELAY_MS,
+  STABLE_CONNECTION_MS,
+  reconnectDelay,
+  useApp,
+  useSocketEvent,
+} from "./AppContext";
 
 jest.mock("@clerk/react", () => ({ useAuth: () => global.__dehlaAuth }));
 jest.mock("@/lib/api", () => ({ useApi: () => global.__dehlaApi, WS_URL: "ws://dehla.test/api/ws" }));
@@ -36,9 +43,9 @@ class MockWebSocket {
     this.onmessage?.({ data: JSON.stringify(message) });
   }
 
-  serverClose() {
+  serverClose(code) {
     this.readyState = MockWebSocket.CLOSED;
-    this.onclose?.();
+    this.onclose?.(code === undefined ? undefined : { code });
   }
 
   close() {
@@ -328,33 +335,205 @@ test("closes the socket and removes reconnect listeners when the provider unmoun
   expect(MockWebSocket.instances).toHaveLength(1);
 });
 
-test("after a backend restart it reconnects quickly: 0.5 s, 1 s, then every 2 s, one attempt at a time", async () => {
+// ---------------------------------------------------------------- reconnection strategy (v1.2.1)
+
+const flushPromises = async () => { await act(async () => { await Promise.resolve(); await Promise.resolve(); }); };
+
+// Deterministic randomness: Math.random returns these values in turn (then 0.5).
+function randomSequence(values) {
+  const queue = [...values];
+  return jest.spyOn(Math, "random").mockImplementation(() => (queue.length ? queue.shift() : 0.5));
+}
+
+// The latest socket is refused (closed with ``code``); exactly one new attempt follows after exactly ``ms``.
+async function expectNextAttemptAfter(ms, code) {
+  const count = MockWebSocket.instances.length;
+  const tokens = getToken.mock.calls.length;
+  act(() => MockWebSocket.instances[count - 1].serverClose(code));
+  await act(async () => { jest.advanceTimersByTime(ms - 1); });
+  await flushPromises();
+  expect(MockWebSocket.instances).toHaveLength(count);  // not a moment early
+  await act(async () => { jest.advanceTimersByTime(1); });
+  await flushPromises();
+  expect(MockWebSocket.instances).toHaveLength(count + 1);  // exactly one new attempt
+  expect(getToken.mock.calls.length).toBe(tokens + 1);  // one sign-in token per attempt
+}
+
+async function expectNoAttemptFor(ms) {
+  const count = MockWebSocket.instances.length;
+  await act(async () => { jest.advanceTimersByTime(ms); });
+  await flushPromises();
+  expect(MockWebSocket.instances).toHaveLength(count);
+}
+
+afterEach(() => { jest.restoreAllMocks(); });
+
+test("the delay doubles from 0.5 s, is spread by +/-25 % and never exceeds 10 s", () => {
+  const bases = [500, 1000, 2000, 4000, 8000, 8000, 8000];
+  bases.forEach((base, attempt) => {
+    expect(reconnectDelay(attempt, 0.5)).toBe(base);
+    expect(reconnectDelay(attempt, 0)).toBe(base * 0.75);
+    expect(reconnectDelay(attempt, 0.999999)).toBe(Math.round(base * 1.25 - base * 0.5 * 0.000001));
+  });
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    for (const r of [0, 0.1, 0.5, 0.9, 0.999999]) {
+      const delay = reconnectDelay(attempt, r);
+      expect(delay).toBeGreaterThanOrEqual(375);
+      expect(delay).toBeLessThanOrEqual(RECONNECT_MAX_DELAY_MS);
+    }
+  }
+  // At the cap the spread is kept (6-10 s), so browsers in a long outage do not retry in step.
+  expect(reconnectDelay(30, 0)).toBe(6000);
+  expect(reconnectDelay(30, 0.999999)).toBe(10000);
+});
+
+test("after a backend restart each attempt waits its randomized backoff, one attempt at a time", async () => {
+  jest.useFakeTimers();
+  randomSequence([0, 0.999999, 0.5, 0.25, 0.75, 0, 0.999999]);
+  await waitForSocket();
+  // 500 x 0.75, 1000 x 1.25, 2000, 4000 x 0.875, 8000 x 1.125, 8000 x 0.75, capped 10 000
+  for (const ms of [375, 1250, 2000, 3500, 9000, 6000, 10000]) await expectNextAttemptAfter(ms);
+});
+
+test("the backoff starts again only after authentication and state synchronization", async () => {
+  jest.useFakeTimers();
+  randomSequence([]);  // 0.5 throughout: the delays are exactly 500, 1000, 2000, 4000 ...
+  await waitForSocket();
+  await expectNextAttemptAfter(500);
+  await expectNextAttemptAfter(1000);
+  await expectNextAttemptAfter(2000);
+
+  // Authenticated, but the active match's state has not arrived yet: the backoff continues.
+  let ws = MockWebSocket.instances[MockWebSocket.instances.length - 1];
+  act(() => { ws.open(); ws.message({ type: "hello", active_game_id: "g1" }); });
+  expect(currentApp.connected).toBe(true);
+  await expectNextAttemptAfter(4000);
+
+  // Authenticated and synchronized (the match state arrived): the next drop starts from 0.5 s.
+  ws = MockWebSocket.instances[MockWebSocket.instances.length - 1];
+  act(() => {
+    ws.open();
+    ws.message({ type: "hello", active_game_id: "g1" });
+    ws.message({ type: "game_state", game_id: "g1", state: { seq: 3 } });
+  });
+  await expectNextAttemptAfter(500);
+  await expectNextAttemptAfter(1000);
+
+  // A state for another match does not count; staying connected long enough does.
+  ws = MockWebSocket.instances[MockWebSocket.instances.length - 1];
+  act(() => {
+    ws.open();
+    ws.message({ type: "hello", active_game_id: "g1" });
+    ws.message({ type: "game_state", game_id: "other", state: { seq: 1 } });
+  });
+  await act(async () => { jest.advanceTimersByTime(STABLE_CONNECTION_MS); });
+  await expectNextAttemptAfter(500);
+
+  // Without an active match, hello is the whole synchronization.
+  await expectNextAttemptAfter(1000);
+  ws = MockWebSocket.instances[MockWebSocket.instances.length - 1];
+  act(() => { ws.open(); ws.message({ type: "hello", active_game_id: null }); });
+  await expectNextAttemptAfter(500);
+});
+
+test("a prolonged outage keeps one attempt at a time, at most every 10 s, and recovers at once", async () => {
+  jest.useFakeTimers();
+  randomSequence(Array.from({ length: 200 }, (_, i) => (i * 0.37) % 1));
+  await waitForSocket();
+  const opened = [];
+  const started = Date.now();
+  // Ten minutes of refused attempts.
+  while (Date.now() - started < 10 * 60 * 1000) {
+    const count = MockWebSocket.instances.length;
+    act(() => MockWebSocket.instances[count - 1].serverClose(1006));
+    let waited = 0;
+    while (MockWebSocket.instances.length === count) {
+      await act(async () => { jest.advanceTimersByTime(250); });
+      await flushPromises();
+      waited += 250;
+      expect(waited).toBeLessThanOrEqual(RECONNECT_MAX_DELAY_MS + 250);
+    }
+    expect(MockWebSocket.instances).toHaveLength(count + 1);
+    opened.push(waited);
+    // Never two sockets connecting at once.
+    const live = MockWebSocket.instances.filter((w) => w.readyState !== MockWebSocket.CLOSED);
+    expect(live).toHaveLength(1);
+  }
+  expect(opened.length).toBeLessThan(10 * 60 / 6 + 6);  // about one attempt per 6-10 s once at the cap
+  expect(Math.max(...opened.slice(5))).toBeGreaterThan(Math.min(...opened.slice(5)));  // spread kept at the cap
+  // The backend is back: the waiting attempt connects, and the state is synchronized.
+  const ws = MockWebSocket.instances[MockWebSocket.instances.length - 1];
+  act(() => { ws.open(); ws.message({ type: "hello", active_game_id: null }); });
+  expect(currentApp.connected).toBe(true);
+  expect(ws.sent).toContainEqual({ type: "auth", token: "session-token" });
+});
+
+test("terminal authorization failures stop retrying; one refused token is retried once", async () => {
+  jest.useFakeTimers();
+  randomSequence([]);
+  await waitForSocket();
+  // 4401 once: a fresh token is tried.
+  await expectNextAttemptAfter(500, 4401);
+  // 4401 again: final.
+  act(() => MockWebSocket.instances[1].serverClose(4401));
+  await expectNoAttemptFor(120000);
+  act(() => window.dispatchEvent(new Event("online")));
+  await flushPromises();
+  expect(MockWebSocket.instances).toHaveLength(2);
+});
+
+test("a connection refused for a missing profile (4428) is never retried", async () => {
   jest.useFakeTimers();
   await waitForSocket();
-  const flush = async () => { await act(async () => { await Promise.resolve(); await Promise.resolve(); }); };
-  const waitsBeforeNextSocket = async () => {
-    const count = MockWebSocket.instances.length;
-    const tokens = getToken.mock.calls.length;
-    act(() => MockWebSocket.instances[count - 1].serverClose());  // the backend is down: refused
-    let waited = 0;
-    while (MockWebSocket.instances.length === count && waited < 10000) {
-      await act(async () => { jest.advanceTimersByTime(100); });
-      await flush();
-      waited += 100;
-    }
-    expect(MockWebSocket.instances).toHaveLength(count + 1);  // exactly one new attempt
-    expect(getToken.mock.calls.length).toBe(tokens + 1);  // one sign-in token per attempt
-    return waited;
-  };
-  const delays = [];
-  for (let i = 0; i < 6; i += 1) delays.push(await waitsBeforeNextSocket());
-  expect(delays).toEqual([500, 1000, 2000, 2000, 2000, 2000]);
+  act(() => MockWebSocket.instances[0].serverClose(4428));
+  await expectNoAttemptFor(120000);
+  expect(MockWebSocket.instances).toHaveLength(1);
+});
 
-  // back up: the next drop starts from 0.5 s again
-  const ws = MockWebSocket.instances[MockWebSocket.instances.length - 1];
-  act(() => { ws.open(); ws.message({ type: "hello" }); });
-  expect(currentApp.connected).toBe(true);
-  expect(await waitsBeforeNextSocket()).toBe(500);
+test("a successful connection clears an earlier refusal", async () => {
+  jest.useFakeTimers();
+  randomSequence([]);
+  await waitForSocket();
+  await expectNextAttemptAfter(500, 4401);
+  const ws = MockWebSocket.instances[1];
+  act(() => { ws.open(); ws.message({ type: "hello", active_game_id: null }); });
+  await expectNextAttemptAfter(500, 4401);  // a later refusal is again retried once
+});
+
+test("a pending retry is cancelled on logout and on unmount", async () => {
+  jest.useFakeTimers();
+  await waitForSocket();
+  act(() => MockWebSocket.instances[0].serverClose(1006));  // a retry is now waiting
+  global.__dehlaAuth = { isSignedIn: false, getToken };
+  await renderApp();
+  await expectNoAttemptFor(60000);
+  expect(MockWebSocket.instances).toHaveLength(1);
+
+  global.__dehlaAuth = { isSignedIn: true, getToken };
+  await renderApp();
+  const count = MockWebSocket.instances.length;
+  act(() => MockWebSocket.instances[count - 1].serverClose(1006));
+  act(() => root.unmount());
+  root = null;
+  await expectNoAttemptFor(60000);
+  expect(MockWebSocket.instances).toHaveLength(count);
+});
+
+test("simultaneous drop signals never start a second attempt or timer", async () => {
+  jest.useFakeTimers();
+  randomSequence([]);
+  await waitForSocket();
+  act(() => {
+    MockWebSocket.instances[0].serverClose(1006);
+    window.dispatchEvent(new Event("online"));
+    window.dispatchEvent(new Event("online"));
+  });
+  await flushPromises();
+  await act(async () => { jest.advanceTimersByTime(60000); });
+  await flushPromises();
+  // The "online" event started one attempt at once; the pending timer was cleared, not doubled.
+  expect(MockWebSocket.instances).toHaveLength(2);
+  expect(getToken).toHaveBeenCalledTimes(2);
 });
 
 test("after a reconnect the stored coins and medals are read again; the first connection does not re-read", async () => {

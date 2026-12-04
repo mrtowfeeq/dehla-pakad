@@ -24,7 +24,9 @@ through the connection's outbox (`backend/ws_outbox.py`): a stalled participant 
 lock. Each forwarded signal re-authorizes sender and recipient; the user and room reads that this needs may be
 reused for at most one second (`AUTH_CACHE_SECONDS`, owner decision 2026-12-03). They are invalidated at once
 when the server changes an account's role or restriction, a room's seats or spectator access, or closes the
-room; a read that was still in flight when such a change happened is never cached. Presence changes, joins and every other check still read the database each time, and a failed read is
+room; a read that was still in flight when such a change happened is discarded and read again (never
+used, not even for its own signal), and a signal whose authorization overlapped a change is checked again
+against fresh reads just before it is forwarded. Presence changes, joins and every other check still read the database each time, and a failed read is
 never cached (the signal is not forwarded). Stale members are removed by a periodic sweep (every 15 s), not
 inside each client's ping.
 

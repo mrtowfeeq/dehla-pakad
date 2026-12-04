@@ -731,21 +731,26 @@ def test_close_runs_once_waits_for_the_writer_and_survives_a_cancelled_caller():
     run(case())
 
 
-def test_a_read_that_races_an_invalidation_is_never_cached():
+def candidates_to(ws):
+    return [m for m in ws.messages if m["type"] == "voice_ice_candidate"]
+
+
+def test_a_read_that_races_an_invalidation_is_never_used_not_even_for_its_own_signal():
     async def case():
         service, sockets, session_id, peers, db, users, _clock = await joined_voice()
         service._cache_clock = lambda: 1000.0
         original = service.load_user
         reading = asyncio.Event()
         proceed = asyncio.Event()
+        first = [True]
 
         async def slow(uid):
-            if uid == "p1":
-                user = await original(uid)  # read before the restriction is stored
+            user = await original(uid)
+            if uid == "p1" and first[0]:
+                first[0] = False  # this read predates the restriction
                 reading.set()
                 await proceed.wait()
-                return user
-            return await original(uid)
+            return user
 
         service.load_user = slow
         signal = asyncio.create_task(service.handle("p1", sockets["p1"], candidate(session_id, peers, "p1", "p2")))
@@ -754,14 +759,132 @@ def test_a_read_that_races_an_invalidation_is_never_cached():
         service.invalidate_user("p1")  # the restriction lands while the read is in flight
         proceed.set()
         await signal
-        assert "p1" not in service._user_cache  # the pre-restriction read is never reused
-        service.load_user = original
-        await settle(sockets["p2"])
-        before = len([m for m in sockets["p2"].messages if m["type"] == "voice_ice_candidate"])
-        await service.handle("p1", sockets["p1"], candidate(session_id, peers, "p1", "p2", 2))
         await settle(sockets["p1"], sockets["p2"])
-        # The next signal reads the stored restriction: not forwarded, and the member is removed (fail closed).
-        assert len([m for m in sockets["p2"].messages if m["type"] == "voice_ice_candidate"]) == before
+        # The raced read was discarded and read again: the restriction is seen, nothing is forwarded, the member
+        # is removed (fail closed). The pre-restriction read is never cached (at most the denial is).
+        assert not candidates_to(sockets["p2"])
+        assert "p1" not in service.sessions["preview:ROOM1"]["members"]
+        assert service._user_cache.get("p1", (0, None))[1] is None
+
+    run(case())
+
+
+def test_a_revocation_between_authorization_and_forwarding_is_caught_at_the_forwarding_boundary():
+    async def case():
+        service, sockets, session_id, peers, db, users, _clock = await joined_voice()
+        service._cache_clock = lambda: 1000.0
+        # Warm the cache: the next signal is authorized entirely from cached reads.
+        await service.handle("p1", sockets["p1"], candidate(session_id, peers, "p1", "p2", 0))
+        await settle(sockets["p2"])
+        assert len(candidates_to(sockets["p2"])) == 1
+        original_lookup = service.games.lookup
+        calls = [0]
+
+        async def revoking_lookup(game_id):
+            calls[0] += 1
+            game = await original_lookup(game_id)
+            if calls[0] == 2:  # the recipient's check: the sender is restricted right now
+                users["p1"]["restricted"] = True
+                service.invalidate_user("p1")
+            return game
+
+        service.games.lookup = revoking_lookup
+        await service.handle("p1", sockets["p1"], candidate(session_id, peers, "p1", "p2", 1))
+        await settle(sockets["p1"], sockets["p2"])
+        assert len(candidates_to(sockets["p2"])) == 1  # the second signal was not forwarded
+        assert "p1" not in service.sessions["preview:ROOM1"]["members"]
+
+    run(case())
+
+
+def test_a_recipient_revoked_during_authorization_receives_nothing():
+    async def case():
+        service, sockets, session_id, peers, db, users, _clock = await joined_voice()
+        original_lookup = service.games.lookup
+        calls = [0]
+
+        async def revoking_lookup(game_id):
+            calls[0] += 1
+            game = await original_lookup(game_id)
+            if calls[0] == 2:
+                users["p2"]["restricted"] = True
+                service.invalidate_user("p2")
+            return game
+
+        service.games.lookup = revoking_lookup
+        await service.handle("p1", sockets["p1"], candidate(session_id, peers, "p1", "p2"))
+        await settle(sockets["p1"], sockets["p2"])
+        assert not candidates_to(sockets["p2"])
+        assert "p2" not in service.sessions["preview:ROOM1"]["members"]
+        assert "p1" in service.sessions["preview:ROOM1"]["members"]
+        assert sockets["p1"].latest("voice_error")
+
+    run(case())
+
+
+def test_permissions_changing_during_every_check_refuse_the_signal_without_removing_anyone():
+    async def case():
+        service, sockets, session_id, peers, db, users, _clock = await joined_voice()
+        original = service.load_user
+
+        async def churning(uid):
+            user = await original(uid)
+            service.invalidate_room("UNRELATED")  # some permission changes during every read
+            return user
+
+        service.load_user = churning
+        await service.handle("p1", sockets["p1"], {**candidate(session_id, peers, "p1", "p2"), "signal_id": "s-1"})
+        await settle(sockets["p1"], sockets["p2"])
+        assert not candidates_to(sockets["p2"])
+        error = sockets["p1"].latest("voice_error")
+        assert error.get("signal_id") == "s-1"
+        assert set(service.sessions["preview:ROOM1"]["members"]) == {"p1", "p2", "p3", "p4"}
+        assert not service._user_cache and not service._room_cache
+
+    run(case())
+
+
+def test_concurrent_signals_and_a_revocation_never_forward_after_the_revocation():
+    async def case():
+        service, sockets, session_id, peers, db, users, _clock = await joined_voice()
+        original = service.load_user
+
+        async def slow(uid):
+            await asyncio.sleep(0.001)
+            return await original(uid)
+
+        service.load_user = slow
+        revoked = [False]
+        after_revocation = []
+        forwarded = [0]
+        midway = asyncio.Event()
+        original_send = service._send
+
+        async def recording_send(ws, payload):
+            if payload.get("type") == "voice_ice_candidate":
+                if revoked[0]:
+                    after_revocation.append(payload)
+                forwarded[0] += 1
+                if forwarded[0] == 5:
+                    midway.set()
+            return await original_send(ws, payload)
+
+        service._send = recording_send
+
+        async def revoke_midway():
+            await midway.wait()
+            users["p1"]["restricted"] = True
+            service.invalidate_user("p1")  # the permission change, then the server's own cleanup
+            revoked[0] = True
+            await service.leave_user("p1")
+
+        signals = [service.handle("p1", sockets["p1"], candidate(session_id, peers, "p1", target, n))
+                   for n in range(20) for target in ("p2", "p3", "p4")]
+        await asyncio.gather(revoke_midway(), *signals, return_exceptions=True)
+        await settle(*sockets.values())
+        delivered = sum(len(candidates_to(sockets[t])) for t in ("p2", "p3", "p4"))
+        assert 0 < delivered < 60  # some went out before the revocation, none after
+        assert after_revocation == []
         assert "p1" not in service.sessions["preview:ROOM1"]["members"]
 
     run(case())

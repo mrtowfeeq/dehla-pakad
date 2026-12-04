@@ -331,13 +331,9 @@ function).
 - In tests the medals stub logs "needs review (medals_not_applied)"; this is expected test output, not a
   production path.
 - Still exactly one Uvicorn worker; in-process state (hub, outboxes, cache) assumes it.
-- Reconnect timing is unchanged (0.5 s, 1 s, then every 2 s, one attempt at a time per browser, pinned by an
-  existing test). It has no random spread, so after a backend restart every browser retries at nearly the
-  same instants. Each attempt is one connection and one token, never overlapping, so the load is bounded
-  (at most one attempt per browser every 2 s), but adding jitter would spread it. That changes approved
-  behaviour, so it is left for the owner to decide (section 5.7).
-- The protocol layer still accepts frames up to Uvicorn's default 16 MiB before the 64 KiB check refuses them.
-  Lowering `--ws-max-size` is a production configuration change and is not part of this branch.
+- Reconnect timing: changed in the second commit (section 5.9, approved 2026-12-04).
+- Until the deployment configuration change in `docs/release-v1.2.1-ws-hardening.md` is applied, the protocol
+  layer accepts frames up to Uvicorn's default 16 MiB before the application's 64 KiB check refuses them.
 - Settlement on a real MongoDB replica set is covered by `test_settlement_mongo.py`, which needs a local
   replica set and was skipped here (section 5.7); settlement code is not changed by this branch.
 
@@ -367,7 +363,7 @@ function).
 | Voice cache invalidation is race-safe | A read in flight while a revocation landed could be cached afterwards and reused for up to 1 s. | Generation counter: such a read serves only its own signal and is never cached. Test added. |
 | Authorization failures fail closed | Database errors propagate, nothing is forwarded or cached; a missing/restricted user or room removes the member. | None. |
 | Aggregate memory | Per-connection limits only (2 MiB × connections), and inbound lanes buffered whole messages of up to 16 MiB. | 64 MiB cap over all queues (largest backlogs closed first); inbound messages over 64 KiB end the connection (1009) before parsing. |
-| Reconnect storms | Client: one attempt at a time, 0.5 s / 1 s / then 2 s, no overlap, no jitter. Bounded (≤ 1 attempt per browser per 2 s) but synchronized after a restart. | Not changed (pinned by an existing test and the restart-hold design); jitter offered as an owner decision. |
+| Reconnect storms | Client: one attempt at a time, 0.5 s / 1 s / then 2 s, no overlap, no jitter. Bounded (≤ 1 attempt per browser per 2 s) but synchronized after a restart. | Owner approved a change: see section 5.9. |
 
 Skipped backend tests (6), none affected by this branch:
 
@@ -409,3 +405,20 @@ The frequent reconnections replaced most half-open players before their 15 s wri
 "half-open client returns after 1013" path was exercised by the voice rooms' stalled members (16 write
 timeouts) and by the tests rather than by the tables. The run is in-process (no TLS, network or real
 database); production confirmation comes from the `dehla.perf` metrics after deployment.
+
+### 5.9 Final hardening (second commit, approved 2026-12-04)
+
+| Change | Detail | Tests |
+| --- | --- | --- |
+| Reconnection strategy (`frontend/src/context/AppContext.jsx`) | Exponential backoff from 0.5 s (0.5, 1, 2, 4, 8 s) with ±25 % random spread; the base stops at 8 s so the actual delay stays within 6–10 s at the cap (never above 10 s, spread kept). Still one attempt and one timer at a time. The backoff starts again only after authentication **and** state synchronization: at `hello` when there is no active match, otherwise when that match's `game_state` arrives (or after 10 s connected). Pending retries are cancelled on logout, unmount, session replacement, permanent restriction, a missing profile (4428) and a second consecutive authentication refusal (4401; the first is retried once with a fresh token). A missing token now backs off too (was a fixed 2 s). | `AppContext.test.jsx`: the previous fixed-schedule test was replaced (the schedule itself changed, as approved) by deterministic-randomness tests: exact delays for a fixed random sequence, bounds over 60 attempts, reset only after synchronization, a 10-minute outage (one socket at a time, spread kept at the cap, recovery), terminal closes, cancellation on logout/unmount, simultaneous drop signals. |
+| Voice authorization race (`backend/voice.py`) | A user or room read during which any invalidation happened is now discarded and read again; it is never used, not even for the signal in hand. If permissions change during every attempt (2), the signal is refused (`voice_error`, nothing forwarded, nobody removed, nothing cached). At the forwarding boundary, if any invalidation happened after the signal's authorization began (including while cached reads were used), both members are re-checked against fresh reads; from that check to queuing the signal there is no `await`. | `test_ws_outbox.py`: raced read not used for its own signal; sender revoked between authorization and forwarding (cached path); recipient revoked during authorization; permissions changing throughout; 60 concurrent signals with a revocation mid-way (none forwarded after the revocation). |
+| Protocol limits | Proposed `--ws-max-size 65536` and explicit `--ws-max-queue 32`; not applied to production. Procedure in `docs/release-v1.2.1-ws-hardening.md`. | `test_ws_protocol_limits.py` with a real Uvicorn server: every legitimate message at its maximum size accepted; just under 64 KiB accepted; over 65536 bytes closed 1009; a 192-message burst against a busy server arrives complete and in order. |
+| Outstanding integration tests | Real-MongoDB settlement procedure (local throw-away replica set) and staging live procedure, never production. | Documented in `docs/release-v1.2.1-ws-hardening.md`. |
+
+Final validation of the second commit (2026-12-04): backend **2135 passed, 2 skipped** (the four deploy-script
+tests now run with GNU bash on `PATH`; the two skips are the real-MongoDB gate and the live gate, see
+`docs/release-v1.2.1-ws-hardening.md`); frontend **48 suites, 637 tests passed**; production build compiled
+(+157 B gzip). By area: recovery and pause 117 passed; wallet and settlement 650; medals and XP 29; voice 35;
+spectators and administrator supervision 57; connections (session, concurrency, outbox, protocol limits) 64.
+A 60 s soak repeat: 999 matches, 1,649 reconnections (286 simultaneous), 0 errors, action p95 27.2 ms, ping p95
+2.2 ms, peak 70.5 MiB, nothing left after cleanup.

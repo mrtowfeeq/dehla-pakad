@@ -12,7 +12,29 @@ import {
 const Ctx = createContext(null);
 export const useApp = () => useContext(Ctx);
 
-export const RECONNECT_MAX_DELAY_MS = 2000;
+// Reconnection (v1.2.1): exponential backoff from 0.5 s with +/-25 % random spread, never more than 10 s, so
+// browsers dropped together (a backend restart) do not all retry at the same instant and a long outage costs
+// at most one attempt per browser every 6-10 s.
+export const RECONNECT_BASE_DELAY_MS = 500;
+export const RECONNECT_MAX_DELAY_MS = 10000;
+export const RECONNECT_JITTER = 0.25;
+// The backoff starts again once a connection is authenticated and its state synchronized (or has simply stayed
+// up this long, e.g. with a match running while the browser shows another page).
+export const STABLE_CONNECTION_MS = 10000;
+// Closes after which retrying cannot help: 4428 = no player profile. 4401 (authentication refused) is retried
+// once with a fresh token, then treated as final. 4409 (session replaced) is handled on its own.
+export const TERMINAL_CLOSE_CODES = new Set([4428]);
+export const AUTH_REFUSED_CLOSE = 4401;
+export const MAX_AUTH_REFUSALS = 2;
+
+/** The delay before reconnection attempt ``attempt`` (0-based); ``random`` is a number in [0, 1). */
+export function reconnectDelay(attempt, random = Math.random()) {
+  // The base stops growing where its largest spread value reaches the cap, so the spread is kept at the cap.
+  const base = Math.min(RECONNECT_BASE_DELAY_MS * 2 ** Math.min(attempt, 10),
+    RECONNECT_MAX_DELAY_MS / (1 + RECONNECT_JITTER));
+  const spread = base * (1 + RECONNECT_JITTER * (2 * random - 1));
+  return Math.round(Math.min(Math.max(spread, 0), RECONNECT_MAX_DELAY_MS));
+}
 
 export function AppProvider({ children }) {
   const { isSignedIn, getToken, signOut } = useAuth();
@@ -85,6 +107,9 @@ export function AppProvider({ children }) {
     let timer = null;
     let tokenRequestInFlight = false;
     let hellos = 0;
+    let authRefusals = 0;
+    let stableTimer = null;
+    let awaitingGame = null;  // the active match whose state must arrive before the backoff starts again
 
     const isConnectingOrOpen = (ws) => ws && (
       ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN
@@ -97,10 +122,29 @@ export function AppProvider({ children }) {
       }
     };
 
-    // After a backend restart the match waits for its player; reconnect quickly (0.5 s, 1 s, then every 2 s).
-    // Never overlapping: one timer at a time, and no attempt while a sign-in token is being fetched.
-    const reconnectDelay = (attempt) => Math.min(500 * 2 ** attempt, RECONNECT_MAX_DELAY_MS);
+    const clearStableTimer = () => {
+      if (stableTimer !== null) {
+        clearTimeout(stableTimer);
+        stableTimer = null;
+      }
+    };
 
+    // Authenticated and synchronized: the next drop starts from the shortest delay again.
+    const connectionHealthy = () => {
+      retry = 0;
+      authRefusals = 0;
+      awaitingGame = null;
+      clearStableTimer();
+    };
+
+    // Final: no timer, no further attempt (until the page is loaded again).
+    const stopForGood = () => {
+      stop = true;
+      clearRetryTimer();
+      clearStableTimer();
+    };
+
+    // Never overlapping: one timer at a time, and no attempt while a sign-in token is being fetched.
     const scheduleReconnect = (delay) => {
       if (stop || timer !== null) return;
       timer = setTimeout(() => {
@@ -124,7 +168,7 @@ export function AppProvider({ children }) {
       try { token = await getToken(); } catch { token = null; }
       tokenRequestInFlight = false;
       if (stop) return;
-      if (!token) { scheduleReconnect(2000); return; }
+      if (!token) { scheduleReconnect(reconnectDelay(retry++)); return; }
 
       const active = wsRef.current;
       if (isConnectingOrOpen(active)) return;
@@ -146,8 +190,7 @@ export function AppProvider({ children }) {
         let msg;
         try { msg = JSON.parse(e.data); } catch { return; }
         if (msg.type === SESSION_REPLACED_CODE) {
-          stop = true;
-          clearRetryTimer();
+          stopForGood();
           setConnected(false);
           wsRef.current = null;
           try { ws.close(SESSION_REPLACED_CLOSE); } catch { /* the server closes it too */ }
@@ -156,6 +199,7 @@ export function AppProvider({ children }) {
         }
         if (msg.type === "account_restricted") {
           clearRetryTimer();
+          clearStableTimer();
           setConnected(false);
           wsRef.current = null;
           try { ws.close(4423); } catch { /* the server may already have closed the restricted socket */ }
@@ -163,16 +207,27 @@ export function AppProvider({ children }) {
           if (Number.isFinite(expiresAt)) {
             scheduleReconnect(Math.max(250, expiresAt - Date.now() + 250));
           } else {
-            stop = true;
+            stopForGood();
           }
         }
         if (msg.type === "hello") {
-          retry = 0;
+          // Authenticated. The backoff starts again once the state is synchronized: at once without an active
+          // match, otherwise when that match's state arrives (or the connection has stayed up a while).
+          authRefusals = 0;
           setConnected(true);
+          clearStableTimer();
+          awaitingGame = typeof msg.active_game_id === "string" && msg.active_game_id ? msg.active_game_id : null;
+          if (awaitingGame) {
+            stableTimer = setTimeout(() => { stableTimer = null; if (wsRef.current === ws) connectionHealthy(); },
+              STABLE_CONNECTION_MS);
+          } else {
+            connectionHealthy();
+          }
           // Reconnected: coin and medal updates sent while this browser was away (or to a connection the
           // server closed because it could not keep up) are re-read from the stored profile.
           if (hellos++ > 0) void refreshMeRef.current();
         }
+        if (msg.type === "game_state" && awaitingGame && msg.game_id === awaitingGame) connectionHealthy();
         // The server sends the new balance after every coin change (stake, payout, daily reward…).
         if (msg.type === "wallet" && Number.isFinite(msg.coins)) {
           setMe((current) => (current ? { ...current, coins: msg.coins } : current));
@@ -187,12 +242,25 @@ export function AppProvider({ children }) {
         if (wsRef.current !== ws) return;
         wsRef.current = null;
         setConnected(false);
-        if (event?.code === SESSION_REPLACED_CLOSE) {
+        clearStableTimer();
+        const code = event?.code;
+        if (code === SESSION_REPLACED_CLOSE) {
           // Never reconnect a replaced session; the newer login owns the account now.
-          stop = true;
-          clearRetryTimer();
+          stopForGood();
           notifySessionReplaced();
           return;
+        }
+        if (TERMINAL_CLOSE_CODES.has(code)) {
+          stopForGood();
+          return;
+        }
+        if (code === AUTH_REFUSED_CLOSE) {
+          authRefusals += 1;
+          if (authRefusals >= MAX_AUTH_REFUSALS) {
+            // Refused again with a fresh token: final, not a reason to keep knocking.
+            stopForGood();
+            return;
+          }
         }
         scheduleReconnect(reconnectDelay(retry++));
       };
@@ -209,8 +277,7 @@ export function AppProvider({ children }) {
     };
     window.addEventListener("online", onOnline);
     return () => {
-      stop = true;
-      clearRetryTimer();
+      stopForGood();
       clearInterval(ping);
       window.removeEventListener("online", onOnline);
       const ws = wsRef.current;

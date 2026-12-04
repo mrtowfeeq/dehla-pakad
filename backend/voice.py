@@ -47,6 +47,13 @@ STALE_AFTER_SECONDS = 90.0
 AUTH_CACHE_SECONDS = 1.0
 AUTH_CACHE_MAX_ENTRIES = 5000
 _FORWARDING_SIGNAL = contextvars.ContextVar("voice_forwarding_signal", default=False)
+# An authorization read during which permissions changed (an invalidation) is never used: it is read again,
+# and if permissions change during every attempt the request is refused (nothing forwarded, nothing cached).
+AUTH_READ_ATTEMPTS = 2
+
+
+class AuthorizationChanged(Exception):
+    """Permissions kept changing while they were being read: the request is refused (fail closed)."""
 logger = logging.getLogger(__name__)
 
 
@@ -189,32 +196,35 @@ class VoiceService:
                 cache.clear()
         cache[key] = (self._cache_clock() + AUTH_CACHE_SECONDS, copy.deepcopy(value))
 
-    async def _user_for_auth(self, uid, cached):
+    async def _read_for_auth(self, cache, key, cached, load):
+        """One authorization read (user or room). A read during which any invalidation happened may predate
+        the permission change it raced with: it is discarded and read again, never used, not even for the
+        request in hand. Errors propagate (fail closed); nothing but a clean read is cached."""
         if cached:
-            found, user = self._cache_get(self._user_cache, uid)
+            found, value = self._cache_get(cache, key)
             if found:
-                return user
-        generation = self._cache_generation
-        user = await self.load_user(uid)  # an error propagates: nothing is cached and nothing is forwarded
-        if cached:
-            self._cache_put(self._user_cache, uid, user, generation)
-        return user
+                return value
+        for _attempt in range(AUTH_READ_ATTEMPTS):
+            generation = self._cache_generation
+            value = await load()
+            if generation == self._cache_generation:
+                if cached:
+                    self._cache_put(cache, key, value, generation)
+                return value
+            METRICS.incr("voice.auth_read_raced")
+        raise AuthorizationChanged()
+
+    async def _user_for_auth(self, uid, cached):
+        return await self._read_for_auth(self._user_cache, uid, cached, lambda: self.load_user(uid))
 
     async def _room_for_auth(self, room_code, cached):
-        key = str(room_code).upper()
-        if cached:
-            found, room = self._cache_get(self._room_cache, key)
-            if found:
-                return room
-        generation = self._cache_generation
-        room = await self.db.rooms.find_one(
-            scoped_query({"code": room_code}, self.env),
-            {"_id": 0, "code": 1, "status": 1, "seats": 1, "game_id": 1, "bots": 1,
-             "is_public": 1, "spectators_enabled": 1},
-        )
-        if cached:
-            self._cache_put(self._room_cache, key, room, generation)
-        return room
+        return await self._read_for_auth(
+            self._room_cache, str(room_code).upper(), cached,
+            lambda: self.db.rooms.find_one(
+                scoped_query({"code": room_code}, self.env),
+                {"_id": 0, "code": 1, "status": 1, "seats": 1, "game_id": 1, "bots": 1,
+                 "is_public": 1, "spectators_enabled": 1},
+            ))
 
     def _identity_ref(self, uid):
         """Create a process-local, non-reversible correlation key for lifecycle logs."""
@@ -763,8 +773,39 @@ class VoiceService:
                 return await self._signal_locked(uid, ws, kind, msg)
             async with self._room_lock(indexed[0]):
                 return await self._signal_locked(uid, ws, kind, msg)
+        except AuthorizationChanged:
+            # Permissions changed while this signal was being authorized, and again on the fresh check: refused,
+            # nothing forwarded; the sender may retry (its membership is left to the change itself).
+            METRICS.incr("voice.signal_refused_authorization_changed")
+            self._log_signal(kind=kind, msg=msg, outcome="rejected", reason="authorization_changed",
+                             sender_member_valid=None, recipient_member_valid=None)
+            await self._error(ws, "Voice access changed; try again",
+                              signal_id=msg.get("signal_id") if isinstance(msg, dict) else None)
+            return None
         finally:
             _FORWARDING_SIGNAL.reset(token)
+
+    async def _still_authorized_to_forward(self, room_key, session, uid, member, target_uid, target):
+        """The forwarding boundary, reached only when permissions changed after this signal's authorization
+        began: both members are checked again against fresh reads (no cache). Returns None when the signal may
+        be forwarded, or which side ("sender" / "recipient") is no longer authorized. Raises
+        AuthorizationChanged when permissions keep changing during the check."""
+        for _attempt in range(AUTH_READ_ATTEMPTS):
+            generation = self._cache_generation
+            members = session["members"]
+            if members.get(uid) is not member or self.sessions.get(room_key) is not session:
+                return "sender"
+            if members.get(target_uid) is not target:
+                return "recipient"
+            if not await self._authorize_existing(room_key, uid, member, cached=False):
+                return "sender"
+            if not await self._authorize_existing(room_key, target_uid, target, cached=False):
+                return "recipient"
+            if generation == self._cache_generation and members.get(uid) is member \
+                    and members.get(target_uid) is target:
+                return None
+            METRICS.incr("voice.forward_recheck_raced")
+        raise AuthorizationChanged()
 
     async def _signal_locked(self, uid, ws, kind, msg):
         signal_id = msg.get("signal_id") if isinstance(msg, dict) else None
@@ -782,6 +823,7 @@ class VoiceService:
                              sender_member_valid=False, recipient_member_valid=None)
             await self._error(ws, "Join voice before signaling", signal_id=signal_id)
             return None
+        authorized_at = self._cache_generation  # permissions as they were when this authorization began
         if not await self._authorize_existing(room_key, uid, member):
             self._log_signal(kind=kind, msg=msg, outcome="rejected", reason="sender_membership_invalid",
                              room_code=member.get("room_code"), game_id=member.get("game_id"),
@@ -849,6 +891,31 @@ class VoiceService:
                              active_session_id=session["session_id"])
             await self._error(ws, "Invalid voice negotiation order", signal_id=signal_id)
             return None
+        if self._cache_generation != authorized_at:
+            # Forwarding boundary: permissions changed after this signal's authorization began (including while
+            # a cached read was being used). Check both sides again against the current permissions.
+            METRICS.incr("voice.forward_recheck")
+            denied = await self._still_authorized_to_forward(room_key, session, uid, member, target_uid, target)
+            if denied == "sender":
+                self._log_signal(kind=kind, msg=msg, outcome="rejected", reason="sender_authorization_changed",
+                                 room_code=member.get("room_code"), game_id=member.get("game_id"),
+                                 sender_id=member.get("peer_id"), sender_member_valid=False,
+                                 active_session_id=session.get("session_id"))
+                await self._remove_member(room_key, uid, ws, message="Voice access is no longer available",
+                                          reason="sender_authorization_revoked")
+                return None
+            if denied == "recipient":
+                self._log_signal(kind=kind, msg=msg, outcome="rejected", reason="recipient_authorization_changed",
+                                 room_code=member.get("room_code"), game_id=member.get("game_id"),
+                                 sender_id=member["peer_id"], recipient_id=target["peer_id"],
+                                 sender_member_valid=True, recipient_member_valid=False,
+                                 active_session_id=session["session_id"])
+                await self._remove_member(room_key, target_uid, target["ws"],
+                                          message="Voice access is no longer available",
+                                          reason="recipient_authorization_revoked")
+                await self._error(ws, "Voice recipient is no longer connected", signal_id=signal_id)
+                return None
+        # From the check above to queuing the signal below there is no await: nothing can change in between.
         self._log_signal(kind=kind, msg=msg, outcome="accepted", room_code=member.get("room_code"),
                          game_id=member.get("game_id"), sender_id=member["peer_id"],
                          recipient_id=target["peer_id"], sender_member_valid=True,
