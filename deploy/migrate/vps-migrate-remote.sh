@@ -88,6 +88,37 @@ names_in() {  # names_in <dir> [glob]: file names in a folder, one per line, sor
 dropin_list() { names_in "$DROPINS"; }
 comma_list() { paste -sd, -; }
 
+# The site file is found by its server_name, not by its file name: production calls it "dehla-pakad".
+serves_domain() {  # serves_domain <file>: a server_name directive in it lists exactly $DOMAIN
+  [[ -f "$1" ]] || return 1
+  sed -E 's/(^|[[:space:]])#.*//' "$1" | tr '\n' ' ' | tr ';{}' '\n' |
+    awk -v d="$DOMAIN" '$1 == "server_name" { for (i = 2; i <= NF; i++) if ($i == d) found = 1 } END { exit !found }'
+}
+enabled_sites() {  # enabled_sites domain|other: names in sites-enabled that serve the domain / the rest
+  local n
+  while IFS= read -r n; do
+    if serves_domain "/etc/nginx/sites-enabled/$n"; then [[ "$1" == domain ]] && echo "$n"
+    else [[ "$1" == other && "$n" != default ]] && echo "$n"; fi
+  done < <(names_in /etc/nginx/sites-enabled)
+  return 0
+}
+plain_name() { [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; }
+
+rewrite_addresses() {  # rewrite_addresses <file>: old public addresses -> new ones (no new IPv6: the line goes)
+  local before; before="$(mktemp -p "$WORK")"; cp "$1" "$before"
+  local old4="(^|[^0-9.])${SRC_IP4//./\\.}(\$|[^0-9.])"   # each replacement runs twice for "old/old"
+  sed -i -E -e "s/$old4/\1$DST_IP4\2/g" -e "s/$old4/\1$DST_IP4\2/g" "$1"
+  if [[ -n "$SRC_IP6" ]]; then
+    local old6="(^|[^0-9A-Fa-f:])$SRC_IP6(\$|[^0-9A-Fa-f:])"
+    if [[ -n "$DST_IP6" ]]; then sed -i -E -e "s/$old6/\1$DST_IP6\2/gI" -e "s/$old6/\1$DST_IP6\2/gI" "$1"; else sed -i -E "/$old6/Id" "$1"; fi
+  fi
+  diff -u "$before" "$1" | grep -E '^[-+][^-+]' | sed -E 's/(static-auth-secret=).*/\1<hidden>/' || true
+  rm -f "$before"
+  if grep -qF "$SRC_IP4" "$1"; then fail "the old public address is still in $(basename "$1")"; fi
+}
+
+unit_state() { systemctl "$1" "$2" 2>/dev/null || true; }   # unit_state is-active|is-enabled <unit>
+
 guard_lines() { systemctl cat "$SERVICE" 2>/dev/null | grep -E '^(ExecStartPre|AssertPathExists|ExecStart)=' || true; }
 emit_guards() {
   local i=0 line
@@ -150,12 +181,17 @@ inspect_source() {
   env_facts
   fact FRONTEND_ENV "$([[ -f "$SHARED/frontend.env" ]] && echo yes || echo no)"
   fact GUARD_COPY "$([[ -f "$SHARED/guards/release_compat.py" ]] && echo yes || echo no)"
-  fact NGINX_SITE "$([[ -f /etc/nginx/sites-available/$DOMAIN ]] && echo yes || echo no)"
-  fact NGINX_ENABLED "$([[ -e /etc/nginx/sites-enabled/$DOMAIN ]] && echo yes || echo no)"
+  local site; site="$(enabled_sites domain | comma_list)"
+  fact NGINX_SITE "$site"
+  if [[ -n "$site" && "$site" != *,* ]]; then
+    fact NGINX_FILE "$(readlink -f "/etc/nginx/sites-enabled/$site")"
+    fact NGINX_LISTEN6 "$(grep -qE '^[[:space:]]*listen[[:space:]]+\[' "/etc/nginx/sites-enabled/$site" && echo yes || echo no)"
+  fi
   if [[ -f "/etc/letsencrypt/live/$DOMAIN/fullchain.pem" ]]; then
     fact CERT_END "$(openssl x509 -noout -enddate -in "/etc/letsencrypt/live/$DOMAIN/fullchain.pem" | cut -d= -f2)"
   else fact CERT_END none; fi
-  fact COTURN_ACTIVE "$(systemctl is-active coturn 2>/dev/null || true)"
+  fact COTURN_ACTIVE "$(unit_state is-active coturn)"
+  fact COTURN_ENABLED "$(unit_state is-enabled coturn)"
   fact COTURN_CONF "$([[ -f /etc/turnserver.conf ]] && echo yes || echo no)"
   fact UFW "$(ufw status 2>/dev/null | head -1 | sed 's/Status: //')"
   fact NODE_MAJOR "$(node -v 2>/dev/null | sed -E 's/^v([0-9]+).*/\1/' || echo none)"
@@ -171,25 +207,31 @@ inspect_source() {
 
 bundle_source() {
   [[ -n "$OWNER" ]] || fail "--owner needed"
-  local stage="$WORK/stage" out="$WORK/config.tar.gz" drop
+  local stage="$WORK/stage" out="$WORK/config.tar.gz" drop site file
+  site="$(enabled_sites domain)"
+  [[ -n "$site" && "$site" != *$'\n'* ]] || fail "expected exactly one enabled Nginx site for $DOMAIN, found: ${site:-none}"
+  file="$(readlink -f "/etc/nginx/sites-enabled/$site")"
+  { plain_name "$site" && plain_name "$(basename "$file")"; } || fail "unexpected Nginx site file name: $site -> $file"
   say "collecting configuration (old server)"
   run rm -rf "$stage"; run install -d -m 700 "$stage/meta"
   local list=(
     "$SHARED/backend.env" "$SHARED/frontend.env" "$SHARED/guards" "$SHARED/backups"
-    "$UNIT" "$DROPINS" "/etc/nginx/sites-available/$DOMAIN" "/etc/letsencrypt" "/var/www/certbot"
+    "$UNIT" "$DROPINS" "/etc/letsencrypt" "/var/www/certbot"
     "/etc/turnserver.conf" "/etc/default/coturn" "/etc/turnserver" "$BASE/.ssh"
   )
   local present=() p
   for p in "${list[@]}"; do [[ -e "$p" ]] && present+=("${p#/}"); done
   for p in /etc/sudoers.d/dehla*; do [[ -e "$p" ]] && present+=("${p#/}"); done
-  [[ $DRY -eq 1 ]] && { echo "[dry-run] would archive: ${present[*]}"; return 0; }
+  [[ $DRY -eq 1 ]] && { echo "[dry-run] would archive: ${present[*]} and the Nginx site $file (enabled as $site)"; return 0; }
   printf '%s\n' "${present[@]}" > "$stage/meta/files.txt"
   git -c safe.directory="$REPO" -C "$REPO" bundle create "$stage/meta/repo.bundle" --all 2>/dev/null
   crontab -u dehla -l > "$stage/meta/dehla.crontab" 2>/dev/null || true
   ufw show added 2>/dev/null | grep -E '^ufw ' > "$stage/meta/ufw-added.txt" || true
   ufw status 2>/dev/null | head -1 > "$stage/meta/ufw-status.txt" || true
-  systemctl is-active coturn > "$stage/meta/coturn-active.txt" 2>/dev/null || true
-  [[ -e "/etc/nginx/sites-enabled/$DOMAIN" ]] && echo yes > "$stage/meta/nginx-enabled.txt"
+  unit_state is-active coturn > "$stage/meta/coturn-active.txt"
+  unit_state is-enabled coturn > "$stage/meta/coturn-enabled.txt"
+  cp "$file" "$stage/meta/nginx-site.conf"
+  printf '%s\n%s\n' "$site" "$(basename "$file")" > "$stage/meta/nginx-site-names.txt"   # enabled name, file name
   cat "$BASE/current/REVISION" > "$stage/meta/revision.txt"
   git -c safe.directory="$REPO" -C "$REPO" remote get-url origin > "$stage/meta/origin.txt"
   guard_lines > "$stage/meta/guards.txt"
@@ -298,13 +340,15 @@ inspect_dest() {
   fact DEPLOYED_RELEASES "$(compgen -G "$BASE/releases/*/DEPLOYED" | wc -l)"
   service_facts
   fact NGINX "$(command -v nginx >/dev/null && echo yes || echo no)"
-  fact OTHER_SITES "$(names_in /etc/nginx/sites-enabled | grep -vxF -e "$DOMAIN" -e default | comma_list)"
+  fact OTHER_SITES "$(enabled_sites other | comma_list)"
+  # Without IPv6 in the kernel, Nginx cannot open the site's "listen [::]:443" (an IPv4-only address is fine).
+  fact IPV6_KERNEL "$([[ -e /proc/net/if_inet6 ]] && echo yes || echo no)"
   fact CERT "$([[ -e /etc/letsencrypt/live/$DOMAIN ]] && echo yes || echo no)"
-  fact COTURN_ACTIVE "$(systemctl is-active coturn 2>/dev/null || true)"
+  fact COTURN_ACTIVE "$(unit_state is-active coturn)"
   fact UFW "$(ufw status 2>/dev/null | head -1 | sed 's/Status: //' || echo missing)"
   fact NODE_MAJOR "$(node -v 2>/dev/null | sed -E 's/^v([0-9]+).*/\1/' || echo none)"
   fact ADDRESSES "$(ip -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | tr '\n' ',' | sed 's/,$//')"
-  fact STAGE "$(comma_list < "$WORK/stage-done" 2>/dev/null || true)"
+  fact STAGE "$([[ ! -f "$WORK/stage-done" ]] || comma_list < "$WORK/stage-done")"   # no file yet on a fresh server
 }
 
 mark() { [[ $DRY -eq 1 ]] || echo "$1" >> "$WORK/stage-done"; }
@@ -337,9 +381,12 @@ provision_dest() {
   run apt-get update -q
   # shellcheck disable=SC2086
   run apt-get install -y -q nginx certbot python3.12 python3.12-venv git curl ufw gnupg ca-certificates $tools
-  if [[ $WITH_COTURN -eq 1 ]] && ! dpkg -s coturn >/dev/null 2>&1; then
+  if [[ $WITH_COTURN -eq 1 ]] && ! grep -qx install "$WORK/stage-done" 2>/dev/null; then
+    # Masked during the installation: the package would start coturn with its default configuration. If this
+    # is cut off, the mask stays and the next run ends here again. transfer sets the old server's state.
+    run systemctl mask coturn
     run apt-get install -y -q coturn
-    run systemctl stop coturn; run systemctl disable coturn   # never runs with the default configuration
+    run systemctl stop coturn; run systemctl unmask coturn; run systemctl disable coturn
   fi
   local have; have="$(node -v 2>/dev/null | sed -E 's/^v([0-9]+).*/\1/' || true)"
   if [[ "$have" != "$NODE_MAJOR" ]]; then
@@ -425,8 +472,12 @@ install_bundle_dest() {
   fi
   run install -d -m 755 /var/www/certbot
   say "Nginx site"
-  install_file "$R/etc/nginx/sites-available/$DOMAIN" "/etc/nginx/sites-available/$DOMAIN" root:root 644
-  [[ -f "$M/nginx-enabled.txt" ]] && run ln -sfn "/etc/nginx/sites-available/$DOMAIN" "/etc/nginx/sites-enabled/$DOMAIN"
+  local site file; { read -r site; read -r file; } < "$M/nginx-site-names.txt"
+  { plain_name "$site" && plain_name "$file"; } || fail "unexpected Nginx site file name in the bundle"
+  rewrite_addresses "$M/nginx-site.conf"   # only for "listen <address>:443"; the usual site has none
+  install_file "$M/nginx-site.conf" "/etc/nginx/sites-available/$file" root:root 644
+  run ln -sfn "/etc/nginx/sites-available/$file" "/etc/nginx/sites-enabled/$site"
+  fact NGINX_SITE "$site"
   if [[ $DRY -eq 0 ]]; then
     nginx -t 2>&1 | tee "$WORK/nginx-t.txt"
     grep -qi "conflicting server name" "$WORK/nginx-t.txt" && fail "another Nginx site on this server uses $DOMAIN"
@@ -437,20 +488,21 @@ install_bundle_dest() {
     say "coturn: same configuration, the old server's public address replaced with this one's"
     local t="$st/turnserver.conf"
     cp "$R/etc/turnserver.conf" "$t"
-    sed -i "s/\b${SRC_IP4//./\\.}\b/$DST_IP4/g" "$t"
-    if [[ -n "$SRC_IP6" ]]; then
-      if [[ -n "$DST_IP6" ]]; then sed -i "s/${SRC_IP6}/${DST_IP6}/g" "$t"
-      else sed -i "/${SRC_IP6}/d" "$t"; fi
-    fi
-    diff -u "$R/etc/turnserver.conf" "$t" | grep -E '^[-+][^-+]' | sed -E 's/(static-auth-secret=).*/\1<hidden>/' || true
-    grep -q "$SRC_IP4" "$t" && fail "the old public address is still in turnserver.conf"
+    rewrite_addresses "$t"
     install_file "$t" /etc/turnserver.conf root:turnserver 640
     [[ -f "$R/etc/default/coturn" ]] && install_file "$R/etc/default/coturn" /etc/default/coturn root:root 644
     if [[ -d "$R/etc/turnserver" ]]; then   # coturn's copy of the certificate (kept fresh by the certbot hook)
       run rm -rf /etc/turnserver; run cp -a "$R/etc/turnserver" /etc/turnserver
     fi
     id turnserver >/dev/null 2>&1 && run install -d -o turnserver -g turnserver /var/log/turnserver
-    if grep -qx active "$M/coturn-active.txt" 2>/dev/null; then run systemctl enable coturn; run systemctl restart coturn; fi
+    if grep -qx active "$M/coturn-active.txt"; then
+      run systemctl unmask coturn; run systemctl enable coturn; run systemctl restart coturn
+    else
+      say "coturn does not run on the old server ($(cat "$M/coturn-active.txt")): configured here, but stopped and disabled"
+      run systemctl stop coturn; run systemctl disable coturn
+      if grep -qx masked "$M/coturn-enabled.txt"; then run systemctl mask coturn; fi
+      if [[ $DRY -eq 0 && "$(unit_state is-active coturn)" == active ]]; then fail "coturn is running here but not on the old server"; fi
+    fi
   fi
   say "firewall: the old server's rules, SSH port $SSH_PORT first"
   run ufw allow "$SSH_PORT/tcp"
@@ -458,12 +510,18 @@ install_bundle_dest() {
     local line
     while IFS= read -r line; do
       [[ "$line" =~ ^ufw\ (allow|deny|limit|reject)\ [A-Za-z0-9\ :/._-]+$ ]] || { warn "skipped unusual rule: $line"; continue; }
+      if [[ "$line" == *"$SRC_IP4"* || ( -n "$SRC_IP6" && "${line,,}" == *"${SRC_IP6,,}"* ) ]]; then
+        warn "skipped, it names the old server's own address (add it by hand if needed): $line"; continue
+      fi
       # shellcheck disable=SC2086
       run $line
     done < "$M/ufw-added.txt"
   fi
+  # After the old rules (the first match wins): the site stays reachable if ufw is, or is later made, active.
+  run ufw allow 80/tcp; run ufw allow 443/tcp
   grep -qx "Status: active" "$M/ufw-status.txt" 2>/dev/null && ! ufw status | grep -qx "Status: active" &&
     { run ufw default deny incoming; run ufw default allow outgoing; run ufw --force enable; }
+  fact UFW "$(ufw status | head -1 | sed 's/Status: //')"
   say "code: the old server's repository (all branches and tags), checked out at the live revision"
   local rev origin; rev="$(cat "$M/revision.txt")"; origin="$(cat "$M/origin.txt")"
   if [[ ! -d "$REPO/.git" ]]; then
@@ -536,7 +594,7 @@ prepare_dest() {
   fact SUDO "$ok"
   for c in git python3.12 yarn curl ss flock mongodump pgrep; do sudo -u dehla -H bash -c "command -v $c" >/dev/null || { warn "missing tool $c"; ok=no; }; done
   fact TOOLS "$ok"
-  fact COTURN_ACTIVE "$(systemctl is-active coturn 2>/dev/null || true)"
+  fact COTURN_ACTIVE "$(unit_state is-active coturn)"
   service_facts
   mark prepare
 }
@@ -585,7 +643,7 @@ health_dest() {
   say "new server health (read-only)"
   health_common
   fact HTTPS_LOCAL "$(curl -s -o /dev/null -w '%{http_code}/%{ssl_verify_result}' --max-time 10 --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/api/" || echo failed)"
-  fact COTURN_ACTIVE "$(systemctl is-active coturn 2>/dev/null || true)"
+  fact COTURN_ACTIVE "$(unit_state is-active coturn)"
   if [[ -x "$BASE/current/venv/bin/python" ]]; then
     sudo -u dehla "$BASE/current/venv/bin/python" - <<'EOF' || echo "@@WS_LIMITS=check-failed"
 import asyncio, json, websockets

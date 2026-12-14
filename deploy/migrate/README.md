@@ -34,7 +34,10 @@ new one starts, and a rollback stops the new one before restarting the old one.
 6. **DNS:** lower the TTL of the `A`/`AAAA` records for the domain and `www` to 300 s at least one old TTL
    before the cutover.
 7. **Provider firewall** (in the hosting panel), if you use one: open the same ports as on the old server
-   (22, 80, 443, 3478 tcp/udp, 5349 tcp, 49160–49200 udp).
+   (22, 80, 443; only if coturn runs: 3478 tcp/udp, 5349 tcp, 49160–49200 udp). If `ufw` is inactive on the
+   old server, it stays inactive on the new one, and this firewall is the only one.
+8. **IPv6:** set `PublicIPv6` to each server's own IPv6 address, or `''` if it has none. `preflight` compares
+   this with the network interfaces.
 
 ## Steps
 
@@ -51,12 +54,12 @@ Each step records a checkpoint in `state.json`. A step that stops part-way can b
 | Step | Where | What happens | Production impact |
 | --- | --- | --- | --- |
 | `preflight` | both (read-only) | SSH and sudo; live revision, clean checkout, one worker, guards, env keys (names only), Nginx, certificate, coturn, firewall, maintenance; new server: Ubuntu 24.04, nothing live, memory, disk, ports | none |
-| `provision` | new | apt packages as in `deploy/README.md` section 2 (no `apt upgrade`), the old server's Node major version, Yarn 1.22.22, MongoDB Database Tools, the `dehla` user and folders. coturn is installed but stays stopped | none |
-| `transfer` | old → new | A config bundle is packed on the old server (mode 600): `backend.env`, `frontend.env`, guard copy, backups, unit and drop-ins, sudoers, `/etc/letsencrypt`, Nginx site, coturn config, deploy key, crontab, ufw rules and a git bundle of the repository. It is copied server to server with `scp -3` (through this computer's memory, never to its disk), checked by SHA-256, installed (anything replaced is kept in `/root/dehla-migrate/replaced`), then the copies are deleted. coturn's public address is rewritten to the new server's, and the diff is shown (secret hidden). The unit stays disabled | none |
+| `provision` | new | apt packages as in `deploy/README.md` section 2 (no `apt upgrade`), the old server's Node major version, Yarn 1.22.22, MongoDB Database Tools, the `dehla` user and folders. coturn is installed but never started (masked during the installation) | none |
+| `transfer` | old → new | A config bundle is packed on the old server (mode 600): `backend.env`, `frontend.env`, guard copy, backups, unit and drop-ins, sudoers, `/etc/letsencrypt`, Nginx site, coturn config, deploy key, crontab, ufw rules and a git bundle of the repository. It is copied server to server with `scp -3` (through this computer's memory, never to its disk), checked by SHA-256, installed (anything replaced is kept in `/root/dehla-migrate/replaced`), then the copies are deleted. The old public address is rewritten to the new server's in the coturn config and Nginx site, and the diff is shown (secret hidden). coturn runs on the new server only if it runs on the old one; otherwise it is configured but stopped and disabled. `ufw` gets the old rules plus SSH, 80 and 443, and is enabled only if it is active on the old server. The unit stays disabled | none |
 | `prepare` | new | Validation build of the live revision (same steps as `deploy.sh`, never served). Checks: guards and drop-ins equal to the old server, guard files present, `release_compat.py`, database reachable (Atlas access list), `nginx -t`, local TLS certificate, deploy user's sudo rights and tools, GitHub fetch, backend not running | none |
 | `cutover` | both | Asks you to type `MIGRATE <domain>`. 1. persistent maintenance in **drain** mode on the old server (`maintenance_recovery.py`; you type `live`); 2. wait until no match is active or paused and no settlement is pending (`active_matches.py`, `/api/internal/activity`, `settlement_audit.py`; up to `-WaitMinutes`, default 60); 3. `backup.sh predeploy` (verified), copied to the new server and checked; 4. stop **and disable** the old backend, and confirm no uvicorn runs; 5. new server: 20 s watch for database writes, then `deploy.sh <tag> --first-deploy` (you press Enter, type `OLD BACKEND STOPPED`, then `y`); 6. health checks | **site down** from step 4 until the new server answers (the build of a release: a few minutes) |
-| *(manual)* | DNS | Point `A` (and `AAAA`) for the domain and `www` at the new server; delete the old `AAAA` if the new server has no IPv6 | players move over as DNS updates |
-| `verify-public` | this computer + new | DNS resolves to the new server; `https://<domain>/api/` answers with a trusted certificate; health checks again | none |
+| *(manual)* | DNS | Point `A` (and `AAAA`) for the domain and `www` at the new server; delete any `AAAA` if the new server has no IPv6. A `www` that is a `CNAME` needs no change | players move over as DNS updates |
+| `verify-public` | this computer + new | DNS resolves to the new server and no `AAAA` record points elsewhere; `https://<domain>/api/` answers with a trusted certificate; health checks again | none |
 | `reopen` | new | Reopens matchmaking (`maintenance_recovery.py reopen`; you type `live`). Skipped if it is already open. After a `rollback` it acts on the old server | site open again |
 | `finalize` | new + old | Service enabled at boot, the `dehla` crontab (daily backup) installed, `certbot renew --dry-run --cert-name <domain>` (reported as `no-renewal-config` if certbot has no renewal file for the domain), validation build and transfer copies removed | none |
 | `rollback` | both | Asks you to type `ROLLBACK`. Stops and disables the new backend (and checks that it is down), then enables and starts the old one, with a health check. Maintenance stays active; then point DNS back and run `reopen` | old server serving again |
@@ -74,7 +77,7 @@ state; journal errors; coturn.
   server. Renewal (HTTP-01 via `/var/www/certbot`) only works once DNS points there: `finalize` runs
   `certbot renew --dry-run` and reports the result.
 - **MongoDB Atlas:** add the new IP before `prepare`, and remove the old one after a few quiet days.
-- **Voice (TURN):** after the reopen, test a voice call from two networks (one mobile). If the provider
+- **Voice (TURN), if coturn runs:** after the reopen, test a voice call from two networks (one mobile). If the provider
   firewall blocks UDP 49160–49200 or 3478, calls fall back to TURN over TLS (5349) or fail.
 - **In the browser:** sign in, check that the status is *Online*, check *Admin > System health*, and play
   one match of each game.
@@ -112,9 +115,12 @@ state; journal errors; coturn.
 - Players connected at the cutover lose their connection and the in-memory matchmaking queue; the
   maintenance drain prevents new matches, and the cutover waits for running ones to finish.
 - Only the layout described in `deploy/README.md` is supported (`/opt/dehla-pakad`, service
-  `dehla-pakad`, port 8000, one site per domain). Other Nginx sites on the new server are left alone but
+  `dehla-pakad`, port 8000, one site per domain). The Nginx site is found by its `server_name`, so its file
+  name does not matter, but exactly one file in `sites-enabled` may serve the domain. Files it includes from
+  outside `/etc/letsencrypt` are not copied (`nginx -t` fails in `transfer` if one is missing). Other Nginx sites on the new server are left alone but
   are not checked for conflicts beyond `nginx -t`.
 - No provider API: DNS, the provider firewall, Atlas and the old server's cancellation are manual.
 - `ufw` rules are replayed from `ufw show added`; rules added in other ways (for example in
-  `/etc/ufw/before.rules`) are not copied.
+  `/etc/ufw/before.rules`) are not copied. Rules with quotes or the old server's own address are skipped with
+  a warning.
 - Previous releases (and their rollback targets) are not copied; only the live revision is deployed.

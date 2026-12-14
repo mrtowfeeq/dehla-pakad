@@ -62,6 +62,10 @@ function Read-MigrationConfig([string]$Path) {
         if ($h.User -notmatch '^[a-z_][a-z0-9_-]*$') { Stop-Migration "$role.User has unexpected characters" }
         if ($h.PublicIPv4 -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { Stop-Migration "$role.PublicIPv4 is not an IPv4 address" }
         if ($h.PublicIPv6 -ne '' -and $h.PublicIPv6 -notmatch '^[0-9A-Fa-f:]+$') { Stop-Migration "$role.PublicIPv6 is not an IPv6 address" }
+        # One text form (lower case, shortened), as servers and configuration files show it.
+        if ($h.PublicIPv6 -ne '') {
+            try { $h.PublicIPv6 = ([System.Net.IPAddress]$h.PublicIPv6).ToString() } catch { Stop-Migration "$role.PublicIPv6 is not an IPv6 address" }
+        }
         if ($h.IdentityFile -ne '' -and -not (Test-Path -LiteralPath $h.IdentityFile)) { Stop-Migration "$role.IdentityFile not found" }
     }
     if ($c.Source.Host -eq $c.Destination.Host -or $c.Source.PublicIPv4 -eq $c.Destination.PublicIPv4) {
@@ -251,6 +255,34 @@ function Get-GuardList($facts) {
     return ,$list
 }
 
+# Interface addresses (comma list) against one configured public IPv6; text forms are normalised.
+function Get-IPv6List([string]$addresses) {
+    return ,@($addresses -split ',' | Where-Object { $_ -match ':' -and $_ -notmatch '^f[cd]' } | ForEach-Object { ([System.Net.IPAddress]$_).ToString() })
+}
+function Test-IPv6Config([string]$role, [string]$addresses) {
+    $have = Get-IPv6List $addresses
+    $want = (Get-HostCfg $role).PublicIPv6
+    if ($want -eq '') {
+        if ($have.Count -eq 0) { return (Write-Check 'public IPv6' $true 'none') }
+        if ($role -eq 'source') { return (Write-Check 'public IPv6' $false "$($have -join ', ') is on the server but Source.PublicIPv6 is empty: set it in the configuration") }
+        return (Write-Check 'public IPv6' $false "$($have -join ', ') is on the server but Destination.PublicIPv6 is empty: the site will be IPv4 only" -Warn)
+    }
+    return (Write-Check 'public IPv6' ($have -contains ([System.Net.IPAddress]$want).ToString()) "configured $want; on the server: $($have -join ', ')")
+}
+
+# AAAA records of a name. Throws if the lookup fails: "no answer" must not count as "no record".
+function Get-AAAA([string]$name) {
+    return ,@(Resolve-DnsName -Name $name -Type AAAA -DnsOnly -ErrorAction Stop | Where-Object { "$($_.QueryType)" -eq 'AAAA' } | ForEach-Object { $_.IPAddress })
+}
+
+# coturn must be in the same state as on the old server (running, or installed but stopped).
+function Test-CoturnState($facts, [switch]$Warn) {
+    if ((Get-Prop $State.facts 'coturn') -ne 1) { return $true }
+    $want = (Get-Prop $State.facts 'coturnActive') -eq 1
+    $label = if ($want) { 'coturn running, as on the old server' } else { 'coturn stopped, as on the old server' }
+    return (Write-Check $label (($facts['COTURN_ACTIVE'] -eq 'active') -eq $want) $facts['COTURN_ACTIVE'] -Warn:$Warn)
+}
+
 # ------------------------------------------------------------------ steps
 function Step-Status {
     Write-Host "Domain:      $($Cfg.Domain)"
@@ -300,12 +332,16 @@ function Step-Preflight {
     $guards = Get-GuardList $s
     $ok = (Write-Check 'systemd guards found' ($guards.Count -ge 2) "$($guards.Count) lines; drop-ins: $($s['DROPINS'])") -and $ok
     $ok = (Write-Check 'backend.env' ($s['ENV_SHA256'] -ne 'none') "keys: $($s['ENV_KEYS'])") -and $ok
-    $ok = (Write-Check 'Nginx site enabled' ($s['NGINX_SITE'] -eq 'yes' -and $s['NGINX_ENABLED'] -eq 'yes')) -and $ok
+    $siteText = "sites-enabled/$($s['NGINX_SITE']) -> $($s['NGINX_FILE'])"
+    if ("$($s['NGINX_SITE'])" -eq '') { $siteText = "no file in /etc/nginx/sites-enabled has server_name $($Cfg.Domain)" }
+    elseif (-not $s['NGINX_FILE']) { $siteText = "more than one file serves $($Cfg.Domain): $($s['NGINX_SITE'])" }
+    $ok = (Write-Check 'Nginx site enabled' ("$($s['NGINX_FILE'])" -ne '') $siteText) -and $ok
     [void](Write-Check 'certificate' ($s['CERT_END'] -ne 'none') "expires $($s['CERT_END'])" -Warn)
-    [void](Write-Check 'coturn' $true "active=$($s['COTURN_ACTIVE']) config=$($s['COTURN_CONF'])")
-    [void](Write-Check 'firewall (ufw)' $true $s['UFW'])
+    [void](Write-Check 'coturn' $true "$($s['COTURN_ACTIVE']) / $($s['COTURN_ENABLED']), config=$($s['COTURN_CONF']) (the new server gets the same running state)")
+    [void](Write-Check 'firewall (ufw)' $true "$($s['UFW']) (the new server gets the same rules and state)")
     [void](Write-Check 'maintenance' ($s['MAINT_STATE'] -ne 'unknown') "$($s['MAINT_STATE']) / $($s['MAINT_MODE'])" -Warn)
     [void](Write-Check 'public IPv4 on an interface' (("," + $s['ADDRESSES'] + ",") -like "*,$($Cfg.Source.PublicIPv4),*") $s['ADDRESSES'] -Warn)
+    $ok = (Test-IPv6Config 'source' $s['ADDRESSES']) -and $ok
     if ($s['NODE_MAJOR'] -notmatch '^\d+$') { $ok = (Write-Check 'Node.js version' $false $s['NODE_MAJOR']) -and $ok }
 
     Write-Host '== new server'
@@ -321,6 +357,10 @@ function Step-Preflight {
     $ok = (Write-Check 'ports 80/443 free or Nginx' (-not $webBusy) "listening: $($d['LISTENING'])") -and $ok
     [void](Write-Check 'no other Nginx sites' ($d['OTHER_SITES'] -eq '') $d['OTHER_SITES'] -Warn)
     [void](Write-Check 'public IPv4 on an interface' (("," + $d['ADDRESSES'] + ",") -like "*,$($Cfg.Destination.PublicIPv4),*") $d['ADDRESSES'] -Warn)
+    $ok = (Test-IPv6Config 'destination' $d['ADDRESSES']) -and $ok
+    $ok = (Write-Check 'Nginx can open the site''s listen addresses' ($s['NGINX_LISTEN6'] -ne 'yes' -or $d['IPV6_KERNEL'] -eq 'yes') "IPv6 in the kernel: $($d['IPV6_KERNEL'])") -and $ok
+    $ufwOk = $d['UFW'] -ne 'active' -or $s['UFW'] -eq 'active'   # transfer enables it if needed, never disables it
+    [void](Write-Check 'firewall (ufw)' $ufwOk "$($d['UFW'])$(if (-not $ufwOk) {' here but not on the old server: it stays active'})" -Warn)
 
     if (-not $ok) { Stop-Migration 'preflight found problems (see [FAIL] above); nothing was changed' }
     $ref = $s['TAG']; if ($ref -eq 'none') { $ref = $s['REVISION'] }
@@ -329,6 +369,7 @@ function Step-Preflight {
         Set-Prop $State.facts 'ref' $ref
         Set-Prop $State.facts 'nodeMajor' $s['NODE_MAJOR']
         Set-Prop $State.facts 'coturn' ([int]($s['COTURN_CONF'] -eq 'yes'))
+        Set-Prop $State.facts 'coturnActive' ([int]($s['COTURN_ACTIVE'] -eq 'active'))
         Set-Prop $State.facts 'sourceGuards' $guards
         Set-Prop $State.facts 'sourceDropins' $s['DROPINS']
         Set-Prop $State.facts 'envSha256' $s['ENV_SHA256']
@@ -361,6 +402,7 @@ function Step-Transfer {
     if ($Cfg.Destination.PublicIPv6 -ne '') { $a += " --dst-ip6 $($Cfg.Destination.PublicIPv6)" }
     $d = Invoke-Remote 'destination' $a
     if ($d['REVISION'] -ne $State.facts.revision) { Stop-Migration "the new server's checkout is $($d['REVISION']), expected $($State.facts.revision)" }
+    Write-Host "Nginx site: $($d['NGINX_SITE']). Firewall (ufw): $($d['UFW'])$(if ($d['UFW'] -ne 'active') {', as on the old server: the rules are stored but not enforced'})."
     Complete-Step 'transfer'
 }
 
@@ -394,7 +436,7 @@ function Step-Prepare {
     $ok = (Write-Check 'tools for deploy.sh' ($d['TOOLS'] -eq 'yes')) -and $ok
     $ok = (Write-Check 'deploy user can fetch from origin' ($d['GITHUB_FETCH'] -eq 'ok')) -and $ok
     $ok = (Write-Check 'backend not running (never before cutover)' ($d['SERVICE_ACTIVE'] -ne 'active' -and $d['UVICORN_PROCS'] -eq '0')) -and $ok
-    if ($State.facts.coturn -eq 1) { [void](Write-Check 'coturn' ($d['COTURN_ACTIVE'] -eq 'active') $d['COTURN_ACTIVE'] -Warn) }
+    $ok = (Test-CoturnState $d) -and $ok
     if (-not $ok) { Stop-Migration 'the new server is not ready (see [FAIL] above); the old server was not touched' }
     Show-ManualBeforeCutover
     Complete-Step 'prepare'
@@ -416,7 +458,7 @@ function Test-DestHealth {
     if ($State.facts.wsLimits -eq 1) { $ok = (Write-Check 'WebSocket limits (1009 / 4401)' ($h['WS_LIMITS'] -eq '1009/4401') $h['WS_LIMITS']) -and $ok }
     [void](Write-Check 'maintenance' $true "$($h['MAINT_STATE']) / $($h['MAINT_MODE'])")
     [void](Write-Check 'no errors in the journal (15 min)' ($h['LOG_ERRORS'] -eq '0') $h['LOG_ERRORS'] -Warn)
-    if ($State.facts.coturn -eq 1) { [void](Write-Check 'coturn' ($h['COTURN_ACTIVE'] -eq 'active') $h['COTURN_ACTIVE'] -Warn) }
+    [void](Test-CoturnState $h -Warn)
     return $ok
 }
 
@@ -496,7 +538,7 @@ The new server runs $rev, matchmaking is still CLOSED (maintenance).
 Until finalize, its backend does not start at boot (safe rollback). If the new server reboots before
 finalize, check that the old backend is stopped, then on the new server: sudo systemctl start dehla-pakad
 Manual now:
-  1. DNS: point A $($Cfg.Domain) and A www.$($Cfg.Domain) to $($Cfg.Destination.PublicIPv4)$(if ($Cfg.Destination.PublicIPv6) {" and AAAA to $($Cfg.Destination.PublicIPv6)"} elseif ($Cfg.Source.PublicIPv6) {'; DELETE the old AAAA records (the new server has no IPv6)'}).
+  1. DNS: point A $($Cfg.Domain) and A www.$($Cfg.Domain) (not needed if www is a CNAME) to $($Cfg.Destination.PublicIPv4)$(if ($Cfg.Destination.PublicIPv6) {" and AAAA to $($Cfg.Destination.PublicIPv6)"} elseif ($Cfg.Source.PublicIPv6) {'; DELETE any AAAA records (the new server has no IPv6)'}).
   2. Wait for the old TTL, then: .\migrate-vps.ps1 -Config "$Config" -Step verify-public
 "@
     Complete-Step 'cutover'
@@ -510,6 +552,12 @@ function Step-VerifyPublic {
         try { $ips = @([System.Net.Dns]::GetHostAddresses($name) | ForEach-Object { $_.IPAddressToString }) } catch { }
         $v4 = @($ips | Where-Object { $_ -match '^\d+\.' })
         $ok = (Write-Check "DNS $name -> new server" ($v4.Count -gt 0 -and -not ($v4 | Where-Object { $_ -ne $Cfg.Destination.PublicIPv4 })) ($ips -join ', ')) -and $ok
+        # A leftover AAAA record would keep sending IPv6 players (and certificate renewal) to the old server.
+        try {
+            $v6 = Get-AAAA $name
+            $want6 = ''; if ($Cfg.Destination.PublicIPv6 -ne '') { $want6 = ([System.Net.IPAddress]$Cfg.Destination.PublicIPv6).ToString() }
+            $ok = (Write-Check "DNS $name has no AAAA record for another server" (-not ($v6 | Where-Object { ([System.Net.IPAddress]$_).ToString() -ne $want6 })) ($v6 -join ', ')) -and $ok
+        } catch { $ok = (Write-Check "DNS $name AAAA lookup" $false $_.Exception.Message) -and $ok }
     }
     try {
         $resp = Invoke-WebRequest -Uri "https://$($Cfg.Domain)/api/" -UseBasicParsing -TimeoutSec 15
@@ -546,7 +594,7 @@ function Step-Finalize {
 Manual, after a few quiet days on the new server:
   - MongoDB Atlas: remove $($Cfg.Source.PublicIPv4) from Network Access.
   - Old server: leave dehla-pakad stopped and disabled (it must never start again on this database);
-    keep it until you are sure, then stop coturn there and cancel/wipe it. It still holds secrets and backups.
+    keep it until you are sure, then stop coturn there (if it runs) and cancel/wipe it. It still holds secrets and backups.
   - Raise the DNS TTL again.
   - First deploy on the new server: as usual, deploy.sh <tag> (no --first-deploy). Its first rollback target
     is the release this migration installed; older releases stay on the old server only.
